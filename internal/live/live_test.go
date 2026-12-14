@@ -384,3 +384,42 @@ func (h *blockingHandler) Apply(_ context.Context, batch Batch) Batch {
 	h.applied <- batch
 	return Batch{}
 }
+
+type shutdownHandler struct {
+	recordingHandler
+	started, exiting, release chan struct{}
+}
+
+func (h *shutdownHandler) Connected(ctx context.Context, reconnect bool) {
+	h.recordingHandler.Connected(ctx, reconnect)
+	if reconnect {
+		return
+	}
+	close(h.started)
+	<-ctx.Done()
+	close(h.exiting)
+	<-h.release
+}
+
+func TestWatcherJoinsCatchUpOnShutdown(t *testing.T) {
+	h := &shutdownHandler{started: make(chan struct{}), exiting: make(chan struct{}), release: make(chan struct{})}
+	stream := newFakeStream()
+	w := New(Config{Dial: func(context.Context, signalr.Config) (Stream, error) { return stream, nil }}, h)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { w.Run(ctx); close(done) }()
+	<-h.started
+	cancel()
+	<-h.exiting
+	select {
+	case <-done:
+		t.Fatal("watcher returned before callback")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(h.release)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("watcher did not exit")
+	}
+}

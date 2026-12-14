@@ -2,137 +2,83 @@ package main
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
+
+	"github.com/Ari-03-inc/shokolo/internal/silocatalog"
+	"github.com/Ari-03-inc/shokolo/internal/state"
 )
-
-// refreshQueue schedules Silo refreshes so each show is refreshed once for a
-// run of changes rather than once per change. Shoko reports one update as
-// several events spread over minutes: the metadata first, then each image as
-// it finishes downloading. A refresh waits until a show has been quiet for
-// settle, but never longer than maxWait after its first change. A show is not
-// refreshed again within minInterval of its last refresh; a change in that
-// time waits for it instead of being dropped. Refreshes are spaced apart so a
-// burst of changed shows does not flood Silo's job queue.
-type refreshQueue struct {
-	settle      time.Duration
-	maxWait     time.Duration
-	minInterval time.Duration
-	spacing     time.Duration
-	refresh     func(ctx context.Context, key string)
-
-	mu    sync.Mutex
-	shows map[string]*queuedRefresh
-	wake  chan struct{}
-}
-
-type queuedRefresh struct {
-	pending       bool
-	first, last   time.Time
-	lastRefreshed time.Time
-}
 
 const (
 	refreshSettle      = time.Minute
 	refreshMaxWait     = 10 * time.Minute
 	refreshMinInterval = 5 * time.Minute
 	refreshSpacing     = 2 * time.Second
+	maxRefreshAttempts = 6
 )
 
-func newRefreshQueue(refresh func(context.Context, string)) *refreshQueue {
-	return &refreshQueue{
-		settle:      refreshSettle,
-		maxWait:     refreshMaxWait,
-		minInterval: refreshMinInterval,
-		spacing:     refreshSpacing,
-		refresh:     refresh,
-		shows:       make(map[string]*queuedRefresh),
-		wake:        make(chan struct{}, 1),
-	}
+// SQLite owns all pending work, including the debounce window and retries.
+// Only the cooldown for recently dispatched keys is process-local.
+type refreshQueue struct {
+	store                                             *state.Store
+	refresh                                           func(context.Context, string) error
+	settle, maxWait, minInterval, spacing, retryDelay time.Duration
+	mu                                                sync.Mutex
+	cooldown                                          map[string]time.Time
+	wake                                              chan struct{}
 }
 
-// Add asks for key to be refreshed.
-func (q *refreshQueue) Add(key string) {
-	now := time.Now()
+func newRefreshQueue(store *state.Store, refresh func(context.Context, string) error) *refreshQueue {
+	return &refreshQueue{store: store, refresh: refresh, settle: refreshSettle, maxWait: refreshMaxWait, minInterval: refreshMinInterval, spacing: refreshSpacing, retryDelay: 15 * time.Second, cooldown: make(map[string]time.Time), wake: make(chan struct{}, 1)}
+}
+
+func (q *refreshQueue) Add(key string) error {
 	q.mu.Lock()
-	show := q.shows[key]
-	if show == nil {
-		show = &queuedRefresh{}
-		q.shows[key] = show
+	defer q.mu.Unlock()
+	err := q.store.Update(context.Background(), func(tx *state.Tx) error {
+		return tx.ScheduleRefresh(key, time.Now(), q.settle, q.maxWait, q.cooldown[key])
+	})
+	if err != nil {
+		return err
 	}
-	if !show.pending {
-		show.pending = true
-		show.first = now
-	}
-	show.last = now
-	q.mu.Unlock()
 	select {
 	case q.wake <- struct{}{}:
 	default:
 	}
+	return nil
 }
 
-// due returns when show may be refreshed.
-func (q *refreshQueue) due(show *queuedRefresh) time.Time {
-	due := show.last.Add(q.settle)
-	if limit := show.first.Add(q.maxWait); limit.Before(due) {
-		due = limit
-	}
-	if !show.lastRefreshed.IsZero() {
-		if earliest := show.lastRefreshed.Add(q.minInterval); earliest.After(due) {
-			due = earliest
-		}
-	}
-	return due
-}
-
-// next returns the key of the show that is due first, and when.
-func (q *refreshQueue) next() (string, time.Time, bool) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	var (
-		key   string
-		when  time.Time
-		found bool
-	)
-	now := time.Now()
-	for candidate, show := range q.shows {
-		if !show.pending {
-			// Forget shows whose cooldown is over.
-			if now.Sub(show.lastRefreshed) > q.minInterval {
-				delete(q.shows, candidate)
-			}
-			continue
-		}
-		due := q.due(show)
-		if !found || due.Before(when) || (due.Equal(when) && candidate < key) {
-			key, when, found = candidate, due, true
-		}
-	}
-	return key, when, found
-}
-
-// Run refreshes shows as they fall due until ctx ends.
 func (q *refreshQueue) Run(ctx context.Context) {
-	timer := time.NewTimer(time.Hour)
+	// Recheck periodically for work inserted by a crawl or another process.
+	const poll = 2 * time.Second
+	timer := time.NewTimer(poll)
 	defer timer.Stop()
-	for {
-		key, when, found := q.next()
-		if found && !time.Now().Before(when) {
-			q.mu.Lock()
-			show := q.shows[key]
-			show.pending = false
-			show.lastRefreshed = time.Now()
-			q.mu.Unlock()
-			q.refresh(ctx, key)
-			if !sleep(ctx, q.spacing) {
-				return
+	for ctx.Err() == nil {
+		now := time.Now()
+		items, err := q.store.DueRefreshes(ctx, now.Add(poll), 1)
+		wait := poll
+		if err != nil {
+			if ctx.Err() == nil {
+				logf("shokolo: loading refresh queue: %v", err)
 			}
-			continue
-		}
-		wait := time.Hour
-		if found {
-			wait = time.Until(when)
+		} else if len(items) > 0 {
+			item := items[0]
+			wait = time.Until(item.NextAttempt)
+			if wait <= 0 {
+				if err := q.dispatch(ctx, item); err != nil {
+					if ctx.Err() == nil {
+						logf("shokolo: recording refresh: %v", err)
+					}
+					wait = poll
+				} else {
+					wait = q.spacing
+				}
+				if !sleep(ctx, wait) {
+					return
+				}
+				continue
+			}
 		}
 		timer.Reset(wait)
 		select {
@@ -144,15 +90,39 @@ func (q *refreshQueue) Run(ctx context.Context) {
 	}
 }
 
-// Pending reports how many shows wait for a refresh.
-func (q *refreshQueue) Pending() int {
+func (q *refreshQueue) dispatch(ctx context.Context, item state.Refresh) error {
 	q.mu.Lock()
-	defer q.mu.Unlock()
-	count := 0
-	for _, show := range q.shows {
-		if show.pending {
-			count++
+	now := time.Now()
+	for key, until := range q.cooldown {
+		if !until.After(now) {
+			delete(q.cooldown, key)
 		}
+	}
+	q.cooldown[item.Key] = now.Add(q.minInterval)
+	q.mu.Unlock()
+	err := q.refresh(ctx, item.Key)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	retry := false
+	if err != nil {
+		var api *silocatalog.Error
+		transient := !errors.As(err, &api) || api.Kind == silocatalog.Temporary || api.Kind == silocatalog.RateLimited
+		retry = transient && item.Attempts+1 < maxRefreshAttempts
+		if retry {
+			item.LastError = err.Error()
+			item.NextAttempt = time.Now().Add(q.retryDelay << item.Attempts)
+		} else {
+			logf("shokolo: giving up refresh of %s after %d attempts: %v", item.Key, item.Attempts+1, err)
+		}
+	}
+	return q.store.Update(ctx, func(tx *state.Tx) error { return tx.FinishRefresh(item, retry) })
+}
+
+func (q *refreshQueue) Pending() int {
+	count, err := q.store.RefreshCount(context.Background())
+	if err != nil {
+		logf("shokolo: counting pending refreshes: %v", err)
 	}
 	return count
 }

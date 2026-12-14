@@ -123,18 +123,35 @@ func (w *Watcher) Connected() bool {
 // fails.
 func (w *Watcher) Run(ctx context.Context) {
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		w.dispatch(ctx)
-	}()
+	wg.Go(func() { w.dispatch(ctx) })
+	// A single worker coalesces flaps during a slow catch-up, keeping one
+	// pending reconnect and letting the stream continue reading events.
+	connections := make(chan bool, 1)
+	wg.Go(func() {
+		for ctx.Err() == nil {
+			select {
+			case <-ctx.Done():
+				return
+			case reconnect := <-connections:
+				if ctx.Err() == nil {
+					w.handler.Connected(ctx, reconnect)
+				}
+			}
+		}
+	})
 	defer wg.Wait()
 
 	backoff := minBackoff
 	everConnected := false
 	for ctx.Err() == nil {
 		started := time.Now()
-		err := w.listen(ctx, everConnected, func() { everConnected = true })
+		err := w.listen(ctx, everConnected, func() {
+			select {
+			case connections <- everConnected:
+			default:
+			}
+			everConnected = true
+		})
 		if ctx.Err() != nil {
 			return
 		}
@@ -176,7 +193,7 @@ func (w *Watcher) listen(ctx context.Context, reconnect bool, onConnect func()) 
 	} else {
 		w.config.Logf("shokolo: listening to Shoko events")
 	}
-	go w.handler.Connected(ctx, reconnect)
+
 	for {
 		invocation, err := stream.Next(ctx)
 		if err != nil {

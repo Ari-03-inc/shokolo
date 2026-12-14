@@ -92,7 +92,7 @@ func logf(format string, args ...any) {
 
 // startLiveUpdates starts following Shoko for state and returns how to stop.
 func (s *runtimeServer) startLiveUpdates(state configuredState) (*liveUpdates, context.CancelFunc) {
-	if !liveUpdatesEnabled || !state.cfg.LiveUpdates {
+	if !liveUpdatesEnabled || !state.cfg.LiveUpdates && state.cfg.SiloAPIKey == "" {
 		return nil, nil
 	}
 	status := &liveStatus{startedAt: time.Now()}
@@ -107,7 +107,7 @@ func (s *runtimeServer) startLiveUpdates(state configuredState) (*liveUpdates, c
 	}
 	if state.cfg.SiloBaseURL != "" && state.cfg.SiloAPIKey != "" {
 		updates.admin = silocatalog.NewAdmin(silocatalog.AdminConfig{BaseURL: state.cfg.SiloBaseURL, APIKey: state.cfg.SiloAPIKey}, nil)
-		updates.queue = newRefreshQueue(updates.refreshShow)
+		updates.queue = newRefreshQueue(state.reconciler.Store(), updates.refreshShow)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	watcher := live.New(live.Config{
@@ -134,6 +134,11 @@ func (s *runtimeServer) startLiveUpdates(state configuredState) (*liveUpdates, c
 		}
 		if updates.queue != nil {
 			go updates.queue.Run(ctx)
+		}
+		if !state.cfg.LiveUpdates {
+			return
+		}
+		if updates.queue != nil {
 			go updates.watchShowPosters(ctx)
 		}
 		go updates.sweepRegularly(ctx)
@@ -250,6 +255,9 @@ func (l *liveUpdates) Apply(ctx context.Context, batch live.Batch) live.Batch {
 		if l.waitForCrawl(ctx) && l.vfsBuilt(ctx) {
 			logf("shokolo: crawling Shoko, since it recreated every group")
 			l.runtime.startBackgroundCrawl(l.engine)
+			if !batch.Refresh.Empty() {
+				return live.Batch{Refresh: batch.Refresh, VFS: batch.VFS}
+			}
 		}
 	case !batch.VFS.Empty():
 		// The shows in the VFS before the change, to tell which ones it removes.
@@ -275,9 +283,14 @@ func (l *liveUpdates) Apply(ctx context.Context, batch live.Batch) live.Batch {
 			l.applyFailures++
 			retry.VFS = batch.VFS
 		}
+		if !applied && !batch.Refresh.Empty() {
+			return batch
+		}
 	}
 	if l.queue != nil && !batch.Refresh.Empty() {
-		l.refreshChanged(ctx, batch.Refresh)
+		if !l.waitForCrawl(ctx) || !l.refreshChanged(ctx, batch.Refresh) {
+			retry.Refresh = batch.Refresh
+		}
 	}
 	return retry
 }
@@ -425,7 +438,7 @@ func (l *liveUpdates) applyVFS(ctx context.Context, changes reconcile.Changes) (
 				// This crawl starts after the changes, so it covers them.
 				logf("shokolo: crawling Shoko once to apply its changes, since there is no snapshot to update yet")
 				l.runtime.startBackgroundCrawl(l.engine)
-				return nil, true
+				return nil, false
 			}
 			// A crawl that is already running may have read Shoko before the
 			// changes: apply them to the snapshot it leaves.
@@ -493,11 +506,11 @@ func (l *liveUpdates) vfsBuilt(ctx context.Context) bool {
 // refreshChanged queues a Silo refresh of each VFS item that holds a
 // changed group, series or episode. Silo refreshes a show's seasons, episodes
 // and artwork with it.
-func (l *liveUpdates) refreshChanged(ctx context.Context, refresh live.Refresh) {
+func (l *liveUpdates) refreshChanged(ctx context.Context, refresh live.Refresh) bool {
 	shows, err := l.describeShows(ctx)
 	if err != nil {
 		// Without a snapshot there is no telling which shows are in the VFS.
-		return
+		return !l.vfsBuilt(ctx)
 	}
 	markers := make(map[string]struct{})
 	seriesIDs := slices.Clone(refresh.Series)
@@ -516,18 +529,22 @@ func (l *liveUpdates) refreshChanged(ctx context.Context, refresh live.Refresh) 
 			markers[marker] = struct{}{}
 		}
 	}
-	l.queueRefreshes(shows, slices.Sorted(maps.Keys(markers)))
+	return l.queueRefreshes(shows, slices.Sorted(maps.Keys(markers)))
 }
 
-func (l *liveUpdates) queueRefreshes(shows vfsShows, markers []string) {
+func (l *liveUpdates) queueRefreshes(shows vfsShows, markers []string) bool {
 	l.mu.Lock()
 	for _, marker := range markers {
 		l.folders[marker] = shows.folders[marker]
 	}
 	l.mu.Unlock()
 	for _, marker := range markers {
-		l.queue.Add(marker)
+		if err := l.queue.Add(marker); err != nil {
+			logf("shokolo: queueing %s: %v", marker, err)
+			return false
+		}
 	}
+	return true
 }
 
 // vfsShows maps each Shoko series and TV group to the marker and folder
@@ -596,18 +613,18 @@ func describeShows(root string, snapshot shoko.Snapshot, plan topology.Plan) vfs
 // yearSuffix is the " (2020)" a show folder name ends with.
 var yearSuffix = regexp.MustCompile(` \(\d{4}\)$`)
 
-func (l *liveUpdates) refreshShow(ctx context.Context, marker string) {
+func (l *liveUpdates) refreshShow(ctx context.Context, marker string) error {
 	for attempt := 0; attempt < 2; attempt++ {
 		contentID, err := l.showContentID(ctx, marker)
 		if err != nil {
 			if ctx.Err() == nil {
 				logf("shokolo: could not find the Silo item for %s: %v", marker, err)
 			}
-			return
+			return err
 		}
 		if contentID == "" {
 			// Silo has not scanned this item yet, its scan fetches metadata.
-			return
+			return nil
 		}
 		found, err := l.admin.Refresh(ctx, contentID)
 		l.status.update(func(s *liveStatus) {
@@ -622,17 +639,18 @@ func (l *liveUpdates) refreshShow(ctx context.Context, marker string) {
 			if ctx.Err() == nil {
 				logf("shokolo: could not ask Silo to refresh %s: %v", marker, err)
 			}
-			return
+			return err
 		}
 		if found {
 			logf("shokolo: asked Silo to refresh the item for %s", marker)
-			return
+			return nil
 		}
 		// The item was rebuilt under a new ID; look it up again.
 		l.mu.Lock()
 		delete(l.shows, marker)
 		l.mu.Unlock()
 	}
+	return nil
 }
 
 func (l *liveUpdates) showContentID(ctx context.Context, marker string) (string, error) {
@@ -649,6 +667,14 @@ func (l *liveUpdates) showContentID(ctx context.Context, marker string) (string,
 	l.mu.Lock()
 	folder := l.folders[marker]
 	l.mu.Unlock()
+	if folder.path == "" && l.engine != nil {
+		// Restore the folder lookup fallback from the committed view after restart.
+		shows, err := l.describeShows(ctx)
+		if err != nil {
+			return "", err
+		}
+		folder = shows.folders[marker]
+	}
 	remember := func(contentID string) (string, error) {
 		l.mu.Lock()
 		l.shows[marker] = contentID
