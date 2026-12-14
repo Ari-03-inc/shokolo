@@ -130,7 +130,7 @@ func TestURLCopiesAnImageOnceAndSignsALinkToIt(t *testing.T) {
 	if downloads.Load() != 1 || s3.puts.Load() != 1 {
 		t.Fatalf("downloads = %d, uploads = %d, want one each", downloads.Load(), s3.puts.Load())
 	}
-	key := "silo/shoko/" + imageID
+	key := "silo/shokolo/" + imageID
 	if string(s3.objects[key]) != "poster bytes for "+imageID || s3.types[key] != "image/jpeg" {
 		t.Fatalf("stored %q as %q", s3.objects[key], s3.types[key])
 	}
@@ -145,7 +145,7 @@ func TestURLCopiesAnImageOnceAndSignsALinkToIt(t *testing.T) {
 
 func TestAnImageAlreadyInTheBucketIsNotCopiedAgain(t *testing.T) {
 	s3 := newFakeS3("shoko-images")
-	s3.objects["silo/shoko/"+imageID] = []byte("stored earlier")
+	s3.objects["silo/shokolo/"+imageID] = []byte("stored earlier")
 	server := httptest.NewServer(s3)
 	defer server.Close()
 	store := newStore(t, server, func(context.Context, string) ([]byte, string, error) {

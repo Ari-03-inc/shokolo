@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,7 +17,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/crowquillx/silo-shoko-plugin/internal/topology"
+	dbstate "github.com/Ari-03-inc/shokolo/internal/state"
+	"github.com/Ari-03-inc/shokolo/internal/topology"
 )
 
 // Theme songs are kept in sync between each paired media folder and its VFS
@@ -37,8 +37,8 @@ import (
 
 const (
 	themeStateVersion = 1
-	themeStateName    = ".shokoanime-themes.json"
-	themeTempPrefix   = ".shokoanime-theme-"
+	themeStateKey     = "themes"
+	themeTempPrefix   = ".shokolo-theme-"
 	vfsThemeFolder    = "theme-music"
 	maxThemeBytes     = 256 << 20
 )
@@ -173,10 +173,12 @@ func (r *Reconciler) SyncThemesLockedIn(ctx context.Context, pairs *[]topology.T
 			}
 		}
 	}
-	if err := r.writeThemeState(state); err != nil {
-		return result, err
-	}
-	return result, r.appendJournal(changed)
+	return result, r.store.Update(context.WithoutCancel(ctx), func(tx *dbstate.Tx) error {
+		if err := tx.Put(themeStateKey, state); err != nil {
+			return err
+		}
+		return appendJournal(tx, changed)
+	})
 }
 
 func (r *Reconciler) markSeen(state *themeState, pair topology.ThemePair) {
@@ -617,59 +619,17 @@ func sortedKeys[V any](values map[string]V) []string {
 	return keys
 }
 
-func (r *Reconciler) themeStatePath() string {
-	return filepath.Join(r.config.Root, themeStateName)
-}
-
 func (r *Reconciler) readThemeState() (*themeState, error) {
-	state := &themeState{Version: themeStateVersion, Files: make(map[string]themeRecord)}
-	statePath := r.themeStatePath()
-	info, err := os.Lstat(statePath)
-	if os.IsNotExist(err) {
-		return state, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("vfs: inspect theme state: %w", err)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, errors.New("vfs: theme state is not a regular file")
-	}
-	data, err := os.ReadFile(statePath)
+	var saved themeState
+	found, err := r.store.Get(themeStateKey, &saved)
 	if err != nil {
 		return nil, fmt.Errorf("vfs: read theme state: %w", err)
 	}
-	if err := json.Unmarshal(data, state); err != nil || state.Version != themeStateVersion {
-		// Unreadable state only costs re-adoption: matching files are recognised
-		// again by content.
+	if !found {
 		return &themeState{Version: themeStateVersion, Files: make(map[string]themeRecord)}, nil
 	}
-	if state.Files == nil {
-		state.Files = make(map[string]themeRecord)
+	if saved.Version != themeStateVersion || saved.Files == nil {
+		return nil, errors.New("vfs: invalid theme state")
 	}
-	return state, nil
-}
-
-func (r *Reconciler) writeThemeState(state *themeState) error {
-	state.Version = themeStateVersion
-	data, err := json.MarshalIndent(state, "", "  ")
-	if err != nil {
-		return fmt.Errorf("vfs: encode theme state: %w", err)
-	}
-	tmpFile, err := os.CreateTemp(r.config.Root, ".shokoanime-themes-*")
-	if err != nil {
-		return fmt.Errorf("vfs: create theme state temp file: %w", err)
-	}
-	tmp := tmpFile.Name()
-	defer os.Remove(tmp)
-	if _, err := tmpFile.Write(append(data, '\n')); err != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("vfs: write theme state: %w", err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		return fmt.Errorf("vfs: close theme state: %w", err)
-	}
-	if err := os.Rename(tmp, r.themeStatePath()); err != nil {
-		return fmt.Errorf("vfs: install theme state: %w", err)
-	}
-	return nil
+	return &saved, nil
 }

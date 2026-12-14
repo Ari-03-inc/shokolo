@@ -10,16 +10,16 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Ari-03-inc/shokolo/internal/identity"
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/silocatalog"
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
-	"github.com/crowquillx/silo-shoko-plugin/internal/identity"
-	"github.com/crowquillx/silo-shoko-plugin/internal/shoko"
-	"github.com/crowquillx/silo-shoko-plugin/internal/silocatalog"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // watchSyncCapability is the id of the manifest's watch_sync_provider.v1
 // capability.
-const watchSyncCapability = "shoko"
+const watchSyncCapability = "shokolo"
 
 // Keys of the Silo settings collected when a profile connects. The host sends
 // them only with the API-key exchange, so they are kept in the connection's
@@ -244,7 +244,7 @@ func remoteWatchedState(episode shoko.Episode) (*pluginv1.WatchSyncRemoteState, 
 		return nil, skipUndated
 	}
 	return &pluginv1.WatchSyncRemoteState{
-		ProviderItemKey: "episode:" + strconv.Itoa(episode.IDs.ID),
+		ProviderItemKey: identity.FormatProviderID("episode", episode.IDs.ID),
 		Media: &pluginv1.WatchSyncMedia{
 			MediaType:   pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE,
 			Title:       episodeTitle(episode),
@@ -310,7 +310,7 @@ func applyFinishedPlay(
 	}
 	episodes := shokoEpisodeIDs(item.Files)
 	if len(episodes) == 0 {
-		// Not a Shoko VFS item, such as a play from another library.
+		// Not a Shokolo VFS item, such as a play from another library.
 		return result
 	}
 	return markEpisodes(ctx, shokoClient, watched, episodes, false, result)
@@ -344,7 +344,7 @@ func applyExportedPlay(
 		// sent plays covers only the plays Shoko knows.
 		return faultResult(result, &pluginv1.WatchSyncFault{
 			Code:        pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_PERMANENT,
-			SafeMessage: "the item is not from the Shoko VFS",
+			SafeMessage: "the item is not from the Shokolo VFS",
 		})
 	}
 	return markEpisodes(ctx, shokoClient, watched, episodes, true, result)
@@ -386,7 +386,7 @@ func markEpisodes(
 		}
 		watched[episodeID] = true
 		marked = true
-		fmt.Fprintf(os.Stderr, "shokoanime: marked Shoko episode %d watched\n", episodeID)
+		fmt.Fprintf(os.Stderr, "shokolo: marked Shoko episode %d watched\n", episodeID)
 	}
 	if marked {
 		result.Status = pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED
@@ -399,7 +399,7 @@ func episodeFault(episodeID int, err error, action string) *pluginv1.WatchSyncFa
 	fault := shokoFault(err)
 	switch {
 	case shoko.IsNotFound(err):
-		fault.SafeMessage = fmt.Sprintf("Shoko has no episode %d; reconcile the Shoko VFS", episodeID)
+		fault.SafeMessage = fmt.Sprintf("Shoko has no episode %d; reconcile the Shokolo VFS", episodeID)
 	case shoko.IsRouteMissing(err):
 		// Retried, as the sync works again once APIv3 is back on.
 		fault.Code = pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY
@@ -410,7 +410,7 @@ func episodeFault(episodeID int, err error, action string) *pluginv1.WatchSyncFa
 		fault.Code = pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_PERMANENT
 		fault.SafeMessage = fmt.Sprintf("the profile's Shoko user may not see episode %d because of its restricted tags", episodeID)
 	}
-	fmt.Fprintf(os.Stderr, "shokoanime: could not %s Shoko episode %d: %s\n", action, episodeID, fault.GetSafeMessage())
+	fmt.Fprintf(os.Stderr, "shokolo: could not %s Shoko episode %d: %s\n", action, episodeID, fault.GetSafeMessage())
 	return fault
 }
 
@@ -445,14 +445,14 @@ func (s *watchSyncServer) shokoClient(apiKey string) (*shoko.Client, *pluginv1.W
 	if err != nil {
 		return nil, &pluginv1.WatchSyncFault{
 			Code:        pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY,
-			SafeMessage: "the ShokoAnime plugin's Shoko connection is not set up; an administrator must configure it",
+			SafeMessage: "Shokolo's Shoko connection is not set up; an administrator must configure it",
 		}
 	}
 	client, err := shoko.NewClient(shoko.Config{BaseURL: cfg.BaseURL, APIKey: apiKey, HTTPClient: s.httpClient})
 	if err != nil {
 		return nil, &pluginv1.WatchSyncFault{
 			Code:        pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY,
-			SafeMessage: "the ShokoAnime plugin's Shoko Server URL is invalid",
+			SafeMessage: "Shokolo's Shoko Server URL is invalid",
 		}
 	}
 	return client, nil

@@ -9,7 +9,7 @@ fi
 version="${1#v}"
 asset_dir="$2"
 output="$3"
-repository="${GITHUB_REPOSITORY:-crowquillx/silo-shoko-plugin}"
+repository="${GITHUB_REPOSITORY:-Ari-03-inc/shokolo}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
@@ -41,7 +41,7 @@ trap 'rm -f "$temporary" "$catalog_manifest"' EXIT
 
 (
   cd "$root"
-  CGO_ENABLED=0 go run ./cmd/catalog-manifest "$root/manifest.json" "$version"
+  CGO_ENABLED=0 go run ./cmd/catalog-manifest -manifest "$root/manifest.json" -version "$version"
 ) > "$catalog_manifest"
 
 jq -n \

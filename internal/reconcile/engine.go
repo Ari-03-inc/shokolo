@@ -9,16 +9,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path"
 	"path/filepath"
 	"sort"
 	"sync"
 	"time"
 
-	"github.com/crowquillx/silo-shoko-plugin/internal/shoko"
-	"github.com/crowquillx/silo-shoko-plugin/internal/topology"
-	"github.com/crowquillx/silo-shoko-plugin/internal/vfs"
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/topology"
+	"github.com/Ari-03-inc/shokolo/internal/vfs"
 )
 
 const (
@@ -40,20 +39,16 @@ type Engine struct {
 	fingerprint      string
 	concurrency      int
 
-	// viewMu guards view, the snapshot file as last read with its plan, and is
-	// held while the file is read so concurrent callers share one read.
-	viewMu    sync.Mutex
-	view      *View
-	viewStamp fileStamp
-	// applyMu guards applyState, the snapshot Apply last saved, kept so the
-	// next Apply need not read the file again.
-	applyMu    sync.Mutex
-	applyState *crawlState
-	applyStamp fileStamp
+	// Views are immutable. The next Apply can take exclusive ownership of
+	// the mutable state from the last commit when its revision still matches.
+	viewMu       sync.Mutex
+	view         *View
+	viewRevision string
+	applyState   *crawlState
 }
 
 // Config contains the already validated runtime objects. The engine never
-// writes to Shoko; it only performs GET requests and writes the configured VFS.
+// writes to Shoko. It updates the configured VFS and local state database.
 type Config struct {
 	Client           *shoko.Client
 	Reconciler       *vfs.Reconciler
@@ -109,25 +104,11 @@ func New(cfg Config) (*Engine, error) {
 }
 
 // Pending reports whether a crawl has been started but not yet committed.
-// It is deliberately read under the same persistent lock as reconciliation.
 func (e *Engine) Pending(ctx context.Context) (bool, error) {
 	if e == nil || e.reconciler == nil {
 		return false, errors.New("reconcile: engine is not configured")
 	}
-	var pending bool
-	err := e.reconciler.WithExclusive(ctx, func(locked *vfs.Reconciler) error {
-		_, err := os.Lstat(vfs.CrawlStatePath(locked.Root()))
-		switch {
-		case err == nil:
-			pending = true
-			return nil
-		case os.IsNotExist(err):
-			return nil
-		default:
-			return fmt.Errorf("reconcile: inspect pending state: %w", err)
-		}
-	})
-	return pending, err
+	return e.reconciler.Store().Pending(ctx)
 }
 
 // Step advances a crawl until it commits a reconciliation or the supplied
@@ -141,13 +122,6 @@ func (e *Engine) Step(ctx context.Context, budget time.Duration) (Outcome, error
 	if err := ctx.Err(); err != nil {
 		return Outcome{}, err
 	}
-	// Creating the root before entering WithExclusive closes the only race in
-	// which two fresh plugin processes would both observe a missing directory
-	// and therefore have no lock file to acquire. The state writes themselves
-	// remain fully serialized by WithExclusive.
-	if err := e.reconciler.EnsureRoot(); err != nil {
-		return Outcome{}, err
-	}
 	stepCtx := ctx
 	var cancel context.CancelFunc
 	if budget > 0 {
@@ -156,10 +130,10 @@ func (e *Engine) Step(ctx context.Context, budget time.Duration) (Outcome, error
 	}
 	var outcome Outcome
 	err := e.reconciler.WithExclusive(stepCtx, func(locked *vfs.Reconciler) error {
-		if err := locked.EnsureRootLocked(); err != nil {
+		if err := locked.EnsureRoot(); err != nil {
 			return err
 		}
-		state, err := loadState(vfs.CrawlStatePath(locked.Root()))
+		state, err := loadState(locked.Store())
 		if errors.Is(err, errStaleState) {
 			state = nil
 			err = nil
@@ -169,17 +143,17 @@ func (e *Engine) Step(ctx context.Context, budget time.Duration) (Outcome, error
 		}
 		if state == nil || state.Fingerprint != e.fingerprint {
 			state = e.newState()
-			if err := saveState(vfs.CrawlStatePath(locked.Root()), state); err != nil {
+			if err := saveState(locked.Store(), state); err != nil {
 				return err
 			}
 		}
-		statePath := vfs.CrawlStatePath(locked.Root())
+
 		lastSave, dirty := time.Now(), false
 		persist := func() error {
 			if !dirty {
 				return nil
 			}
-			if err := saveState(statePath, state); err != nil {
+			if err := saveState(locked.Store(), state); err != nil {
 				return err
 			}
 			lastSave, dirty = time.Now(), false
@@ -220,26 +194,14 @@ func (e *Engine) Step(ctx context.Context, budget time.Duration) (Outcome, error
 						outcome = e.progress(state)
 						return nil
 					}
-					// Drop the snapshot so the next run re-crawls current data
+					// Drop the checkpoint so the next run re-crawls current data
 					// instead of re-committing the same failed plan on every poll.
-					if clearErr := clearState(vfs.CrawlStatePath(locked.Root())); clearErr != nil {
+					if clearErr := locked.Store().ClearCrawl(); clearErr != nil {
 						return errors.Join(err, clearErr)
 					}
 					return err
 				}
-				// The finished crawl becomes the snapshot that later changes
-				// from Shoko are applied to. Its file is already on disk in its
-				// final phase, so moving it is enough.
-				if err := os.Rename(vfs.CrawlStatePath(locked.Root()), vfs.SnapshotPath(locked.Root())); err != nil {
-					return fmt.Errorf("reconcile: keep crawl snapshot: %w", err)
-				}
-				// The file was last written before the commit, which can take
-				// minutes; its time is when the snapshot was committed.
-				now := time.Now()
-				if err := os.Chtimes(vfs.SnapshotPath(locked.Root()), now, now); err != nil {
-					return fmt.Errorf("reconcile: date crawl snapshot: %w", err)
-				}
-				e.rememberView(locked, state, plan)
+				e.rememberView(state, plan)
 				outcome = e.progress(state)
 				outcome.Complete = true
 				outcome.Plan = plan
@@ -258,10 +220,9 @@ func (e *Engine) Step(ctx context.Context, budget time.Duration) (Outcome, error
 					outcome = e.progress(state)
 					return saveErr
 				}
-				return err
+				return errors.Join(err, saveErr)
 			}
-			// The commit moves the state file, so it is always written on
-			// reaching a new phase.
+			// Checkpoint each phase transition, including a deferred commit.
 			if state.Phase != before || time.Since(lastSave) >= stateSaveInterval {
 				if err := persist(); err != nil {
 					return err
@@ -623,23 +584,15 @@ func (e *Engine) fetchEpisodes(ctx context.Context, state *crawlState) error {
 // Shoko reported, checks only links that change and syncs themes only in the
 // show and season folders they are in.
 func (e *Engine) commit(ctx context.Context, locked *vfs.Reconciler, state *crawlState, incremental bool) (topology.Plan, vfs.Result, error) {
-	snapshot := shoko.Snapshot{
-		ManagedFolders: cloneFolders(state.ManagedFolders),
-		Files:          append([]shoko.File(nil), state.Files...),
-		Series:         cloneSeries(state.Series),
-		Groups:         cloneGroups(state.Groups),
-		GroupSeries:    cloneGroupSeries(state.GroupSeries),
-		Episodes:       cloneEpisodes(state.Episodes),
-	}
-	plan, err := topology.Build(snapshot, topology.Policy{
-		Mode:             topology.ModeAniDB,
-		VFSRoot:          locked.Root(),
-		ManagedFolderMap: e.managedFolderMap,
-	})
+	plan, err := e.Plan(stateSnapshot(state))
 	if err != nil {
 		return topology.Plan{}, vfs.Result{}, err
 	}
-	result, err := locked.ReconcileLockedWith(ctx, plan, false, vfs.ReconcileOptions{TrustUnchanged: incremental})
+	publish, err := state.snapshotCommit(!incremental)
+	if err != nil {
+		return plan, vfs.Result{}, err
+	}
+	result, err := locked.ReconcileLockedWith(ctx, plan, false, vfs.ReconcileOptions{TrustUnchanged: incremental, Commit: publish})
 	if err != nil {
 		return plan, result, err
 	}

@@ -10,19 +10,18 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Ari-03-inc/shokolo/internal/introdb"
+	"github.com/Ari-03-inc/shokolo/internal/reconcile"
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
+	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
-
-	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
-	"github.com/crowquillx/silo-shoko-plugin/internal/introdb"
-	"github.com/crowquillx/silo-shoko-plugin/internal/reconcile"
-	"github.com/crowquillx/silo-shoko-plugin/internal/shoko"
 )
 
 // markerAlgorithm names where the plugin's markers come from in Silo.
-const markerAlgorithm = "introdb:v4:shoko"
+const markerAlgorithm = "introdb:v4:shokolo"
 
 // releaseTolerance is how far a release TheIntroDB timed may differ in length
 // from the file before its credits and previews stop applying. Intros and
@@ -40,9 +39,9 @@ const (
 
 var imdbIDPattern = regexp.MustCompile(`^tt[0-9]{7,8}$`)
 
-// markerServer looks markers up in TheIntroDB. Silo numbers a Shoko VFS
+// markerServer looks markers up in TheIntroDB. Silo numbers a Shokolo VFS
 // episode by its place in the Shoko group, which is not TMDB's or TVDB's
-// numbering. So a Shoko VFS episode is looked up first where animap places
+// numbering. So a Shokolo VFS episode is looked up first where animap places
 // its AniDB episode on TheTVDB, then, when animap cannot say, by the TMDB
 // episode Shoko links it to, in that TMDB episode's own show, season and
 // number. Other episodes are looked up as Silo numbers them, but only when
@@ -112,7 +111,7 @@ type markerTarget struct {
 
 // SubmitMarker is never called: the manifest declares the provider fetch-only.
 func (s *markerServer) SubmitMarker(context.Context, *pluginv1.SubmitMarkerRequest) (*pluginv1.SubmitMarkerResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "shokoanime: markers are not shared with TheIntroDB")
+	return nil, status.Error(codes.Unimplemented, "shokolo: markers are not shared with TheIntroDB")
 }
 
 func (s *markerServer) GetMarkerProviderStats(context.Context, *pluginv1.GetMarkerProviderStatsRequest) (*pluginv1.MarkerProviderStatsResponse, error) {
@@ -122,7 +121,7 @@ func (s *markerServer) GetMarkerProviderStats(context.Context, *pluginv1.GetMark
 // target chooses how to ask TheIntroDB for the item. ok is false when the item
 // cannot be addressed without risking another episode's markers.
 //
-// An episode of a Shoko VFS library is tried in this order:
+// An episode of a Shokolo VFS library is tried in this order:
 //  1. animap: where animap states the AniDB episode lands on TheTVDB, or the
 //     TMDB movie it is. When animap states it lands nowhere, it gets no
 //     markers.
@@ -198,7 +197,7 @@ func (s *markerServer) target(ctx context.Context, client *shoko.Client, req *pl
 	if hasFallback {
 		return fallback, true, nil
 	}
-	// Silo's numbers follow neither provider, as in a Shoko VFS library, so
+	// Silo's numbers follow neither provider, as in a Shokolo VFS library, so
 	// they would name some other episode.
 	return markerTarget{}, false, nil
 }

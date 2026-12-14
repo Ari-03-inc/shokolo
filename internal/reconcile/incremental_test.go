@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/crowquillx/silo-shoko-plugin/internal/shoko"
-	"github.com/crowquillx/silo-shoko-plugin/internal/vfs"
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/vfs"
 )
 
 // fakeShoko serves a small library that tests change between calls.
@@ -251,10 +251,11 @@ func TestApplyUpdatesOnlyWhatShokoReportedChanged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: outputRoot, AllowedSourceRoots: []string{sourceRoot}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: outputRoot, StateDir: t.TempDir(), AllowedSourceRoots: []string{sourceRoot}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	engine, err := New(Config{Client: client, Reconciler: reconciler, ManagedFolderMap: map[int]string{1: sourceRoot}})
 	if err != nil {
 		t.Fatal(err)
@@ -270,7 +271,7 @@ func TestApplyUpdatesOnlyWhatShokoReportedChanged(t *testing.T) {
 	if info, err := engine.Snapshot(ctx); err != nil || !info.Exists {
 		t.Fatalf("snapshot after crawl = %#v, %v", info, err)
 	}
-	if _, err := os.Stat(vfs.CrawlStatePath(outputRoot)); !os.IsNotExist(err) {
+	if pending, err := engine.Pending(ctx); err != nil || pending {
 		t.Fatalf("crawl state left after commit: %v", err)
 	}
 	want := []string{"Group 3 (2020)/Season 01/Series 7 - S01E01 [Shoko Group=3] [Shoko Series=7] [Shoko Episode=42] [Shoko File=9].mkv"}
@@ -278,6 +279,10 @@ func TestApplyUpdatesOnlyWhatShokoReportedChanged(t *testing.T) {
 		t.Fatalf("links after crawl =\n%s", strings.Join(got, "\n"))
 	}
 
+	marker, err := reconciler.CurrentMarker(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	// A new file is matched to a new episode.
 	fake.update(func() {
 		fake.files[10] = fakeFile{path: "b.mkv", series: 7, episode: 43}
@@ -296,7 +301,7 @@ func TestApplyUpdatesOnlyWhatShokoReportedChanged(t *testing.T) {
 	if got := vfsLinks(t, outputRoot); len(got) != 2 {
 		t.Fatalf("links after new file = %v", got)
 	}
-	paths, _, err := reconciler.PollChanges(ctx, "1")
+	paths, _, err := reconciler.PollChanges(ctx, marker)
 	if err != nil || len(paths) != 1 || !strings.Contains(paths[0], "[Shoko File=10]") {
 		t.Fatalf("journal after new file = %v, %v", paths, err)
 	}
@@ -347,7 +352,7 @@ func TestApplyUpdatesOnlyWhatShokoReportedChanged(t *testing.T) {
 	}
 
 	// A crawl that has started but not committed is applied to first.
-	if err := os.WriteFile(vfs.CrawlStatePath(outputRoot), []byte("{}"), 0o600); err != nil {
+	if err := reconciler.Store().SaveCrawl([]byte("{}")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := engine.Apply(ctx, Changes{Files: []int{10}}); !errors.Is(err, ErrCrawlPending) {
@@ -392,10 +397,11 @@ func TestApplyDropsWhatShokoNowHides(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: outputRoot, AllowedSourceRoots: []string{sourceRoot}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: outputRoot, StateDir: t.TempDir(), AllowedSourceRoots: []string{sourceRoot}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	engine, err := New(Config{Client: client, Reconciler: reconciler, ManagedFolderMap: map[int]string{1: sourceRoot}})
 	if err != nil {
 		t.Fatal(err)
@@ -439,10 +445,11 @@ func TestApplyKeepsTheVFSWhileShokosAPIIsOff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: outputRoot, AllowedSourceRoots: []string{sourceRoot}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: outputRoot, StateDir: t.TempDir(), AllowedSourceRoots: []string{sourceRoot}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	engine, err := New(Config{Client: client, Reconciler: reconciler, ManagedFolderMap: map[int]string{1: sourceRoot}})
 	if err != nil {
 		t.Fatal(err)
@@ -494,11 +501,13 @@ func TestApplyWithOtherSettingsNeedsACrawl(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(fake.handler))
 	defer server.Close()
 	client, _ := shoko.NewClient(shoko.Config{BaseURL: server.URL, APIKey: "key"})
+	dir := t.TempDir()
 	newEngine := func(root string) *Engine {
-		reconciler, err := vfs.NewReconciler(vfs.Config{Root: outputRoot, AllowedSourceRoots: []string{root}})
+		reconciler, err := vfs.NewReconciler(vfs.Config{Root: outputRoot, StateDir: dir, AllowedSourceRoots: []string{root}})
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { reconciler.Close() })
 		engine, err := New(Config{Client: client, Reconciler: reconciler, ManagedFolderMap: map[int]string{1: root}})
 		if err != nil {
 			t.Fatal(err)
@@ -533,10 +542,11 @@ func TestApplyReadsAgainWhenAnotherCommitLandsMeanwhile(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(fake.handler))
 	defer server.Close()
 	client, _ := shoko.NewClient(shoko.Config{BaseURL: server.URL, APIKey: "key"})
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: outputRoot, AllowedSourceRoots: []string{sourceRoot}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: outputRoot, StateDir: t.TempDir(), AllowedSourceRoots: []string{sourceRoot}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	engine, err := New(Config{Client: client, Reconciler: reconciler, ManagedFolderMap: map[int]string{1: sourceRoot}})
 	if err != nil {
 		t.Fatal(err)
@@ -589,10 +599,11 @@ func TestApplyKeepsShokosSeasonOrder(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(fake.handler))
 	defer server.Close()
 	client, _ := shoko.NewClient(shoko.Config{BaseURL: server.URL, APIKey: "key"})
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: outputRoot, AllowedSourceRoots: []string{sourceRoot}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: outputRoot, StateDir: t.TempDir(), AllowedSourceRoots: []string{sourceRoot}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	engine, err := New(Config{Client: client, Reconciler: reconciler, ManagedFolderMap: map[int]string{1: sourceRoot}})
 	if err != nil {
 		t.Fatal(err)
@@ -643,10 +654,11 @@ func TestCommitSyncsThemesAfterTheStepBudget(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(fake.handler))
 	defer server.Close()
 	client, _ := shoko.NewClient(shoko.Config{BaseURL: server.URL, APIKey: "key"})
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: outputRoot, AllowedSourceRoots: []string{media}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: outputRoot, StateDir: t.TempDir(), AllowedSourceRoots: []string{media}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	engine, err := New(Config{Client: client, Reconciler: reconciler, ManagedFolderMap: map[int]string{1: media}})
 	if err != nil {
 		t.Fatal(err)

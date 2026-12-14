@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/crowquillx/silo-shoko-plugin/internal/reconcile"
-	"github.com/crowquillx/silo-shoko-plugin/internal/signalr"
+	"github.com/Ari-03-inc/shokolo/internal/reconcile"
+	"github.com/Ari-03-inc/shokolo/internal/signalr"
 )
 
 func translate(t *testing.T, target, argument string) (Batch, bool) {

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	goruntime "runtime"
 	"sort"
@@ -21,21 +22,20 @@ import (
 	"sync/atomic"
 	"time"
 
-	"google.golang.org/protobuf/types/known/structpb"
-
+	"github.com/Ari-03-inc/shokolo/internal/animap"
+	"github.com/Ari-03-inc/shokolo/internal/config"
+	"github.com/Ari-03-inc/shokolo/internal/identity"
+	"github.com/Ari-03-inc/shokolo/internal/imagestore"
+	"github.com/Ari-03-inc/shokolo/internal/introdb"
+	"github.com/Ari-03-inc/shokolo/internal/reconcile"
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/silocatalog"
+	"github.com/Ari-03-inc/shokolo/internal/topology"
+	"github.com/Ari-03-inc/shokolo/internal/vfs"
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	publicmanifest "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/manifest"
 	sdkruntime "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/runtime"
-	"github.com/crowquillx/silo-shoko-plugin/internal/animap"
-	"github.com/crowquillx/silo-shoko-plugin/internal/config"
-	"github.com/crowquillx/silo-shoko-plugin/internal/identity"
-	"github.com/crowquillx/silo-shoko-plugin/internal/imagestore"
-	"github.com/crowquillx/silo-shoko-plugin/internal/introdb"
-	"github.com/crowquillx/silo-shoko-plugin/internal/reconcile"
-	"github.com/crowquillx/silo-shoko-plugin/internal/shoko"
-	"github.com/crowquillx/silo-shoko-plugin/internal/silocatalog"
-	"github.com/crowquillx/silo-shoko-plugin/internal/topology"
-	"github.com/crowquillx/silo-shoko-plugin/internal/vfs"
+	"google.golang.org/protobuf/types/known/structpb"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
@@ -123,7 +123,7 @@ func (s *runtimeServer) seasonPosters(ctx context.Context, client *shoko.Client,
 			if ctx.Err() != nil {
 				return shoko.ShowPoster{}
 			}
-			fmt.Fprintf(os.Stderr, "shokoanime: using group posters, Season Posters lookup failed: %v\n", err)
+			fmt.Fprintf(os.Stderr, "shokolo: using group posters, Season Posters lookup failed: %v\n", err)
 			posters = nil
 		}
 		s.posters, s.postersClient, s.postersFetched = posters, client, now
@@ -168,6 +168,7 @@ func (s *runtimeServer) GetManifest(context.Context, *pluginv1.GetManifestReques
 func (s *runtimeServer) Configure(_ context.Context, req *pluginv1.ConfigureRequest) (*pluginv1.ConfigureResponse, error) {
 	next, err := newConfiguredState(req.GetConfig())
 	s.mu.Lock()
+	previous := s.reconciler
 	s.cfg = next.cfg
 	s.client = next.client
 	s.reconciler = next.reconciler
@@ -180,9 +181,9 @@ func (s *runtimeServer) Configure(_ context.Context, req *pluginv1.ConfigureRequ
 	// last one that could.
 	s.cancelBackgroundCrawl()
 	if err == nil {
-		s.animap.Configure(next.cfg.Animap, vfs.AnimapPath(next.cfg.VFSRoot), vfs.AnimapStatePath(next.cfg.VFSRoot))
+		s.animap.Configure(next.cfg.Animap, next.reconciler.Store())
 	} else {
-		s.animap.Configure(false, "", "")
+		s.animap.Configure(false, nil)
 	}
 	s.liveMu.Lock()
 	if s.stopLive != nil {
@@ -194,6 +195,10 @@ func (s *runtimeServer) Configure(_ context.Context, req *pluginv1.ConfigureRequ
 		s.live, s.stopLive = s.startLiveUpdates(next)
 	}
 	s.liveMu.Unlock()
+	if previous != nil {
+		// Let any in-flight link commit finish before retiring its database.
+		go previous.Close()
+	}
 	return &pluginv1.ConfigureResponse{}, nil
 }
 
@@ -206,8 +211,8 @@ type configuredState struct {
 	images     *imagestore.Store
 }
 
-// newConfiguredState builds the plugin's state from Silo's settings without
-// contacting Shoko or writing to disk. On an error the state is empty.
+// newConfiguredState builds the plugin's state from Silo's settings and opens
+// its local database without contacting Shoko. On an error the state is empty.
 func newConfiguredState(entries []*pluginv1.ConfigEntry) (configuredState, error) {
 	cfg, err := config.Decode(entries)
 	if err != nil {
@@ -222,7 +227,7 @@ func newConfiguredState(entries []*pluginv1.ConfigEntry) (configuredState, error
 		sourceRoots = append(sourceRoots, root)
 	}
 	sort.Strings(sourceRoots)
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: cfg.VFSRoot, AllowedSourceRoots: sourceRoots})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: cfg.VFSRoot, StateDir: cfg.StateDir, AllowedSourceRoots: sourceRoots})
 	if err != nil {
 		return configuredState{}, err
 	}
@@ -232,6 +237,7 @@ func newConfiguredState(entries []*pluginv1.ConfigEntry) (configuredState, error
 		ManagedFolderMap: cfg.ManagedFolderMap,
 	})
 	if err != nil {
+		reconciler.Close()
 		return configuredState{}, err
 	}
 	var images *imagestore.Store
@@ -245,6 +251,7 @@ func newConfiguredState(entries []*pluginv1.ConfigEntry) (configuredState, error
 			SecretAccessKey: cfg.ImageS3.SecretAccessKey,
 		}, client.Image)
 		if err != nil {
+			reconciler.Close()
 			return configuredState{}, err
 		}
 	}
@@ -295,7 +302,7 @@ func runCrawlToCompletion(ctx context.Context, engine *reconcile.Engine) error {
 		outcome, err := engine.Step(ctx, backgroundStepBudget)
 		if err != nil {
 			if ctx.Err() == nil {
-				fmt.Fprintf(os.Stderr, "shokoanime: background crawl failed: %v\n", err)
+				fmt.Fprintf(os.Stderr, "shokolo: background crawl failed: %v\n", err)
 			}
 			return err
 		}
@@ -313,7 +320,7 @@ func runCrawlToCompletion(ctx context.Context, engine *reconcile.Engine) error {
 
 func logReconcileFailures(result vfs.Result) {
 	for _, failure := range result.Failures {
-		fmt.Fprintf(os.Stderr, "shokoanime: could not link %q: %s\n", failure.LogicalPath, failure.Reason)
+		fmt.Fprintf(os.Stderr, "shokolo: could not link %q: %s\n", failure.LogicalPath, failure.Reason)
 	}
 	if result.Themes != nil {
 		logThemeFailures(*result.Themes)
@@ -322,7 +329,7 @@ func logReconcileFailures(result vfs.Result) {
 
 func logThemeFailures(result vfs.ThemeResult) {
 	for _, failure := range result.Failures {
-		fmt.Fprintf(os.Stderr, "shokoanime: could not sync theme %q: %s\n", failure.LogicalPath, failure.Reason)
+		fmt.Fprintf(os.Stderr, "shokolo: could not sync theme %q: %s\n", failure.LogicalPath, failure.Reason)
 	}
 }
 
@@ -372,7 +379,7 @@ func (s *runtimeServer) verifyConnection(ctx context.Context) error {
 	if err != nil {
 		var httpErr *shoko.HTTPError
 		if errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusUnauthorized || httpErr.StatusCode == http.StatusForbidden) {
-			return fmt.Errorf("shokoanime: Shoko rejected the API key (HTTP %d)", httpErr.StatusCode)
+			return fmt.Errorf("shokolo: Shoko rejected the API key (HTTP %d)", httpErr.StatusCode)
 		}
 		return err
 	}
@@ -384,10 +391,10 @@ func (s *runtimeServer) verifyConnection(ctx context.Context) error {
 	}
 	for id, root := range cfg.ManagedFolderMap {
 		if _, ok := known[id]; !ok {
-			return fmt.Errorf("shokoanime: Shoko has no folder %d; available folders: %s", id, strings.Join(available, ", "))
+			return fmt.Errorf("shokolo: Shoko has no folder %d; available folders: %s", id, strings.Join(available, ", "))
 		}
 		if info, err := os.Stat(root); err != nil || !info.IsDir() {
-			return fmt.Errorf("shokoanime: mapped path %q for folder %d is not a directory visible to Silo", root, id)
+			return fmt.Errorf("shokolo: mapped path %q for folder %d is not a directory visible to Silo", root, id)
 		}
 	}
 	s.mu.RLock()
@@ -395,13 +402,13 @@ func (s *runtimeServer) verifyConnection(ctx context.Context) error {
 	s.mu.RUnlock()
 	if images != nil {
 		if err := images.Check(ctx); err != nil {
-			return fmt.Errorf("shokoanime: %w", err)
+			return fmt.Errorf("shokolo: %w", err)
 		}
 	}
 	if cfg.SiloBaseURL != "" {
 		admin := silocatalog.NewAdmin(silocatalog.AdminConfig{BaseURL: cfg.SiloBaseURL, APIKey: cfg.SiloAPIKey}, nil)
 		if _, err := admin.Libraries(ctx); err != nil {
-			return fmt.Errorf("shokoanime: the Silo settings for refreshes do not work: %w", err)
+			return fmt.Errorf("shokolo: the Silo settings for refreshes do not work: %w", err)
 		}
 	}
 	s.mu.Lock()
@@ -414,10 +421,10 @@ func (s *runtimeServer) verifyConnection(ctx context.Context) error {
 // or nil when the plugin has what the call needs. The caller holds s.mu.
 func (s *runtimeServer) notConfiguredLocked(ready bool) error {
 	if s.configErr != nil {
-		return fmt.Errorf("shokoanime: not configured: %s", strings.TrimPrefix(s.configErr.Error(), "shokoanime: "))
+		return fmt.Errorf("shokolo: not configured: %s", strings.TrimPrefix(s.configErr.Error(), "shokolo: "))
 	}
 	if !ready {
-		return errors.New("shokoanime: not configured: Silo has not sent the plugin's settings yet")
+		return errors.New("shokolo: not configured: Silo has not sent the plugin's settings yet")
 	}
 	return nil
 }
@@ -570,9 +577,6 @@ func (s *metadataServer) GetMetadata(ctx context.Context, req *pluginv1.GetMetad
 			episodeID = positiveID(providerIDs["shoko_episode"])
 		}
 		if episodeID == 0 {
-			episodeID = typedPrimaryID(req.GetProviderId(), "episode")
-		}
-		if episodeID == 0 {
 			return &pluginv1.GetMetadataResponse{}, nil
 		}
 		episode, err := client.Episode(ctx, episodeID)
@@ -607,9 +611,6 @@ func (s *metadataServer) GetMetadata(ctx context.Context, req *pluginv1.GetMetad
 	seriesID := token.SeriesID
 	if seriesID == 0 {
 		seriesID = positiveID(providerIDs["shoko_series"])
-	}
-	if seriesID == 0 {
-		seriesID = typedPrimaryID(req.GetProviderId(), "series")
 	}
 	if seriesID == 0 && token.EpisodeID > 0 {
 		episode, err := client.Episode(ctx, token.EpisodeID)
@@ -682,19 +683,14 @@ func (s *metadataServer) GetSeasons(ctx context.Context, req *pluginv1.GetSeason
 	sort.Ints(numbers)
 	response := &pluginv1.GetSeasonsResponse{Seasons: make([]*pluginv1.SeasonRecord, 0, len(numbers))}
 	for _, number := range numbers {
-		seasonIDs := map[string]string{
-			"shoko_series": strconv.Itoa(seriesID),
-			"shoko_season": strconv.Itoa(number),
-		}
-		if series.IDs.AniDB > 0 {
-			seasonIDs["anidb"] = strconv.Itoa(series.IDs.AniDB)
-		}
+		seasonIDs := identity.Token{SeriesID: seriesID, AniDBAnimeID: series.IDs.AniDB}.ProviderIDs()
+		seasonIDs["shoko_season"] = strconv.Itoa(number)
 		record := &pluginv1.SeasonRecord{
 			SeasonNumber: int32(number),
 			Title:        fmt.Sprintf("Season %02d", number),
 			PosterPath:   selectedPosterPath(series.Images),
 			BackdropPath: selectedBackdropPath(series.Images),
-			ProviderId:   fmt.Sprintf("series:%d:season:%d", seriesID, number),
+			ProviderId:   identity.FormatProviderID("series", seriesID, number),
 			ProviderIds:  stringStruct(seasonIDs),
 		}
 		if number > 0 {
@@ -765,15 +761,9 @@ func (s *metadataServer) GetImages(ctx context.Context, req *pluginv1.GetImagesR
 	providerIDs := stringMap(req.GetProviderIds())
 	groupID := positiveID(providerIDs["shoko_group"])
 	seriesID := positiveID(providerIDs["shoko_series"])
+	owner, season, _ := identity.ParseProviderID(req.GetProviderId())
 	if groupID == 0 && seriesID == 0 {
-		groupID = typedPrimaryID(req.GetProviderId(), "group")
-		seriesID = typedPrimaryID(req.GetProviderId(), "series")
-		if seriesID == 0 {
-			seriesID = typedSeasonOwnerID(req.GetProviderId(), "series")
-		}
-		if groupID == 0 {
-			groupID = typedSeasonOwnerID(req.GetProviderId(), "group")
-		}
+		groupID, seriesID = owner.GroupID, owner.SeriesID
 	}
 	// Silo asks for one season's artwork with the show's IDs and that season's
 	// number, and keeps only images that carry the number back. The pointer is
@@ -800,7 +790,7 @@ func (s *metadataServer) GetImages(ctx context.Context, req *pluginv1.GetImagesR
 		// The specials season shares the group's images, but takes its own
 		// poster when one was chosen for it with Season Posters, and the show
 		// itself takes the show poster chosen there.
-		if req.GetItemType() == "season" || strings.Contains(req.GetProviderId(), ":season:") {
+		if req.GetItemType() == "season" || season != nil {
 			return withShowPoster(records, s.runtime.specialsPoster(ctx, client, groupID), req.GetLanguage()), nil
 		}
 		return withShowPoster(records, s.runtime.showPoster(ctx, client, groupID), req.GetLanguage()), nil
@@ -928,7 +918,7 @@ func (s *runtimeServer) imageURL(ctx context.Context, cfg config.Connection, bar
 			if err == nil {
 				return link
 			}
-			fmt.Fprintf(os.Stderr, "shokoanime: could not copy image %s to S3: %v\n", imageID, err)
+			fmt.Fprintf(os.Stderr, "shokolo: could not copy image %s to S3: %v\n", imageID, err)
 		}
 	}
 	return strings.TrimRight(cfg.ImageURLBase(), "/") + shokoImageEndpointPrefix + imageID
@@ -937,7 +927,7 @@ func (s *runtimeServer) imageURL(ctx context.Context, cfg config.Connection, bar
 // imageRecords converts an entity's image set into resolver-addressed image
 // records. Only images that are available and not disabled are advertised;
 // the rest cannot be served by Shoko. Record URLs use the opaque
-// shoko://image/<uuid> scheme and are resolved by the image_resolver.v1
+// shokolo://image/<uuid> scheme and are resolved by the image_resolver.v1
 // capability.
 func imageRecords(images shoko.Images) *pluginv1.GetImagesResponse {
 	response := &pluginv1.GetImagesResponse{}
@@ -1007,7 +997,7 @@ type scheduledTaskServer struct {
 
 func (s *scheduledTaskServer) Run(ctx context.Context, req *pluginv1.RunScheduledTaskRequest) (*pluginv1.RunScheduledTaskResponse, error) {
 	if !isReconcileTaskKey(req.GetTaskKey()) {
-		return nil, fmt.Errorf("shokoanime: unsupported scheduled task %q", req.GetTaskKey())
+		return nil, fmt.Errorf("shokolo: unsupported scheduled task %q", req.GetTaskKey())
 	}
 	if s.runtime.awaitingSettings() {
 		// Silo runs a task that has no schedule once when the plugin is
@@ -1229,7 +1219,7 @@ type scanSourceServer struct {
 
 func (s *scanSourceServer) PollChanges(ctx context.Context, req *pluginv1.PollChangesRequest) (*pluginv1.PollChangesResponse, error) {
 	if s == nil || s.runtime == nil {
-		return nil, fmt.Errorf("shokoanime: scan source is not configured")
+		return nil, fmt.Errorf("shokolo: scan source is not configured")
 	}
 	reconciler, err := s.runtime.reconcilerState()
 	if err != nil {
@@ -1265,15 +1255,15 @@ func (s *scanSourceServer) PollChanges(ctx context.Context, req *pluginv1.PollCh
 		s.runtime.startThemeSync(reconciler)
 	}
 	if marker == "" {
-		return firstPoll(ctx, reconciler)
+		return firstPoll(ctx, reconciler, false)
 	}
 	paths, nextMarker, err := reconciler.PollChanges(ctx, marker)
 	if errors.Is(err, vfs.ErrUnusableMarker) {
 		// The marker is not a position in this journal, typically because the
-		// VFS root was wiped or recreated and the journal started again. Which
+		// state database was recreated or older changes were compacted. Which
 		// changes the host missed is unknown, so start over like a first poll.
-		fmt.Fprintf(os.Stderr, "shokoanime: restarting the scan source at the journal's tail: %v\n", err)
-		return firstPoll(ctx, reconciler)
+		fmt.Fprintf(os.Stderr, "shokolo: restarting the scan source at the journal's tail: %v\n", err)
+		return firstPoll(ctx, reconciler, true)
 	}
 	if err != nil {
 		return nil, err
@@ -1299,7 +1289,7 @@ func (s *runtimeServer) startThemeSync(reconciler *vfs.Reconciler) {
 		defer cancel()
 		themes, err := reconciler.SyncChangedThemes(ctx)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "shokoanime: theme sync failed: %v\n", err)
+			fmt.Fprintf(os.Stderr, "shokolo: theme sync failed: %v\n", err)
 			return
 		}
 		logThemeFailures(themes)
@@ -1324,17 +1314,18 @@ func (s *runtimeServer) themeSyncDue() bool {
 // The whole VFS is then scanned once; files the host already has are unchanged
 // and cheap to scan.
 //
-// Silo scans the parent folder of each reported path and refuses a subtree
-// change for a library root, so the journal file, which sits directly in the
-// root, is reported to get a scan of the whole library.
-func firstPoll(ctx context.Context, reconciler *vfs.Reconciler) (*pluginv1.PollChangesResponse, error) {
-	marker, err := reconciler.CurrentMarker(ctx)
+// Silo scans the parent of a reported path. This synthetic child targets
+// the entire library without creating a placeholder in the VFS.
+func firstPoll(ctx context.Context, reconciler *vfs.Reconciler, repair bool) (*pluginv1.PollChangesResponse, error) {
+	_, tail, err := reconciler.Store().Changes(ctx, "")
 	if err != nil {
 		return nil, err
 	}
-	response := &pluginv1.PollChangesResponse{NextMarker: marker}
-	if marker != "0" {
-		response.SourcePaths = []string{vfs.ChangeJournalPath(reconciler.Root())}
+	response := &pluginv1.PollChangesResponse{NextMarker: tail.String()}
+	// A recreated database may have no entries even though the VFS still
+	// contains links from its predecessor.
+	if repair || tail.Sequence > 0 {
+		response.SourcePaths = []string{filepath.Join(reconciler.Root(), "shokolo-rescan")}
 	}
 	return response, nil
 }
@@ -1366,14 +1357,14 @@ func loadManifest() (*pluginv1.PluginManifest, error) {
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "bootstrap" {
 		if err := runBootstrap(os.Args[2:]); err != nil {
-			fmt.Fprintf(os.Stderr, "shokoanime bootstrap: %v\n", err)
+			fmt.Fprintf(os.Stderr, "shokolo: bootstrap: %v\n", err)
 			os.Exit(1)
 		}
 		return
 	}
 	manifest, err := loadManifest()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "shokoanime: %v\n", err)
+		fmt.Fprintf(os.Stderr, "shokolo: %v\n", err)
 		os.Exit(1)
 	}
 	syncer := animap.NewSyncer()
@@ -1395,7 +1386,7 @@ func main() {
 
 // runBootstrap is a one-shot operator escape hatch for a first production
 // crawl. It uses the same durable engine as Silo, performs only Shoko GETs,
-// and writes only the configured VFS root. It is intentionally outside the
+// and records progress in the configured state directory. It is intentionally outside the
 // plugin SDK serve path so it cannot be mistaken for a Silo task timeout.
 func runBootstrap(args []string) error {
 	flags := flag.NewFlagSet("bootstrap", flag.ContinueOnError)
@@ -1423,10 +1414,11 @@ func runBootstrap(args []string) error {
 		sourceRoots = append(sourceRoots, root)
 	}
 	sort.Strings(sourceRoots)
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: cfg.VFSRoot, AllowedSourceRoots: sourceRoots})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: cfg.VFSRoot, StateDir: cfg.StateDir, AllowedSourceRoots: sourceRoots})
 	if err != nil {
 		return err
 	}
+	defer reconciler.Close()
 	engine, err := reconcile.New(reconcile.Config{Client: client, Reconciler: reconciler, ManagedFolderMap: cfg.ManagedFolderMap})
 	if err != nil {
 		return err
@@ -1489,41 +1481,11 @@ func positiveID(value string) int {
 	}
 	return id
 }
-func typedPrimaryID(value, kind string) int {
-	value = strings.TrimSpace(value)
-	prefix := kind + ":"
-	if !strings.HasPrefix(value, prefix) {
-		return 0
-	}
-	return positiveID(strings.TrimPrefix(value, prefix))
-}
-
-// typedSeasonOwnerID parses the season provider IDs emitted by GetSeasons.
-// Keeping this separate from typedPrimaryID preserves the latter's strict
-// rejection of arbitrary suffixes.
-func typedSeasonOwnerID(value, kind string) int {
-	parts := strings.Split(strings.TrimSpace(value), ":")
-	if len(parts) != 4 || parts[0] != kind || parts[2] != "season" {
-		return 0
-	}
-	ownerID := positiveID(parts[1])
-	season, err := strconv.Atoi(parts[3])
-	if ownerID == 0 || err != nil || season < 0 {
-		return 0
-	}
-	return ownerID
-}
 
 func requestToken(providerIDs map[string]string, paths ...string) identity.Token {
 	for _, path := range paths {
-		if id := typedPrimaryID(path, "group"); id > 0 {
-			return identity.Token{GroupID: id}
-		}
-		if id := typedPrimaryID(path, "series"); id > 0 {
-			return identity.Token{SeriesID: id}
-		}
-		if id := typedPrimaryID(path, "episode"); id > 0 {
-			return identity.Token{EpisodeID: id}
+		if typed, _, ok := identity.ParseProviderID(path); ok {
+			return typed
 		}
 		token := identity.Parse(path)
 		if token.Valid() {
@@ -1531,10 +1493,12 @@ func requestToken(providerIDs map[string]string, paths ...string) identity.Token
 		}
 	}
 	return identity.Token{
-		GroupID:   positiveID(providerIDs["shoko_group"]),
-		SeriesID:  positiveID(providerIDs["shoko_series"]),
-		EpisodeID: positiveID(providerIDs["shoko_episode"]),
-		FileID:    positiveID(providerIDs["shoko_file"]),
+		GroupID:      positiveID(providerIDs["shoko_group"]),
+		MovieID:      positiveID(providerIDs["shoko_movie"]),
+		AniDBAnimeID: positiveID(providerIDs["anidb"]),
+		SeriesID:     positiveID(providerIDs["shoko_series"]),
+		EpisodeID:    positiveID(providerIDs["shoko_episode"]),
+		FileID:       positiveID(providerIDs["shoko_file"]),
 	}
 }
 
@@ -1657,14 +1621,10 @@ func groupSeasons(group shoko.Group, members []shoko.Series, episodesBySeries ma
 		}
 	}
 	response := &pluginv1.GetSeasonsResponse{Seasons: make([]*pluginv1.SeasonRecord, 0, len(layout.OrderedMembers)+1)}
-	groupID := strconv.Itoa(group.IDs.ID)
 	groupPoster := selectedPosterPath(group.Images)
 	for _, series := range layout.OrderedMembers {
 		season := layout.SeasonNumber(series.IDs.ID)
-		ids := map[string]string{"shoko_group": groupID, "shoko_series": strconv.Itoa(series.IDs.ID)}
-		if series.IDs.AniDB > 0 {
-			ids["anidb"] = strconv.Itoa(series.IDs.AniDB)
-		}
+		ids := identity.Token{GroupID: group.IDs.ID, SeriesID: series.IDs.ID, AniDBAnimeID: series.IDs.AniDB}.ProviderIDs()
 		poster := selectedPosterPath(series.Images)
 		if poster == "" {
 			poster = groupPoster
@@ -1676,7 +1636,7 @@ func groupSeasons(group shoko.Group, members []shoko.Series, episodesBySeries ma
 			AirDate:      seriesAirDate(series),
 			PosterPath:   poster,
 			BackdropPath: selectedBackdropPath(series.Images),
-			ProviderId:   fmt.Sprintf("series:%d:season:%d", series.IDs.ID, season),
+			ProviderId:   identity.FormatProviderID("series", series.IDs.ID, season),
 			ProviderIds:  stringStruct(ids),
 		})
 	}
@@ -1690,8 +1650,8 @@ func groupSeasons(group shoko.Group, members []shoko.Series, episodesBySeries ma
 					Title:        "Specials",
 					PosterPath:   cmp.Or(specialsPoster, groupPoster),
 					BackdropPath: selectedBackdropPath(group.Images),
-					ProviderId:   fmt.Sprintf("group:%d:season:0", group.IDs.ID),
-					ProviderIds:  stringStruct(map[string]string{"shoko_group": groupID}),
+					ProviderId:   identity.FormatProviderID("group", group.IDs.ID, 0),
+					ProviderIds:  stringStruct(groupIDs(group)),
 				})
 				return response
 			}
@@ -1700,13 +1660,13 @@ func groupSeasons(group shoko.Group, members []shoko.Series, episodesBySeries ma
 	return response
 }
 
-// Shoko artwork is addressed by opaque shoko://image/ paths: <uuid> on daily
+// Shoko artwork is addressed by opaque shokolo://image/ paths: <uuid> on daily
 // servers and <source>/<type>/<id> on stable servers, which have no UUIDs. The
 // paths carry no host, credentials, or query, so a path alone can never leak
 // the configured API key; hosts resolve them through the image_resolver.v1
 // capability.
 const (
-	shokoImageScheme         = "shoko://image/"
+	shokoImageScheme         = "shokolo://image/"
 	shokoImageBarePrefix     = "image/"
 	shokoImageEndpointPrefix = "/api/v3/Image/"
 )
@@ -1716,7 +1676,7 @@ var (
 	shokoStableImagePattern = regexp.MustCompile(`^[A-Za-z]+/[A-Za-z]+/[1-9][0-9]*$`)
 )
 
-// imagePath returns the opaque shoko://image/ path for a Shoko image. Images
+// imagePath returns the opaque shokolo://image/ path for a Shoko image. Images
 // that cannot be addressed either way yield an empty path.
 func imagePath(image shoko.Image) string {
 	if shokoImageUUIDPattern.MatchString(image.UID) {
@@ -1804,7 +1764,7 @@ func seriesSearchResult(series shoko.Series, itemType string) *pluginv1.Provider
 		itemType = "series"
 	}
 	result := &pluginv1.ProviderSearchResult{
-		ProviderId:    fmt.Sprintf("series:%d", series.IDs.ID),
+		ProviderId:    identity.FormatProviderID("series", series.IDs.ID),
 		ItemType:      itemType,
 		Title:         series.Name,
 		OriginalTitle: series.Name,
@@ -1823,7 +1783,7 @@ func groupSearchResult(group shoko.Group, itemType string, year int) *pluginv1.P
 		itemType = "series"
 	}
 	return &pluginv1.ProviderSearchResult{
-		ProviderId:    fmt.Sprintf("group:%d", group.IDs.ID),
+		ProviderId:    identity.FormatProviderID("group", group.IDs.ID),
 		ItemType:      itemType,
 		Title:         group.Name,
 		OriginalTitle: group.Name,
@@ -1838,7 +1798,7 @@ func episodeSearchResult(episode shoko.Episode, itemType string) *pluginv1.Provi
 		itemType = "episode"
 	}
 	return &pluginv1.ProviderSearchResult{
-		ProviderId:    fmt.Sprintf("episode:%d", episode.IDs.ID),
+		ProviderId:    identity.FormatProviderID("episode", episode.IDs.ID),
 		ItemType:      itemType,
 		Title:         episodeTitle(episode),
 		OriginalTitle: episode.Name,
@@ -1852,7 +1812,7 @@ func seriesMetadata(series shoko.Series, itemType string) *pluginv1.MetadataItem
 		itemType = "series"
 	}
 	item := &pluginv1.MetadataItem{
-		ProviderId:           fmt.Sprintf("series:%d", series.IDs.ID),
+		ProviderId:           identity.FormatProviderID("series", series.IDs.ID),
 		ItemType:             itemType,
 		Title:                series.Name,
 		OriginalTitle:        series.Name,
@@ -1870,7 +1830,7 @@ func groupMetadata(group shoko.Group, itemType string, year int) *pluginv1.Metad
 		itemType = "series"
 	}
 	item := &pluginv1.MetadataItem{
-		ProviderId:           fmt.Sprintf("group:%d", group.IDs.ID),
+		ProviderId:           identity.FormatProviderID("group", group.IDs.ID),
 		ItemType:             itemType,
 		Title:                group.Name,
 		OriginalTitle:        group.Name,
@@ -1888,7 +1848,7 @@ func episodeMetadata(episode shoko.Episode, itemType string) *pluginv1.MetadataI
 		itemType = "episode"
 	}
 	return &pluginv1.MetadataItem{
-		ProviderId:    fmt.Sprintf("episode:%d", episode.IDs.ID),
+		ProviderId:    identity.FormatProviderID("episode", episode.IDs.ID),
 		ItemType:      itemType,
 		Title:         episodeTitle(episode),
 		OriginalTitle: episode.Name,
@@ -1898,14 +1858,11 @@ func episodeMetadata(episode shoko.Episode, itemType string) *pluginv1.MetadataI
 }
 
 func groupIDs(group shoko.Group) map[string]string {
-	return map[string]string{"shoko_group": strconv.Itoa(group.IDs.ID)}
+	return identity.Token{GroupID: group.IDs.ID}.ProviderIDs()
 }
 
 func seriesIDs(series shoko.Series) map[string]string {
-	ids := map[string]string{"shoko_series": strconv.Itoa(series.IDs.ID)}
-	if series.IDs.AniDB > 0 {
-		ids["anidb"] = strconv.Itoa(series.IDs.AniDB)
-	}
+	ids := identity.Token{SeriesID: series.IDs.ID, AniDBAnimeID: series.IDs.AniDB}.ProviderIDs()
 	if len(series.IDs.TvDB) > 0 {
 		ids["tvdb"] = strconv.Itoa(series.IDs.TvDB[0])
 	}
@@ -1922,10 +1879,7 @@ func seriesIDs(series shoko.Series) map[string]string {
 }
 
 func episodeIDs(episode shoko.Episode) map[string]string {
-	ids := map[string]string{"shoko_episode": strconv.Itoa(episode.IDs.ID)}
-	if episode.IDs.ParentSeries > 0 {
-		ids["shoko_series"] = strconv.Itoa(episode.IDs.ParentSeries)
-	}
+	ids := identity.Token{EpisodeID: episode.IDs.ID, SeriesID: episode.IDs.ParentSeries}.ProviderIDs()
 	if episode.IDs.AniDB > 0 {
 		ids["anidb"] = strconv.Itoa(episode.IDs.AniDB)
 	}

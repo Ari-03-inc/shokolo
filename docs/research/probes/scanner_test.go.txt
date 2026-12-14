@@ -1,0 +1,31 @@
+package scanner
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+)
+
+func TestShokoloLeafLinks(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "opaque.mkv")
+	dir := filepath.Join(base, "library", "Space Trio", "Season 01")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{filepath.Join(dir, "Space Trio S01E01.mkv"), filepath.Join(dir, "Space Trio S01E02.mkv")}
+	for _, path := range want {
+		if err := os.Symlink(target, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	paths, failed, err := collectLogicalFilePaths(t.Context(), []string{filepath.Join(base, "library")}, "series", nil)
+	slices.Sort(paths)
+	if err != nil || len(failed) > 0 || !slices.Equal(paths, want) {
+		t.Fatalf("paths %v failed %v err %v", paths, failed, err)
+	}
+}

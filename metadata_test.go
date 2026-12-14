@@ -12,11 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"google.golang.org/protobuf/types/known/structpb"
-
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/vfs"
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
-	"github.com/crowquillx/silo-shoko-plugin/internal/shoko"
-	"github.com/crowquillx/silo-shoko-plugin/internal/vfs"
+	"google.golang.org/protobuf/types/known/structpb"
 )
 
 var metadataNow = time.Date(2026, 11, 7, 12, 0, 0, 0, time.UTC)
@@ -137,7 +136,7 @@ func TestPeopleAndStudiosFromCast(t *testing.T) {
 		got = append(got, fmt.Sprintf("%d %s %s/%s %s", person.GetSortOrder(), person.GetKind(), person.GetName(), person.GetCharacter(), person.GetPhotoPath()))
 	}
 	want := []string{
-		"0 actor Lead VA/Hero shoko://image/AniDB/Staff/5",
+		"0 actor Lead VA/Hero shokolo://image/AniDB/Staff/5",
 		"1 actor Lead VA/Hero's Twin ",
 		"2 actor Minor VA/Sidekick ",
 		"3 director A Director/ ",
@@ -207,7 +206,7 @@ func TestEpisodeRecordStillAirDateAndRating(t *testing.T) {
 		TMDB:   []byte(`{"Episodes":[{"UserRating":{"Value":7.5,"MaxValue":10,"Votes":12}}]}`),
 	}
 	record := episodeRecord(1, 1, stable)
-	if record.GetStillPath() != "shoko://image/TMDB/Thumbnail/9" || record.GetAirDate() != "2020-04-05" || record.GetRatings().AsMap()["tmdb"] != 7.5 {
+	if record.GetStillPath() != "shokolo://image/TMDB/Thumbnail/9" || record.GetAirDate() != "2020-04-05" || record.GetRatings().AsMap()["tmdb"] != 7.5 {
 		t.Fatalf("stable record = %#v", record)
 	}
 	// A stable episode's backdrops are the series' fan art, not a still.
@@ -216,7 +215,7 @@ func TestEpisodeRecordStillAirDateAndRating(t *testing.T) {
 	}
 	daily := shoko.Episode{Images: shoko.Images{Backdrops: []shoko.Image{{UID: uid, Available: true}}}, TMDB: []byte(`{"Episodes":"unexpected"}`)}
 	record = episodeRecord(1, 1, daily)
-	if record.GetStillPath() != "shoko://image/"+uid || record.GetRatings() != nil {
+	if record.GetStillPath() != "shokolo://image/"+uid || record.GetRatings() != nil {
 		t.Fatalf("daily record = %#v", record)
 	}
 }
@@ -280,10 +279,11 @@ func showMetadataServer(t *testing.T, server *httptest.Server) *metadataServer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), AllowedSourceRoots: []string{t.TempDir()}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), StateDir: t.TempDir(), AllowedSourceRoots: []string{t.TempDir()}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	return &metadataServer{runtime: &runtimeServer{client: client, reconciler: reconciler}, now: func() time.Time { return metadataNow }}
 }
 

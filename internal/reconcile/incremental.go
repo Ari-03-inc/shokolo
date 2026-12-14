@@ -5,15 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"os"
 	"sort"
 	"sync"
 	"time"
 
-	"github.com/crowquillx/silo-shoko-plugin/internal/shoko"
-	"github.com/crowquillx/silo-shoko-plugin/internal/topology"
-	"github.com/crowquillx/silo-shoko-plugin/internal/vfs"
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/topology"
+	"github.com/Ari-03-inc/shokolo/internal/vfs"
 )
 
 // ErrNoSnapshot means there is no committed crawl for the current settings to
@@ -70,53 +68,45 @@ type View struct {
 	CommittedAt time.Time
 }
 
-// View returns the snapshot behind the last commit and its plan. It fails
-// with ErrNoSnapshot when there is none for the current settings. The file is
-// read once per version and without the VFS lock, which a crawl holds for
-// long stretches: the file is only ever replaced whole.
+// View caches a committed snapshot by revision. WAL readers do not have
+// to wait for the VFS lock or a pending crawl.
 func (e *Engine) View() (*View, error) {
 	if e == nil || e.reconciler == nil {
 		return nil, errors.New("reconcile: engine is not configured")
 	}
-	path := vfs.SnapshotPath(e.reconciler.Root())
 	e.viewMu.Lock()
 	defer e.viewMu.Unlock()
-	if stamp, ok := stampFile(path); !ok {
-		e.view = nil
-		return nil, ErrNoSnapshot
-	} else if e.view != nil && e.viewStamp == stamp {
-		return e.view, nil
-	}
-	state, stamp, err := loadStampedState(path)
-	if errors.Is(err, errStaleState) {
-		return nil, ErrNoSnapshot
-	}
+	revision, err := e.reconciler.Store().Revision()
 	if err != nil {
 		return nil, err
 	}
-	if state == nil || state.Fingerprint != e.fingerprint || state.Phase != phaseReady {
+	if revision == "" {
 		return nil, ErrNoSnapshot
+	}
+	if e.view != nil && e.viewRevision == revision {
+		return e.view, nil
+	}
+	state, err := e.loadSnapshot()
+	if err != nil {
+		return nil, err
 	}
 	snapshot := stateSnapshot(state)
 	plan, err := e.Plan(snapshot)
 	if err != nil {
 		return nil, err
 	}
-	e.view = &View{Snapshot: snapshot, Plan: plan, CommittedAt: time.Unix(0, stamp.modified)}
-	e.viewStamp = stamp
+	e.view = &View{Snapshot: snapshot, Plan: plan, CommittedAt: state.UpdatedAt}
+	e.viewRevision = state.revision
 	return e.view, nil
 }
 
 // rememberView keeps the view of a snapshot that was just written, so it is
 // not read back from disk. The caller holds the VFS lock.
-func (e *Engine) rememberView(locked *vfs.Reconciler, state *crawlState, plan topology.Plan) {
-	stamp, ok := stampFile(vfs.SnapshotPath(locked.Root()))
-	if !ok {
-		return
-	}
-	view := &View{Snapshot: stateSnapshot(state), Plan: plan, CommittedAt: time.Unix(0, stamp.modified)}
+func (e *Engine) rememberView(state *crawlState, plan topology.Plan) {
+	e.applyState = state
+	view := &View{Snapshot: stateSnapshot(state), Plan: plan, CommittedAt: state.UpdatedAt}
 	e.viewMu.Lock()
-	e.view, e.viewStamp = view, stamp
+	e.view, e.viewRevision = view, state.revision
 	e.viewMu.Unlock()
 }
 
@@ -164,20 +154,6 @@ func (e *Engine) GroupMembers(groupID int) ([]shoko.Series, bool) {
 	return members, true
 }
 
-func (e *Engine) loadSnapshot(locked *vfs.Reconciler) (*crawlState, fileStamp, error) {
-	state, stamp, err := loadStampedState(vfs.SnapshotPath(locked.Root()))
-	if errors.Is(err, errStaleState) {
-		return nil, fileStamp{}, ErrNoSnapshot
-	}
-	if err != nil {
-		return nil, fileStamp{}, err
-	}
-	if state == nil || state.Fingerprint != e.fingerprint || state.Phase != phaseReady {
-		return nil, fileStamp{}, ErrNoSnapshot
-	}
-	return state, stamp, nil
-}
-
 // Apply re-reads only what changed from Shoko, updates the snapshot of the
 // last crawl, and reconciles the VFS from it. The reconcile compares the whole
 // plan with the links on disk, so only links whose path or target changed are
@@ -218,10 +194,10 @@ func (e *Engine) update(ctx context.Context, read func(*crawlState) error) (Outc
 	}
 	for attempt := 0; attempt < 3; attempt++ {
 		var state *crawlState
-		var base fileStamp
+
 		err := e.reconciler.WithExclusive(ctx, func(locked *vfs.Reconciler) error {
 			var err error
-			state, base, err = e.takeApplicable(locked)
+			state, err = e.takeApplicable(ctx, locked)
 			return err
 		})
 		if err != nil {
@@ -233,11 +209,14 @@ func (e *Engine) update(ctx context.Context, read func(*crawlState) error) (Outc
 		var outcome Outcome
 		stale := false
 		err = e.reconciler.WithExclusive(ctx, func(locked *vfs.Reconciler) error {
-			if err := e.checkApplicable(locked); err != nil {
+			if err := e.checkApplicable(ctx, locked); err != nil {
 				return err
 			}
-			path := vfs.SnapshotPath(locked.Root())
-			if current, ok := stampFile(path); !ok || current != base {
+			current, err := locked.Store().Revision()
+			if err != nil {
+				return err
+			}
+			if current != state.revision {
 				stale = true
 				return nil
 			}
@@ -245,15 +224,7 @@ func (e *Engine) update(ctx context.Context, read func(*crawlState) error) (Outc
 			if err != nil {
 				return err
 			}
-			if err := saveState(path, state); err != nil {
-				return err
-			}
-			if stamp, ok := stampFile(path); ok {
-				e.applyMu.Lock()
-				e.applyState, e.applyStamp = state, stamp
-				e.applyMu.Unlock()
-			}
-			e.rememberView(locked, state, plan)
+			e.rememberView(state, plan)
 			outcome = e.progress(state)
 			outcome.Complete = true
 			outcome.Plan = plan
@@ -269,34 +240,34 @@ func (e *Engine) update(ctx context.Context, read func(*crawlState) error) (Outc
 
 // checkApplicable fails when a full crawl has to commit before changes can be
 // applied.
-func (e *Engine) checkApplicable(locked *vfs.Reconciler) error {
-	if err := locked.EnsureRootLocked(); err != nil {
+func (e *Engine) checkApplicable(ctx context.Context, locked *vfs.Reconciler) error {
+	pending, err := locked.Store().Pending(ctx)
+	if err != nil {
 		return err
 	}
-	if _, err := os.Lstat(vfs.CrawlStatePath(locked.Root())); err == nil {
+	if pending {
 		return ErrCrawlPending
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("reconcile: inspect pending state: %w", err)
 	}
 	return nil
 }
 
-// takeApplicable returns the snapshot that changes can be applied to, with
-// the stamp of its file. The caller owns the snapshot and may change it: the
-// copy Apply kept from its last save is handed over rather than shared, so a
-// failed Apply leaves nothing half changed behind.
-func (e *Engine) takeApplicable(locked *vfs.Reconciler) (*crawlState, fileStamp, error) {
-	if err := e.checkApplicable(locked); err != nil {
-		return nil, fileStamp{}, err
+// Hand over the mutable copy under the VFS lock. Another update may commit
+// while we fetch from Shoko, so update rechecks the revision before writing.
+func (e *Engine) takeApplicable(ctx context.Context, locked *vfs.Reconciler) (*crawlState, error) {
+	if err := e.checkApplicable(ctx, locked); err != nil {
+		return nil, err
 	}
-	e.applyMu.Lock()
-	state, stamp := e.applyState, e.applyStamp
-	e.applyState = nil
-	e.applyMu.Unlock()
-	if current, ok := stampFile(vfs.SnapshotPath(locked.Root())); state != nil && ok && current == stamp {
-		return state, stamp, nil
+	if state := e.applyState; state != nil {
+		e.applyState = nil
+		revision, err := locked.Store().Revision()
+		if err != nil {
+			return nil, err
+		}
+		if revision == state.revision {
+			return state, nil
+		}
 	}
-	return e.loadSnapshot(locked)
+	return e.loadSnapshot()
 }
 
 // refresh re-reads the changed files and series, then what they depend on.

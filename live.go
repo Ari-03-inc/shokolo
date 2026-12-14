@@ -13,12 +13,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/crowquillx/silo-shoko-plugin/internal/live"
-	"github.com/crowquillx/silo-shoko-plugin/internal/reconcile"
-	"github.com/crowquillx/silo-shoko-plugin/internal/shoko"
-	"github.com/crowquillx/silo-shoko-plugin/internal/silocatalog"
-	"github.com/crowquillx/silo-shoko-plugin/internal/topology"
-	"github.com/crowquillx/silo-shoko-plugin/internal/vfs"
+	"github.com/Ari-03-inc/shokolo/internal/identity"
+	"github.com/Ari-03-inc/shokolo/internal/live"
+	"github.com/Ari-03-inc/shokolo/internal/reconcile"
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/silocatalog"
+	"github.com/Ari-03-inc/shokolo/internal/topology"
+	"github.com/Ari-03-inc/shokolo/internal/vfs"
 )
 
 // liveUpdatesEnabled lets tests keep Configure from connecting to Shoko's
@@ -137,7 +138,7 @@ func (s *runtimeServer) startLiveUpdates(state configuredState) (*liveUpdates, c
 			go updates.watchShowPosters(ctx)
 		}
 		go updates.sweepRegularly(ctx)
-		go updates.writeStatusFiles(ctx)
+		go updates.writeStatus(ctx)
 		watcher.Run(ctx)
 	}()
 	return updates, cancel
@@ -156,7 +157,7 @@ func (l *liveUpdates) Connected(ctx context.Context, reconnect bool) {
 	info, err := l.engine.Snapshot(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
-			logf("shokoanime: could not read the VFS snapshot: %v", err)
+			logf("shokolo: could not read the VFS snapshot: %v", err)
 		}
 		return
 	}
@@ -179,7 +180,7 @@ func (l *liveUpdates) Connected(ctx context.Context, reconnect bool) {
 	if ctx.Err() != nil || l.runtime.backgroundCrawlRunning() {
 		return
 	}
-	logf("shokoanime: crawling Shoko to catch up on changes made while not listening")
+	logf("shokolo: crawling Shoko to catch up on changes made while not listening")
 	l.runtime.startBackgroundCrawl(l.engine)
 }
 
@@ -205,13 +206,13 @@ func (l *liveUpdates) sweep(ctx context.Context) bool {
 	if err != nil {
 		// Without a snapshot, or with a crawl pending, a crawl does the work.
 		if ctx.Err() == nil && !errors.Is(err, reconcile.ErrNoSnapshot) && !errors.Is(err, reconcile.ErrCrawlPending) {
-			logf("shokoanime: could not check the VFS against Shoko: %v", err)
+			logf("shokolo: could not check the VFS against Shoko: %v", err)
 		}
 		return false
 	}
 	logReconcileFailures(outcome.Result)
 	if count := changedLinks(outcome.Result); count > 0 {
-		logf("shokoanime: checked the VFS against Shoko: %d links changed", count)
+		logf("shokolo: checked the VFS against Shoko: %d links changed", count)
 	}
 	if moved := movedSeries(outcome); l.queue != nil && len(moved) > 0 {
 		l.refreshChanged(ctx, live.Refresh{Series: moved})
@@ -248,7 +249,7 @@ func (l *liveUpdates) Apply(ctx context.Context, batch live.Batch) live.Batch {
 	case batch.Recrawl:
 		// A crawl that is running may have read Shoko before the change.
 		if l.waitForCrawl(ctx) && l.vfsBuilt(ctx) {
-			logf("shokoanime: crawling Shoko, since it recreated every group")
+			logf("shokolo: crawling Shoko, since it recreated every group")
 			l.runtime.startBackgroundCrawl(l.engine)
 		}
 	case !batch.VFS.Empty():
@@ -268,7 +269,7 @@ func (l *liveUpdates) Apply(ctx context.Context, batch live.Batch) live.Batch {
 		case l.applyFailures+1 >= maxApplyFailures:
 			l.applyFailures = 0
 			if l.vfsBuilt(ctx) {
-				logf("shokoanime: crawling Shoko, since its changes still could not be applied")
+				logf("shokolo: crawling Shoko, since its changes still could not be applied")
 				l.runtime.startBackgroundCrawl(l.engine)
 			}
 		default:
@@ -344,9 +345,9 @@ func (l *liveUpdates) retireRemovedShows(ctx context.Context, before vfsShows) {
 		})
 		switch {
 		case err != nil && ctx.Err() == nil:
-			logf("shokoanime: could not release the episode IDs of the Silo show for %s, whose series moved to another show: %v", marker, err)
+			logf("shokolo: could not release the episode IDs of the Silo show for %s, whose series moved to another show: %v", marker, err)
 		case err == nil:
-			logf("shokoanime: released the IDs of %d episodes of the Silo show for %s, whose series moved to another show", released, marker)
+			logf("shokolo: released the IDs of %d episodes of the Silo show for %s, whose series moved to another show", released, marker)
 		}
 	}
 }
@@ -409,7 +410,7 @@ func (l *liveUpdates) applyVFS(ctx context.Context, changes reconcile.Changes) (
 		case err == nil:
 			logReconcileFailures(outcome.Result)
 			if count := changedLinks(outcome.Result); count > 0 {
-				logf("shokoanime: applied Shoko changes (%d files, %d series, %d groups): %d links changed", len(changes.Files), len(changes.Series), len(changes.Groups), count)
+				logf("shokolo: applied Shoko changes (%d files, %d series, %d groups): %d links changed", len(changes.Files), len(changes.Series), len(changes.Groups), count)
 			}
 			return movedSeries(outcome), true
 		case errors.Is(err, reconcile.ErrCrawlPending):
@@ -423,7 +424,7 @@ func (l *liveUpdates) applyVFS(ctx context.Context, changes reconcile.Changes) (
 			}
 			if !l.runtime.backgroundCrawlRunning() {
 				// This crawl starts after the changes, so it covers them.
-				logf("shokoanime: crawling Shoko once to apply its changes, since there is no snapshot to update yet")
+				logf("shokolo: crawling Shoko once to apply its changes, since there is no snapshot to update yet")
 				l.runtime.startBackgroundCrawl(l.engine)
 				return nil, true
 			}
@@ -431,7 +432,7 @@ func (l *liveUpdates) applyVFS(ctx context.Context, changes reconcile.Changes) (
 			// changes: apply them to the snapshot it leaves.
 		default:
 			if ctx.Err() == nil {
-				logf("shokoanime: could not apply Shoko changes, trying again shortly: %v", err)
+				logf("shokolo: could not apply Shoko changes, trying again shortly: %v", err)
 			}
 			return nil, false
 		}
@@ -486,8 +487,8 @@ func (l *liveUpdates) waitForCrawl(ctx context.Context) bool {
 
 // vfsBuilt reports whether a reconcile has ever written the VFS.
 func (l *liveUpdates) vfsBuilt(ctx context.Context) bool {
-	marker, err := l.reconciler.CurrentMarker(ctx)
-	return err == nil && marker != "0"
+	_, tail, err := l.reconciler.Store().Changes(ctx, "")
+	return err == nil && tail.Sequence > 0
 }
 
 // refreshChanged queues a Silo refresh of each show in the VFS that holds a
@@ -565,9 +566,9 @@ func describeShows(root string, snapshot shoko.Snapshot, plan topology.Plan) vfs
 		}
 	}
 	for _, entry := range plan.Entries {
-		marker := fmt.Sprintf("[Shoko Series=%d]", entry.ShokoSeriesID)
+		marker := identity.FormatMarkers(identity.Token{SeriesID: entry.ShokoSeriesID})
 		if entry.ShokoGroupID > 0 {
-			marker = fmt.Sprintf("[Shoko Group=%d]", entry.ShokoGroupID)
+			marker = identity.FormatMarkers(identity.Token{GroupID: entry.ShokoGroupID})
 			shows.byGroup[entry.ShokoGroupID] = marker
 		}
 		shows.bySeries[entry.ShokoSeriesID] = marker
@@ -598,7 +599,7 @@ func (l *liveUpdates) refreshShow(ctx context.Context, marker string) {
 		contentID, err := l.showContentID(ctx, marker)
 		if err != nil {
 			if ctx.Err() == nil {
-				logf("shokoanime: could not find the Silo show for %s: %v", marker, err)
+				logf("shokolo: could not find the Silo show for %s: %v", marker, err)
 			}
 			return
 		}
@@ -617,12 +618,12 @@ func (l *liveUpdates) refreshShow(ctx context.Context, marker string) {
 		})
 		if err != nil {
 			if ctx.Err() == nil {
-				logf("shokoanime: could not ask Silo to refresh %s: %v", marker, err)
+				logf("shokolo: could not ask Silo to refresh %s: %v", marker, err)
 			}
 			return
 		}
 		if found {
-			logf("shokoanime: asked Silo to refresh the show for %s", marker)
+			logf("shokolo: asked Silo to refresh the show for %s", marker)
 			return
 		}
 		// The show was rebuilt under a new ID; look it up again.
@@ -689,7 +690,7 @@ func (l *liveUpdates) siloLibraries(ctx context.Context) ([]string, error) {
 	}
 	libraries := silocatalog.LibrariesUnder(all, l.reconciler.Root())
 	if len(libraries) == 0 {
-		logf("shokoanime: no Silo library scans the VFS output root %s, so there is nothing to refresh", l.reconciler.Root())
+		logf("shokolo: no Silo library scans the VFS output root %s, so there is nothing to refresh", l.reconciler.Root())
 	}
 	l.mu.Lock()
 	l.libraries, l.librariesAt = libraries, time.Now()
@@ -711,7 +712,7 @@ func (l *liveUpdates) watchShowPosters(ctx context.Context) {
 		case ctx.Err() != nil:
 			return
 		case err != nil:
-			logf("shokoanime: could not check Season Posters for changes: %v", err)
+			logf("shokolo: could not check Season Posters for changes: %v", err)
 		case last == nil:
 			last = posters
 		default:

@@ -21,7 +21,7 @@ import (
 const DefaultBaseURL = "https://api.theintrodb.org/v4"
 
 const (
-	userAgent       = "silo-shoko-plugin (+https://github.com/crowquillx/silo-shoko-plugin)"
+	userAgent       = "shokolo (+https://github.com/Ari-03-inc/shokolo)"
 	requestTimeout  = 15 * time.Second
 	maxResponseBody = 1 << 20
 	maxServerErrors = 2

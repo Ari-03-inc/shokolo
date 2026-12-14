@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/crowquillx/silo-shoko-plugin/internal/topology"
+	"github.com/Ari-03-inc/shokolo/internal/topology"
 )
 
 type themeFixture struct {
@@ -95,6 +95,7 @@ func TestMediaFolderThemesAppearInTheVFS(t *testing.T) {
 	write(t, filepath.Join(f.show, "backdrops", "video.mp4"), "not audio")
 	write(t, filepath.Join(f.show, "notes.mp3"), "not a theme")
 
+	marker := tailMarker(t, f.reconciler)
 	result := f.sync(f.pair())
 	if result.Linked != 3 || len(result.Failures) != 0 {
 		t.Fatalf("result = %#v", result)
@@ -113,7 +114,7 @@ func TestMediaFolderThemesAppearInTheVFS(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(f.vfsShow, "theme-music", "notes.mp3")); !os.IsNotExist(err) {
 		t.Fatal("a non-theme audio file was shared")
 	}
-	paths, _, err := f.reconciler.PollChanges(context.Background(), "1")
+	paths, _, err := f.reconciler.PollChanges(context.Background(), marker)
 	if err != nil || len(paths) != 3 {
 		t.Fatalf("journal = %v, %v", paths, err)
 	}

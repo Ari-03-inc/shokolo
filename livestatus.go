@@ -2,21 +2,16 @@ package main
 
 import (
 	"context"
-	"encoding/json"
-	"os"
-	"path/filepath"
 	"sync"
 	"time"
-
-	"github.com/crowquillx/silo-shoko-plugin/internal/vfs"
 )
 
-// liveStatus records what live updates have done, for the status file and the
+// liveStatus records what live updates have done, for the status record and the
 // reconcile task's output: Silo keeps plugin logs out of its own log view, so
 // these are where an administrator can see whether the plugin follows Shoko.
 type liveStatus struct {
 	mu sync.Mutex
-	// dirty is set when something changed since the status file was written.
+	// dirty is set when something changed since the status record was written.
 	dirty bool
 
 	startedAt      time.Time
@@ -128,20 +123,20 @@ func (s *liveStatus) report(pending int) map[string]any {
 	}
 }
 
-// statusWriteInterval bounds how often the status file is rewritten.
+// statusWriteInterval bounds how often the status record is rewritten.
 const statusWriteInterval = 15 * time.Second
 
-// writeStatusFiles keeps the live status in the VFS root, where it can be read
+// writeStatus keeps the live status in the local database, where it can be read
 // without running the reconcile task, which starts a full crawl.
-func (l *liveUpdates) writeStatusFiles(ctx context.Context) {
+func (l *liveUpdates) writeStatus(ctx context.Context) {
 	ticker := time.NewTicker(statusWriteInterval)
 	defer ticker.Stop()
 	for {
 		if l.status.takeDirty() {
 			report := l.report()
 			report["updated_at"] = time.Now().UTC().Format(time.RFC3339)
-			if err := writeJSONFile(vfs.LiveStatusPath(l.reconciler.Root()), report); err != nil && ctx.Err() == nil {
-				logf("shokoanime: could not write the live status: %v", err)
+			if err := l.reconciler.Store().Put(ctx, "live_status", report); err != nil && ctx.Err() == nil {
+				logf("shokolo: could not write the live status: %v", err)
 			}
 		}
 		select {
@@ -150,25 +145,4 @@ func (l *liveUpdates) writeStatusFiles(ctx context.Context) {
 		case <-ticker.C:
 		}
 	}
-}
-
-// writeJSONFile replaces path with value as JSON, atomically.
-func writeJSONFile(path string, value any) error {
-	data, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".shokoanime-status-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(append(data, '\n')); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
 }

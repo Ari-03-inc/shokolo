@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/crowquillx/silo-shoko-plugin/internal/shoko"
-	"github.com/crowquillx/silo-shoko-plugin/internal/vfs"
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/vfs"
 )
 
 func TestStepResumesFromPersistentStateAndPollReplaysAfterRestart(t *testing.T) {
@@ -56,11 +56,13 @@ func TestStepResumesFromPersistentStateAndPollReplaysAfterRestart(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	dir := t.TempDir()
 	newEngine := func() *Engine {
-		reconciler, err := vfs.NewReconciler(vfs.Config{Root: outputRoot, AllowedSourceRoots: []string{sourceRoot}})
+		reconciler, err := vfs.NewReconciler(vfs.Config{Root: outputRoot, StateDir: dir, AllowedSourceRoots: []string{sourceRoot}})
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { reconciler.Close() })
 		engine, err := New(Config{Client: client, Reconciler: reconciler, ManagedFolderMap: map[int]string{1: sourceRoot}})
 		if err != nil {
 			t.Fatal(err)
@@ -69,6 +71,10 @@ func TestStepResumesFromPersistentStateAndPollReplaysAfterRestart(t *testing.T) 
 	}
 
 	first := newEngine()
+	initial, err := first.reconciler.CurrentMarker(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
 	outcome, err := first.Step(context.Background(), time.Millisecond)
 	if err != nil {
 		t.Fatalf("bounded first step: %v", err)
@@ -76,7 +82,7 @@ func TestStepResumesFromPersistentStateAndPollReplaysAfterRestart(t *testing.T) 
 	if outcome.Complete {
 		t.Fatal("bounded first step unexpectedly completed")
 	}
-	if _, err := os.Stat(vfs.CrawlStatePath(outputRoot)); err != nil {
+	if pending, err := first.Pending(t.Context()); err != nil || !pending {
 		t.Fatalf("persistent crawl state: %v", err)
 	}
 
@@ -99,18 +105,19 @@ func TestStepResumesFromPersistentStateAndPollReplaysAfterRestart(t *testing.T) 
 		t.Fatalf("generated link: %v", err)
 	}
 
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: outputRoot, AllowedSourceRoots: []string{sourceRoot}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: outputRoot, StateDir: dir, AllowedSourceRoots: []string{sourceRoot}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	paths, marker, err := reconciler.PollChanges(context.Background(), "0")
+	t.Cleanup(func() { reconciler.Close() })
+	paths, marker, err := reconciler.PollChanges(context.Background(), initial)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if marker == "0" || len(paths) != 1 {
+	if marker == initial || len(paths) != 1 {
 		t.Fatalf("journal replay = paths %v, marker %q", paths, marker)
 	}
-	if _, err := os.Stat(vfs.CrawlStatePath(outputRoot)); !os.IsNotExist(err) {
+	if pending, err := second.Pending(t.Context()); err != nil || pending {
 		t.Fatalf("completed crawl state still exists: %v", err)
 	}
 }
@@ -155,10 +162,11 @@ func TestStepFetchesEveryEpisodeMissingFromSeriesListing(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := t.TempDir()
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), AllowedSourceRoots: []string{source}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), StateDir: t.TempDir(), AllowedSourceRoots: []string{source}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	engine, err := New(Config{Client: client, Reconciler: reconciler, ManagedFolderMap: map[int]string{1: source}})
 	if err != nil {
 		t.Fatal(err)
@@ -202,10 +210,11 @@ func TestStepDropsSnapshotAfterFailedCommit(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "S (2020)"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: root, AllowedSourceRoots: []string{source}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: root, StateDir: t.TempDir(), AllowedSourceRoots: []string{source}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	engine, err := New(Config{Client: client, Reconciler: reconciler, ManagedFolderMap: map[int]string{1: source}})
 	if err != nil {
 		t.Fatal(err)
@@ -249,10 +258,11 @@ func TestStepKeepsShokoGroupOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := t.TempDir()
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), AllowedSourceRoots: []string{source}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), StateDir: t.TempDir(), AllowedSourceRoots: []string{source}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	engine, err := New(Config{Client: client, Reconciler: reconciler, ManagedFolderMap: map[int]string{1: source}})
 	if err != nil {
 		t.Fatal(err)

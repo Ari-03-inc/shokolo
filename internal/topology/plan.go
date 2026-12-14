@@ -15,15 +15,11 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/crowquillx/silo-shoko-plugin/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/identity"
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
 )
 
 type Mode string
-
-// AniDBAnimeMarker carries the series' AniDB anime ID in each link name, so
-// other plugins, such as Theme Songs, can identify the anime of a season from
-// its files. It is a contract: keep the format stable.
-const AniDBAnimeMarker = "[AniDB Anime=%d]"
 
 const ModeAniDB Mode = "anidb"
 
@@ -311,19 +307,12 @@ func makeEntry(sourceRoot, relative string, file shoko.File, series shoko.Series
 	if groupID != 0 {
 		seriesSegment = groupRootSegment(snapshot, group, groupID, series)
 	}
-	groupMarker := ""
-	if groupID != 0 {
-		groupMarker = fmt.Sprintf(" [Shoko Group=%d]", groupID)
-	}
 	season, number := EpisodeNumbers(episode)
 	if groupID != 0 {
 		season, number = groupLayout.Position(series, episode)
 	}
-	anidbMarker := ""
-	if series.IDs.AniDB > 0 {
-		anidbMarker = fmt.Sprintf(" "+AniDBAnimeMarker, series.IDs.AniDB)
-	}
-	suffix := fmt.Sprintf(" - S%02dE%02d%s [Shoko Series=%d]%s [Shoko Episode=%d] [Shoko File=%d]%s", season, number, groupMarker, seriesID, anidbMarker, episodeID, file.ID, ext)
+	markers := identity.FormatMarkers(identity.Token{GroupID: groupID, SeriesID: seriesID, AniDBAnimeID: series.IDs.AniDB, EpisodeID: episodeID, FileID: file.ID})
+	suffix := fmt.Sprintf(" - S%02dE%02d %s%s", season, number, markers, ext)
 	name := truncateBytes(fileTitle(series.Name), maxNameBytes-len(suffix)) + suffix
 	return Entry{
 		StableKey:      stableKey(file.ID, episodeID),

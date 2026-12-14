@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/crowquillx/silo-shoko-plugin/internal/topology"
+	"github.com/Ari-03-inc/shokolo/internal/topology"
 )
 
 func TestReconcileCreatesAndRemovesOwnedLeafLink(t *testing.T) {
@@ -19,10 +19,11 @@ func TestReconcileCreatesAndRemovesOwnedLeafLink(t *testing.T) {
 	if err := os.WriteFile(media, []byte("fixture"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	reconciler, err := NewReconciler(Config{Root: root, AllowedSourceRoots: []string{source}})
+	reconciler, err := NewReconciler(Config{Root: root, StateDir: t.TempDir(), AllowedSourceRoots: []string{source}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	plan := topology.Plan{Entries: []topology.Entry{{StableKey: "file:9/episode:42", LogicalPath: "Show/Season 01/Episode.mkv", TargetPath: media}}}
 	if _, err := reconciler.Reconcile(context.Background(), plan, false); err != nil {
 		t.Fatal(err)
@@ -43,10 +44,11 @@ func TestReconcileCreatesAndRemovesOwnedLeafLink(t *testing.T) {
 func TestReconcileDryRunDoesNotCreateOutputRoot(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "new-root")
 	source := t.TempDir()
-	reconciler, err := NewReconciler(Config{Root: root, AllowedSourceRoots: []string{source}})
+	reconciler, err := NewReconciler(Config{Root: root, StateDir: t.TempDir(), AllowedSourceRoots: []string{source}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	plan := topology.Plan{Entries: []topology.Entry{{StableKey: "file:1/episode:1", LogicalPath: "Show/Episode.mkv", TargetPath: filepath.Join(source, "episode.mkv")}}}
 	result, err := reconciler.Reconcile(context.Background(), plan, true)
 	if err != nil {
@@ -58,8 +60,8 @@ func TestReconcileDryRunDoesNotCreateOutputRoot(t *testing.T) {
 	if _, err := os.Stat(root); !os.IsNotExist(err) {
 		t.Fatalf("dry run created root: %v", err)
 	}
-	if _, err := os.Stat(ChangeJournalPath(root)); !os.IsNotExist(err) {
-		t.Fatalf("dry run created change journal: %v", err)
+	if !strings.HasSuffix(tailMarker(t, reconciler), ":0") {
+		t.Fatal("dry run published changes")
 	}
 }
 
@@ -76,10 +78,11 @@ func TestChangeJournalReplaysAfterRestart(t *testing.T) {
 		TargetPath:  media,
 	}}}
 
-	reconciler, err := NewReconciler(Config{Root: root, AllowedSourceRoots: []string{source}})
+	reconciler, err := NewReconciler(Config{Root: root, StateDir: t.TempDir(), AllowedSourceRoots: []string{source}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	if _, err := reconciler.Reconcile(context.Background(), plan, true); err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +90,7 @@ func TestChangeJournalReplaysAfterRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(initialPaths) != 0 || markerBefore != "0" {
+	if len(initialPaths) != 0 || !strings.HasSuffix(markerBefore, ":0") {
 		t.Fatalf("initial PollChanges = paths %v, marker %q", initialPaths, markerBefore)
 	}
 	if _, err := reconciler.Reconcile(context.Background(), plan, false); err != nil {
@@ -100,17 +103,18 @@ func TestChangeJournalReplaysAfterRestart(t *testing.T) {
 	if len(paths) != 1 || paths[0] != filepath.Join(root, "Show", "Season 01", "Episode.mkv") {
 		t.Fatalf("paths = %v", paths)
 	}
-	if marker != "1" {
+	if !strings.HasSuffix(marker, ":1") {
 		t.Fatalf("marker = %q, want 1", marker)
 	}
 
 	// A newly-created reconciler must read the same journal and replay from the
 	// old cursor; the journal is not process memory.
-	restarted, err := NewReconciler(Config{Root: root, AllowedSourceRoots: []string{source}})
+	restarted, err := NewReconciler(Config{Root: root, StateDir: reconciler.Store().Dir(), AllowedSourceRoots: []string{source}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	replayed, next, err := restarted.PollChanges(context.Background(), "0")
+	t.Cleanup(func() { restarted.Close() })
+	replayed, next, err := restarted.PollChanges(context.Background(), markerBefore)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,10 +137,12 @@ func TestReconcileMovesChangedLogicalPathAndJournalsBothPaths(t *testing.T) {
 	if err := os.WriteFile(media, []byte("fixture"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	reconciler, err := NewReconciler(Config{Root: root, AllowedSourceRoots: []string{source}})
+	reconciler, err := NewReconciler(Config{Root: root, StateDir: t.TempDir(), AllowedSourceRoots: []string{source}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
+	markerBefore := tailMarker(t, reconciler)
 	first := topology.Plan{Entries: []topology.Entry{{StableKey: "file:9/episode:42", LogicalPath: "Old/Episode.mkv", TargetPath: media}}}
 	second := topology.Plan{Entries: []topology.Entry{{StableKey: "file:9/episode:42", LogicalPath: "New/Episode.mkv", TargetPath: media}}}
 	if _, err := reconciler.Reconcile(context.Background(), first, false); err != nil {
@@ -151,7 +157,7 @@ func TestReconcileMovesChangedLogicalPathAndJournalsBothPaths(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(root, "New", "Episode.mkv")); err != nil {
 		t.Fatalf("new link missing: %v", err)
 	}
-	paths, _, err := reconciler.PollChanges(context.Background(), "0")
+	paths, _, err := reconciler.PollChanges(context.Background(), markerBefore)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,10 +175,11 @@ func TestPollChangesReportsMarkersItCannotUse(t *testing.T) {
 	if err := os.WriteFile(media, []byte("fixture"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	reconciler, err := NewReconciler(Config{Root: root, AllowedSourceRoots: []string{source}})
+	reconciler, err := NewReconciler(Config{Root: root, StateDir: t.TempDir(), AllowedSourceRoots: []string{source}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	ctx := context.Background()
 	for _, marker := range []string{"not-a-marker", "-1", "1.5", "1"} {
 		if _, _, err := reconciler.PollChanges(ctx, marker); !errors.Is(err, ErrUnusableMarker) {
@@ -185,18 +192,19 @@ func TestPollChangesReportsMarkersItCannotUse(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The journal's own tail is a usable marker with nothing after it.
-	paths, next, err := reconciler.PollChanges(ctx, "1")
-	if err != nil || len(paths) != 0 || next != "1" {
+	tail := tailMarker(t, reconciler)
+	paths, next, err := reconciler.PollChanges(ctx, tail)
+	if err != nil || len(paths) != 0 || next != tail {
 		t.Fatalf("PollChanges at the tail = paths %v, marker %q, err %v", paths, next, err)
 	}
-	paths, next, err = reconciler.PollChanges(ctx, "57")
+	paths, next, err = reconciler.PollChanges(ctx, strings.TrimSuffix(tail, ":1")+":57")
 	if !errors.Is(err, ErrUnusableMarker) || len(paths) != 0 || next != "" {
 		t.Fatalf("PollChanges ahead of the tail = paths %v, marker %q, err %v; want ErrUnusableMarker and no marker", paths, next, err)
 	}
 }
 
 func TestNewReconcilerRejectsOverlappingRoots(t *testing.T) {
-	if _, err := NewReconciler(Config{Root: "/media/anime/vfs", AllowedSourceRoots: []string{"/media/anime"}}); err == nil {
+	if _, err := NewReconciler(Config{Root: "/media/anime/vfs", StateDir: t.TempDir(), AllowedSourceRoots: []string{"/media/anime"}}); err == nil {
 		t.Fatal("overlapping roots accepted")
 	}
 }
@@ -215,12 +223,26 @@ func touch(t *testing.T, path string) {
 	}
 }
 
-func newReconciler(t *testing.T, root string, sources ...string) *Reconciler {
+func tailMarker(t *testing.T, r *Reconciler) string {
 	t.Helper()
-	reconciler, err := NewReconciler(Config{Root: root, AllowedSourceRoots: sources})
+	marker, err := r.CurrentMarker(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
+	return marker
+}
+
+func newReconciler(t *testing.T, root string, sources ...string) *Reconciler {
+	t.Helper()
+	return testReconciler(t, t.TempDir(), root, sources...)
+}
+func testReconciler(t *testing.T, dir, root string, sources ...string) *Reconciler {
+	t.Helper()
+	reconciler, err := NewReconciler(Config{Root: root, StateDir: dir, AllowedSourceRoots: sources})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reconciler.Close() })
 	return reconciler
 }
 
@@ -251,12 +273,13 @@ func TestReconcileRecoversAfterPathMapCorrection(t *testing.T) {
 		link("a", "S/Season 01/a.mkv", filepath.Join(oldSource, "a.mkv")),
 		link("gone", "S/Season 01/gone.mkv", filepath.Join(oldSource, "gone.mkv")),
 	}}
-	if _, err := newReconciler(t, root, oldSource).Reconcile(ctx, first, false); err != nil {
+	dir := t.TempDir()
+	if _, err := testReconciler(t, dir, root, oldSource).Reconcile(ctx, first, false); err != nil {
 		t.Fatal(err)
 	}
 
 	second := topology.Plan{Entries: []topology.Entry{link("a", "S/Season 01/a.mkv", filepath.Join(newSource, "a.mkv"))}}
-	result, err := newReconciler(t, root, newSource).Reconcile(ctx, second, false)
+	result, err := testReconciler(t, dir, root, newSource).Reconcile(ctx, second, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,6 +300,7 @@ func TestReconcileLinksEverythingElseWhenOneNameIsTooLong(t *testing.T) {
 	reconciler := newReconciler(t, root, source)
 	ctx := context.Background()
 
+	markerBefore := tailMarker(t, reconciler)
 	longName := "S/Season 01/" + strings.Repeat("x", 300) + ".mkv"
 	result, err := reconciler.Reconcile(ctx, topology.Plan{Entries: []topology.Entry{
 		link("a", "S/Season 01/a.mkv", filepath.Join(source, "a.mkv")),
@@ -291,7 +315,7 @@ func TestReconcileLinksEverythingElseWhenOneNameIsTooLong(t *testing.T) {
 	resolvesTo(t, filepath.Join(root, "S/Season 01/a.mkv"), filepath.Join(source, "a.mkv"))
 
 	// The journal reports only the link that was really written.
-	paths, _, err := reconciler.PollChanges(ctx, "0")
+	paths, _, err := reconciler.PollChanges(ctx, markerBefore)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -541,6 +565,24 @@ func TestTargetValidatorAgreesWithValidateTarget(t *testing.T) {
 	for _, target := range []string{filepath.Join(root, "show", "escape.mkv"), filepath.Join(root, "escape-dir", "secret.mkv")} {
 		if _, err := validator.validate(target); !errors.Is(err, ErrOutsideRoot) {
 			t.Errorf("escape %q accepted: %v", target, err)
+		}
+	}
+}
+
+func TestStateDirRejectsAliasedMediaPaths(t *testing.T) {
+	root, source := t.TempDir(), t.TempDir()
+	for _, media := range []string{root, source} {
+		alias := filepath.Join(t.TempDir(), "alias")
+		if err := os.Symlink(media, alias); err != nil {
+			t.Fatal(err)
+		}
+		cfg := Config{Root: root, AllowedSourceRoots: []string{source}, StateDir: filepath.Join(alias, "state")}
+		if r, err := NewReconciler(cfg); err == nil {
+			r.Close()
+			t.Fatalf("state_dir accepted through alias to %s", media)
+		}
+		if _, err := os.Stat(cfg.StateDir); !os.IsNotExist(err) {
+			t.Fatalf("created state in %s: %v", media, err)
 		}
 	}
 }

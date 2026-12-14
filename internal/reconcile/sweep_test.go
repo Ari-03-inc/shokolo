@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/crowquillx/silo-shoko-plugin/internal/shoko"
-	"github.com/crowquillx/silo-shoko-plugin/internal/vfs"
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/vfs"
 )
 
 func newSweepEngine(t *testing.T, fake *fakeShoko) (*Engine, string) {
@@ -27,10 +27,11 @@ func newSweepEngine(t *testing.T, fake *fakeShoko) (*Engine, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: outputRoot, AllowedSourceRoots: []string{sourceRoot}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: outputRoot, StateDir: t.TempDir(), AllowedSourceRoots: []string{sourceRoot}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	engine, err := New(Config{Client: client, Reconciler: reconciler, ManagedFolderMap: map[int]string{1: sourceRoot}})
 	if err != nil {
 		t.Fatal(err)

@@ -13,10 +13,10 @@ import (
 	"time"
 	"unicode"
 
-	"google.golang.org/protobuf/types/known/structpb"
-
+	"github.com/Ari-03-inc/shokolo/internal/identity"
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
-	"github.com/crowquillx/silo-shoko-plugin/internal/shoko"
+	"google.golang.org/protobuf/types/known/structpb"
 )
 
 // A show is a Shoko group, so its details are built from every series in the
@@ -107,7 +107,7 @@ func firstError(details []seriesDetails, pick func(seriesDetails) error) error {
 }
 
 func logDetailError(field string, err error) {
-	fmt.Fprintf(os.Stderr, "shokoanime: leaving out %s: %v\n", field, err)
+	fmt.Fprintf(os.Stderr, "shokolo: leaving out %s: %v\n", field, err)
 }
 
 func mainSeries(members []shoko.Series, mainSeriesID int) shoko.Series {
@@ -477,7 +477,7 @@ func episodeRecord(season, number int, episode shoko.Episode) *pluginv1.EpisodeR
 		Title:         episodeTitle(episode),
 		Overview:      sanitizeDescription(episode.Description),
 		StillPath:     episodeStill(episode.Images),
-		ProviderId:    fmt.Sprintf("episode:%d", episode.IDs.ID),
+		ProviderId:    identity.FormatProviderID("episode", episode.IDs.ID),
 		ProviderIds:   idsStruct(episodeIDs(episode)),
 	}
 	if episode.AniDB != nil {

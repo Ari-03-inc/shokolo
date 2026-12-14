@@ -11,6 +11,7 @@ func TestDecodeConnection(t *testing.T) {
 	value, err := structpb.NewStruct(map[string]any{
 		"base_url":           "http://shoko:8111",
 		"api_key":            "secret",
+		"state_dir":          "/var/lib/shokolo",
 		"vfs_root":           "/srv/silo/shoko-vfs",
 		"managed_folder_map": `{"1":"/media/anime"}`,
 	})
@@ -20,6 +21,15 @@ func TestDecodeConnection(t *testing.T) {
 	cfg, err := Decode([]*pluginv1.ConfigEntry{{Key: connectionKey, Value: value}})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if cfg.StateDir != "/var/lib/shokolo" {
+		t.Fatalf("state_dir = %q", cfg.StateDir)
+	}
+	for _, dir := range []string{"relative", "/srv/silo", "/srv/silo/shoko-vfs/state", "/media/anime", "/media/anime/state"} {
+		cfg.StateDir = dir
+		if cfg.Validate() == nil {
+			t.Errorf("accepted invalid state_dir %q", dir)
+		}
 	}
 	if cfg.ManagedFolderMap[1] != "/media/anime" {
 		t.Fatalf("managed folder map = %#v", cfg.ManagedFolderMap)

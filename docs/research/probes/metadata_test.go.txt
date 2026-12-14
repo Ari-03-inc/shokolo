@@ -1,0 +1,85 @@
+package metadata
+
+import (
+	"context"
+	"testing"
+
+	v1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"github.com/Silo-Server/silo-server/internal/naming"
+	"google.golang.org/protobuf/types/known/structpb"
+)
+
+// Exercise the host's parser, match selection and plugin adapter with synthetic RPC responses.
+func TestShokoloProbe(t *testing.T) {
+	const title = "Space Trio"
+	const id = "group:42"
+	for _, c := range []struct {
+		name, folder, trusted, returned string
+		wantMatch                       bool
+	}{
+		{"dated", "Space Trio (2024)", "", "", true},
+		{"undated", "Space Trio", "", "", false},
+		{"different-title", "Unrelated (2024)", "", "", false},
+		{"trusted-unconfirmed", "Space Trio (2024)", "999", "", false},
+		{"trusted-confirmed", "Unrelated (2024)", "999", "999", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			file := "/library/" + c.folder + "/Season 02/Space Trio S02E01 [Shoko Group=42] [Shoko Episode=81].mkv"
+			parsed := naming.ParseFilename(file, "series", "/library")
+			if parsed.SeasonNum != 2 || parsed.EpisodeNum != 1 {
+				t.Fatalf("unexpected coordinates %+v", parsed)
+			}
+			h := newTestHarness()
+			h.service.seasonRepo = newFakeSeasonRepo()
+			h.service.episodeRepo = newFakeEpisodeRepo()
+			h.service.providerIDRepo = storingProviderIDRepo{newFakeProviderIDRepo()}
+			ids := &structpb.Struct{Fields: map[string]*structpb.Value{"shoko": structpb.NewStringValue(id)}}
+			if c.returned != "" {
+				ids.Fields["tmdb"] = structpb.NewStringValue(c.returned)
+			}
+			f := &fakePluginMetadataClient{
+				searchResponse: &v1.SearchMetadataResponse{Results: []*v1.ProviderSearchResult{{
+					ProviderId: id, ProviderIds: ids, Title: title, OriginalTitle: title, Year: 2024, ItemType: "series",
+				}}},
+				response: &v1.GetMetadataResponse{Item: &v1.MetadataItem{
+					Title: title, ItemType: "series", Year: 2024, ProviderId: id, ProviderIds: ids,
+				}},
+				imagesResponse: &v1.GetImagesResponse{},
+				seasonsResp:    &v1.GetSeasonsResponse{Seasons: []*v1.SeasonRecord{{SeasonNumber: 2, Title: "The Return"}}},
+				episodesResp:   &v1.GetEpisodesResponse{Episodes: []*v1.EpisodeRecord{{SeasonNumber: 2, EpisodeNumber: 1, Title: "First", ProviderId: "episode:81"}}},
+			}
+			p, err := NewPluginProviderWithClientFactory(map[string]string{
+				"plugin_installation_id": "1", "capability_id": "shoko",
+			}, func(context.Context, int, string) (pluginMetadataClient, error) { return f, nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			hints := &MatchHints{Title: parsed.Title, Year: parsed.Year, TmdbID: c.trusted, Type: "series", FilePath: file, RepresentativeFilePath: file}
+			r, err := h.service.ProcessWithProviders(t.Context(), ProcessRequest{Hints: hints, Mode: ModeInitialMatch}, []Provider{p})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("parsed=%q year=%d query=%q ids=%v outcome=%s updated=%v", parsed.Title, parsed.Year, f.searchReq.GetQuery(), f.searchReq.GetProviderIds().AsMap(), r.Decision.Outcome, r.Updated)
+			if f.searchReq.GetProviderIds().AsMap()["_filepath"] != file || r.Updated != c.wantMatch {
+				t.Fatal("unexpected path hint or match result")
+			}
+			if !r.Updated {
+				return
+			}
+			if f.getMetadataReq.GetProviderId() != id || f.getMetadataReq.GetFilePath() != file || f.getSeasonsReq.GetSeriesProviderId() != id || f.getEpisodesReq.GetSeriesProviderId() != id {
+				t.Fatal("unexpected details or child requests")
+			}
+			f.searchReq = nil
+			f.getMetadataReq = nil
+			_, err = h.service.ProcessWithProviders(t.Context(), ProcessRequest{ContentID: r.ContentID, Mode: ModeScheduledRefresh}, []Provider{p})
+			if err != nil {
+				t.Fatal(err)
+			}
+			refresh := f.searchReq.GetProviderIds().AsMap()
+			t.Logf("refresh ids=%v", refresh)
+			if refresh["shoko"] != id || refresh["_filepath"] != nil || f.getMetadataReq.GetProviderId() != id {
+				t.Fatal("unexpected refresh identity")
+			}
+		})
+	}
+}

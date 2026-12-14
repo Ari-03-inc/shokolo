@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/crowquillx/silo-shoko-plugin/internal/reconcile"
+	"github.com/Ari-03-inc/shokolo/internal/reconcile"
 )
 
 // HubPath and Feeds name Shoko's aggregate hub and the feeds it pushes. Daily

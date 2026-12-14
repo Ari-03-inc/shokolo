@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,12 +15,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/crowquillx/silo-shoko-plugin/internal/live"
-	"github.com/crowquillx/silo-shoko-plugin/internal/reconcile"
-	"github.com/crowquillx/silo-shoko-plugin/internal/shoko"
-	"github.com/crowquillx/silo-shoko-plugin/internal/silocatalog"
-	"github.com/crowquillx/silo-shoko-plugin/internal/topology"
-	"github.com/crowquillx/silo-shoko-plugin/internal/vfs"
+	"github.com/Ari-03-inc/shokolo/internal/live"
+	"github.com/Ari-03-inc/shokolo/internal/reconcile"
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/silocatalog"
+	"github.com/Ari-03-inc/shokolo/internal/topology"
+	"github.com/Ari-03-inc/shokolo/internal/vfs"
 )
 
 func TestMain(m *testing.M) {
@@ -154,10 +155,11 @@ func newLiveFixture(t *testing.T) *liveFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: fixture.root, AllowedSourceRoots: []string{sourceRoot}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: fixture.root, StateDir: t.TempDir(), AllowedSourceRoots: []string{sourceRoot}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	engine, err := reconcile.New(reconcile.Config{Client: client, Reconciler: reconciler, ManagedFolderMap: map[int]string{1: sourceRoot}})
 	if err != nil {
 		t.Fatal(err)
@@ -289,9 +291,7 @@ func TestLiveUpdatesCatchUpWithACrawl(t *testing.T) {
 	}
 
 	// A VFS built before snapshots existed is crawled once to make one.
-	if err := os.Remove(vfs.SnapshotPath(fixture.root)); err != nil {
-		t.Fatal(err)
-	}
+	modifySnapshot(t, fixture.updates.reconciler, "DELETE FROM snapshot")
 	fixture.updates.Apply(ctx, live.Batch{VFS: reconcile.Changes{Files: []int{9}}})
 	fixture.waitForCrawl(t)
 	if info, err := fixture.updates.engine.Snapshot(ctx); err != nil || !info.Exists {
@@ -437,9 +437,7 @@ func TestLiveUpdatesRetryChangesThatCouldNotBeApplied(t *testing.T) {
 		t.Fatal(err)
 	}
 	// An unreadable snapshot fails every apply.
-	if err := os.WriteFile(vfs.SnapshotPath(fixture.root), []byte("{"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	modifySnapshot(t, fixture.updates.reconciler, "UPDATE snapshot SET data='{'")
 	batch := live.Batch{VFS: reconcile.Changes{Files: []int{9}}}
 	for attempt := 1; attempt < maxApplyFailures; attempt++ {
 		retry := fixture.updates.Apply(ctx, batch)
@@ -475,5 +473,18 @@ func TestInBuiltOrderKeepsTheSeasonsTheVFSHas(t *testing.T) {
 	want := []shoko.Series{series(7, "seven now"), series(8, "eight then")}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("inBuiltOrder = %#v, want %#v", got, want)
+	}
+}
+
+// Exercise recovery from external deletion and corruption through a second connection.
+func modifySnapshot(t *testing.T, r *vfs.Reconciler, statement string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(r.Store().Dir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(statement); err != nil {
+		t.Fatal(err)
 	}
 }

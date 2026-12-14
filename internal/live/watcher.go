@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/crowquillx/silo-shoko-plugin/internal/signalr"
+	"github.com/Ari-03-inc/shokolo/internal/signalr"
 )
 
 // Handler does the work that Shoko's events call for.
@@ -141,7 +141,7 @@ func (w *Watcher) Run(ctx context.Context) {
 		if time.Since(started) > stableAfter {
 			backoff = minBackoff
 		}
-		w.config.Logf("shokoanime: Shoko event connection lost, retrying in %s: %v", backoff, err)
+		w.config.Logf("shokolo: Shoko event connection lost, retrying in %s: %v", backoff, err)
 		if w.config.OnDisconnect != nil {
 			w.config.OnDisconnect(err)
 		}
@@ -172,9 +172,9 @@ func (w *Watcher) listen(ctx context.Context, reconnect bool, onConnect func()) 
 	defer w.setConnected(false)
 	onConnect()
 	if reconnect {
-		w.config.Logf("shokoanime: reconnected to Shoko events")
+		w.config.Logf("shokolo: reconnected to Shoko events")
 	} else {
-		w.config.Logf("shokoanime: listening to Shoko events")
+		w.config.Logf("shokolo: listening to Shoko events")
 	}
 	go w.handler.Connected(ctx, reconnect)
 	for {
@@ -190,7 +190,7 @@ func (w *Watcher) listen(ctx context.Context, reconnect bool, onConnect func()) 
 			// is one the server does not have.
 			var joined []string
 			if len(invocation.Arguments) > 0 && json.Unmarshal(invocation.Arguments[0], &joined) == nil {
-				w.config.Logf("shokoanime: receiving Shoko's %s events", strings.Join(joined, ", "))
+				w.config.Logf("shokolo: receiving Shoko's %s events", strings.Join(joined, ", "))
 			}
 			continue
 		}

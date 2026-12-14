@@ -13,9 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"google.golang.org/protobuf/types/known/structpb"
-
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"google.golang.org/protobuf/types/known/structpb"
 )
 
 const (
@@ -40,7 +39,7 @@ var shokoGenerations = []shokoGeneration{
 		folderRoute:  "/ImportFolder",
 		location:     `{"ID":1,"FileID":100,"ImportFolderID":1,"RelativePath":"Show/ep1.mkv","IsAccessible":true}`,
 		poster:       `{"ID":11,"Type":"Poster","Source":"AniDB","RelativeFilepath":"/11","Preferred":true,"Disabled":false}`,
-		wantPoster:   "shoko://image/AniDB/Poster/11",
+		wantPoster:   "shokolo://image/AniDB/Poster/11",
 		wantImageURL: "/api/v3/Image/AniDB/Poster/11",
 	},
 	{
@@ -48,7 +47,7 @@ var shokoGenerations = []shokoGeneration{
 		folderRoute:  "/ManagedFolder",
 		location:     `{"ID":1,"FileID":100,"ManagedFolderID":1,"RelativePath":"/Show/ep1.mkv","IsAccessible":true}`,
 		poster:       fmt.Sprintf(`{"ID":11,"UID":%q,"Type":"Poster","Source":"AniDB","Available":true,"Preferred":true,"Disabled":false}`, compatPosterID),
-		wantPoster:   "shoko://image/" + compatPosterID,
+		wantPoster:   "shokolo://image/" + compatPosterID,
 		wantImageURL: "/api/v3/Image/" + compatPosterID,
 	},
 }
@@ -96,6 +95,7 @@ func configuredRuntime(t *testing.T, baseURL, apiKey, folderMap, vfsRoot string)
 	value, err := structpb.NewStruct(map[string]any{
 		"base_url":           baseURL,
 		"api_key":            apiKey,
+		"state_dir":          t.TempDir(),
 		"vfs_root":           vfsRoot,
 		"managed_folder_map": folderMap,
 	})
@@ -106,6 +106,11 @@ func configuredRuntime(t *testing.T, baseURL, apiKey, folderMap, vfsRoot string)
 	if _, err := runtime.Configure(context.Background(), &pluginv1.ConfigureRequest{Config: []*pluginv1.ConfigEntry{{Key: "connection", Value: value}}}); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if runtime.reconciler != nil {
+			runtime.reconciler.Close()
+		}
+	})
 	t.Cleanup(runtime.cancelBackgroundCrawl)
 	// Registered after the test's temporary directories, so it runs before
 	// they are removed.
@@ -228,7 +233,7 @@ func TestPluginWorksOnBothShokoGenerations(t *testing.T) {
 			if records := gallery.GetImages(); len(records) != 1 || records[0].GetUrl() != generation.wantPoster || records[0].SeasonNumber == nil || records[0].GetSeasonNumber() != 1 {
 				t.Fatalf("season gallery = %#v, want the season's poster marked season 1", records)
 			}
-			resolvedImage, err := metadata.ResolveImageURL(ctx, &pluginv1.ResolveImageURLRequest{Path: strings.TrimPrefix(generation.wantPoster, "shoko://")})
+			resolvedImage, err := metadata.ResolveImageURL(ctx, &pluginv1.ResolveImageURLRequest{Path: strings.TrimPrefix(generation.wantPoster, "shokolo://")})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -450,6 +455,7 @@ func TestConfigureStopsRunningBackgroundCrawl(t *testing.T) {
 	value, err := structpb.NewStruct(map[string]any{
 		"base_url":           server.URL,
 		"api_key":            compatAPIKey,
+		"state_dir":          t.TempDir(),
 		"vfs_root":           filepath.Join(t.TempDir(), "other-vfs"),
 		"managed_folder_map": fmt.Sprintf(`{"1":%q}`, source),
 	})
@@ -508,7 +514,7 @@ func TestFirstPollAfterTheInitialCrawlScansTheWholeVFS(t *testing.T) {
 	if got := first.GetSourcePaths(); len(got) != 1 || filepath.Dir(got[0]) != outputRoot {
 		t.Fatalf("first poll after the crawl = paths %v, want one path directly in %s", got, outputRoot)
 	}
-	if first.GetNextMarker() == "" || first.GetNextMarker() == "0" {
+	if first.GetNextMarker() == "" || strings.HasSuffix(first.GetNextMarker(), ":0") {
 		t.Fatalf("first poll marker = %q, want the journal tail", first.GetNextMarker())
 	}
 	next := pollWithin(t, scanner, first.GetNextMarker(), time.Second)
@@ -547,16 +553,16 @@ func TestPollHandsAPendingCrawlToTheBackground(t *testing.T) {
 	task := &scheduledTaskServer{runtime: runtime, stepBudget: 20 * time.Millisecond}
 	scanner := &scanSourceServer{runtime: runtime}
 	start := pollWithin(t, scanner, "", time.Second)
-	if start.GetNextMarker() != "0" {
-		t.Fatalf("first poll on an empty VFS = marker %q, want 0", start.GetNextMarker())
+	if !strings.HasSuffix(start.GetNextMarker(), ":0") {
+		t.Fatalf("first poll on an empty VFS = marker %q, want sequence 0", start.GetNextMarker())
 	}
 	if _, err := task.Run(context.Background(), &pluginv1.RunScheduledTaskRequest{TaskKey: "reconcile"}); err != nil {
 		t.Fatal(err)
 	}
 	runtime.cancelBackgroundCrawl()
 
-	during := pollWithin(t, scanner, "0", time.Second)
-	if len(during.GetSourcePaths()) != 0 || during.GetNextMarker() != "0" {
+	during := pollWithin(t, scanner, start.GetNextMarker(), time.Second)
+	if len(during.GetSourcePaths()) != 0 || during.GetNextMarker() != start.GetNextMarker() {
 		t.Fatalf("poll with a pending crawl = paths %v, marker %q", during.GetSourcePaths(), during.GetNextMarker())
 	}
 	if !runtime.backgroundCrawlRunning() {
@@ -565,7 +571,7 @@ func TestPollHandsAPendingCrawlToTheBackground(t *testing.T) {
 
 	close(release)
 	waitForBackgroundCrawl(t, runtime)
-	after := pollWithin(t, scanner, "0", time.Second)
+	after := pollWithin(t, scanner, start.GetNextMarker(), time.Second)
 	if len(after.GetSourcePaths()) != 1 || filepath.Dir(filepath.Dir(filepath.Dir(after.GetSourcePaths()[0]))) != outputRoot {
 		t.Fatalf("poll after the crawl = paths %v, want the new link", after.GetSourcePaths())
 	}
@@ -575,7 +581,7 @@ func pollWithin(t *testing.T, scanner *scanSourceServer, marker string, limit ti
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
-	response, err := scanner.PollChanges(ctx, &pluginv1.PollChangesRequest{CapabilityId: "shoko", Marker: marker})
+	response, err := scanner.PollChanges(ctx, &pluginv1.PollChangesRequest{CapabilityId: "shokolo", Marker: marker})
 	if err != nil {
 		t.Fatalf("poll with marker %q: %v", marker, err)
 	}
@@ -607,6 +613,7 @@ func TestS3ImageModeFallsBackToShokoWhenTheCopyFails(t *testing.T) {
 	value, err := structpb.NewStruct(map[string]any{
 		"base_url":             "http://shoko.invalid:8111",
 		"api_key":              compatAPIKey,
+		"state_dir":            t.TempDir(),
 		"vfs_root":             filepath.Join(t.TempDir(), "vfs"),
 		"managed_folder_map":   fmt.Sprintf(`{"1":%q}`, source),
 		"image_mode":           "s3",
@@ -622,6 +629,11 @@ func TestS3ImageModeFallsBackToShokoWhenTheCopyFails(t *testing.T) {
 	if _, err := runtime.Configure(context.Background(), &pluginv1.ConfigureRequest{Config: []*pluginv1.ConfigEntry{{Key: "connection", Value: value}}}); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if runtime.reconciler != nil {
+			runtime.reconciler.Close()
+		}
+	})
 	t.Cleanup(runtime.cancelBackgroundCrawl)
 	if runtime.images == nil {
 		t.Fatal("the S3 image mode built no image store")
@@ -651,7 +663,7 @@ func TestUnusableSettingsAreReportedByCallsNotByConfigure(t *testing.T) {
 	folderMap := fmt.Sprintf(`{"1":%q}`, source)
 	vfsRoot := filepath.Join(t.TempDir(), "vfs")
 	complete := func(overrides map[string]any) map[string]any {
-		values := map[string]any{"base_url": "http://127.0.0.1:1", "api_key": compatAPIKey, "vfs_root": vfsRoot, "managed_folder_map": folderMap}
+		values := map[string]any{"base_url": "http://127.0.0.1:1", "api_key": compatAPIKey, "vfs_root": vfsRoot, "state_dir": t.TempDir(), "managed_folder_map": folderMap}
 		for key, value := range overrides {
 			if value == nil {
 				delete(values, key)
@@ -680,14 +692,14 @@ func TestUnusableSettingsAreReportedByCallsNotByConfigure(t *testing.T) {
 		values map[string]any
 		want   string
 	}{
-		{"no settings", nil, "shokoanime: not configured: connection config is required"},
-		{"empty settings", map[string]any{}, "shokoanime: not configured: connection config is required"},
-		{"blank settings", map[string]any{"base_url": "", "api_key": "", "vfs_root": "", "managed_folder_map": ""}, "shokoanime: not configured: connection config is required"},
-		{"missing URL", complete(map[string]any{"base_url": nil}), "shokoanime: not configured: base_url is required"},
-		{"bad URL", complete(map[string]any{"base_url": "shoko:8111"}), "shokoanime: not configured: base_url must be an http or https URL"},
-		{"missing API key", complete(map[string]any{"api_key": ""}), "shokoanime: not configured: api_key is required"},
-		{"missing VFS root", complete(map[string]any{"vfs_root": nil}), "shokoanime: not configured: vfs_root must be an absolute path"},
-		{"malformed folder map", complete(map[string]any{"managed_folder_map": "{"}), "shokoanime: not configured: decode managed_folder_map"},
+		{"no settings", nil, "shokolo: not configured: connection config is required"},
+		{"empty settings", map[string]any{}, "shokolo: not configured: connection config is required"},
+		{"blank settings", map[string]any{"base_url": "", "api_key": "", "vfs_root": "", "managed_folder_map": ""}, "shokolo: not configured: connection config is required"},
+		{"missing URL", complete(map[string]any{"base_url": nil}), "shokolo: not configured: base_url is required"},
+		{"bad URL", complete(map[string]any{"base_url": "shoko:8111"}), "shokolo: not configured: base_url must be an http or https URL"},
+		{"missing API key", complete(map[string]any{"api_key": ""}), "shokolo: not configured: api_key is required"},
+		{"missing VFS root", complete(map[string]any{"vfs_root": nil}), "shokolo: not configured: vfs_root must be an absolute path"},
+		{"malformed folder map", complete(map[string]any{"managed_folder_map": "{"}), "shokolo: not configured: decode managed_folder_map"},
 		{"overlapping roots", complete(map[string]any{"vfs_root": filepath.Join(source, "vfs")}), "overlaps managed-folder 1 root"},
 	}
 	for _, tt := range tests {
@@ -733,7 +745,7 @@ func TestUnusableSettingsAreReportedByCallsNotByConfigure(t *testing.T) {
 					return err
 				},
 				"poll": func() error {
-					_, err := (&scanSourceServer{runtime: runtime}).PollChanges(ctx, &pluginv1.PollChangesRequest{CapabilityId: "shoko"})
+					_, err := (&scanSourceServer{runtime: runtime}).PollChanges(ctx, &pluginv1.PollChangesRequest{CapabilityId: "shokolo"})
 					return err
 				},
 			}
@@ -796,6 +808,7 @@ func TestConfigureReplacesSettingsEitherWay(t *testing.T) {
 	value, err := structpb.NewStruct(map[string]any{
 		"base_url":           working.BaseURL,
 		"api_key":            working.APIKey,
+		"state_dir":          t.TempDir(),
 		"vfs_root":           working.VFSRoot,
 		"managed_folder_map": fmt.Sprintf(`{"1":%q}`, source),
 	})
@@ -810,9 +823,27 @@ func TestConfigureReplacesSettingsEitherWay(t *testing.T) {
 	}
 }
 
-// A marker ahead of the journal means the VFS root was wiped or recreated and
-// the journal started again. The source starts over like a first poll instead
-// of skipping every change until the new journal passes the old marker.
+func TestPollRepairsLostJournalBeforeFirstCommit(t *testing.T) {
+	source, _ := mediaFixture(t)
+	root := t.TempDir()
+	runtime := configuredRuntime(t, "http://127.0.0.1:1", compatAPIKey, fmt.Sprintf(`{"1":%q}`, source), root)
+	scanner := &scanSourceServer{runtime: runtime}
+	first := pollWithin(t, scanner, "", time.Second)
+	if len(first.GetSourcePaths()) != 0 || !strings.HasSuffix(first.GetNextMarker(), ":0") {
+		t.Fatal(first)
+	}
+	repair := pollWithin(t, scanner, "06d17ea7-9fe2-4a13-912a-e9bfdeef5cd3:12", time.Second)
+	if paths := repair.GetSourcePaths(); len(paths) != 1 || filepath.Dir(paths[0]) != root || repair.GetNextMarker() != first.GetNextMarker() {
+		t.Fatal(repair)
+	}
+	waitForThemeSync(t, runtime)
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+		t.Fatal(entries, err)
+	}
+}
+
+// Invalid and legacy markers require a repair scan. Removing only the
+// output root leaves the local journal intact.
 func TestPollStartsOverWhenTheMarkerIsNotInTheJournal(t *testing.T) {
 	generation := shokoGenerations[1]
 	server := httptest.NewServer(generation.handler(t))
@@ -835,7 +866,7 @@ func TestPollStartsOverWhenTheMarkerIsNotInTheJournal(t *testing.T) {
 	}
 	reconcileVFS()
 	tail := pollWithin(t, scanner, "", time.Second).GetNextMarker()
-	if tail == "" || tail == "0" {
+	if tail == "" || strings.HasSuffix(tail, ":0") {
 		t.Fatalf("marker after the first build = %q", tail)
 	}
 
@@ -847,24 +878,23 @@ func TestPollStartsOverWhenTheMarkerIsNotInTheJournal(t *testing.T) {
 		}
 	}
 
-	// The VFS root is deleted: the journal is gone and its sequence restarts.
-	// The first poll started a theme sync that writes into the root.
+	// The VFS root is deleted: the local journal survives.
+	// Let the first poll’s background theme sync finish before deleting the root.
 	waitForThemeSync(t, runtime)
 	if err := os.RemoveAll(outputRoot); err != nil {
 		t.Fatal(err)
 	}
 	emptied := pollWithin(t, scanner, tail, time.Second)
-	if len(emptied.GetSourcePaths()) != 0 || emptied.GetNextMarker() != "0" {
-		t.Fatalf("poll after the root was deleted = paths %v, marker %q; want none and marker 0", emptied.GetSourcePaths(), emptied.GetNextMarker())
+	if len(emptied.GetSourcePaths()) != 0 || emptied.GetNextMarker() != tail {
+		t.Fatalf("poll after the root was deleted = paths %v, marker %q; want none and the same persistent marker", emptied.GetSourcePaths(), emptied.GetNextMarker())
 	}
 	reconcileVFS()
 	rebuilt := pollWithin(t, scanner, emptied.GetNextMarker(), time.Second)
-	if len(rebuilt.GetSourcePaths()) == 0 || rebuilt.GetNextMarker() == "0" {
+	if len(rebuilt.GetSourcePaths()) == 0 || rebuilt.GetNextMarker() == tail {
 		t.Fatalf("poll after the rebuild = paths %v, marker %q; want the rebuilt links", rebuilt.GetSourcePaths(), rebuilt.GetNextMarker())
 	}
 
-	// The same deletion, but the rebuild lands before the next poll: the stale
-	// marker is still ahead of the short new journal.
+	// An obsolete marker still triggers a full scan after a rebuild.
 	stale := "100000"
 	waitForThemeSync(t, runtime)
 	if err := os.RemoveAll(outputRoot); err != nil {
@@ -872,7 +902,7 @@ func TestPollStartsOverWhenTheMarkerIsNotInTheJournal(t *testing.T) {
 	}
 	reconcileVFS()
 	resynced := pollWithin(t, scanner, stale, time.Second)
-	if got := resynced.GetSourcePaths(); len(got) != 1 || filepath.Dir(got[0]) != outputRoot || resynced.GetNextMarker() == stale || resynced.GetNextMarker() == "0" {
+	if got := resynced.GetSourcePaths(); len(got) != 1 || filepath.Dir(got[0]) != outputRoot || resynced.GetNextMarker() == stale || strings.HasSuffix(resynced.GetNextMarker(), ":0") {
 		t.Fatalf("poll after a rebuild = paths %v, marker %q; want a whole-VFS scan and the new tail", got, resynced.GetNextMarker())
 	}
 	settled := pollWithin(t, scanner, resynced.GetNextMarker(), time.Second)

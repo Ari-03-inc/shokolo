@@ -8,7 +8,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -17,12 +16,10 @@ import (
 	"sort"
 	"strings"
 	"syscall"
-	"time"
 
-	"github.com/crowquillx/silo-shoko-plugin/internal/topology"
+	"github.com/Ari-03-inc/shokolo/internal/state"
+	"github.com/Ari-03-inc/shokolo/internal/topology"
 )
-
-const manifestVersion = 1
 
 var (
 	ErrUnsafeRoot   = errors.New("vfs: unsafe output root")
@@ -41,19 +38,11 @@ const staleKeyPrefix = "stale:"
 
 type Config struct {
 	Root               string
+	StateDir           string
 	AllowedSourceRoots []string
 }
 
-type Manifest struct {
-	Version   int                     `json:"version"`
-	UpdatedAt time.Time               `json:"updated_at"`
-	Entries   map[string]ManifestItem `json:"entries"`
-}
-
-type ManifestItem struct {
-	LogicalPath string `json:"logical_path"`
-	TargetPath  string `json:"target_path"`
-}
+type ManifestItem = state.Link
 
 type Action struct {
 	Kind        string `json:"kind"`
@@ -79,18 +68,20 @@ type Result struct {
 }
 
 type Reconciler struct {
-	exclusive    chan struct{}
-	config       Config
-	manifestPath string
-	journalPath  string
-	statePath    string
-	lockPath     string
-
-	// journal is the change journal as last read or written, for the file
-	// with journalStamp. Both are only used while holding WithExclusive.
-	journal      journalState
-	journalStamp journalStamp
+	exclusive chan struct{}
+	config    Config
+	store     *state.Store
+	lockPath  string
 }
+
+func (r *Reconciler) Root() string        { return r.config.Root }
+func (r *Reconciler) Store() *state.Store { return r.store }
+func (r *Reconciler) Close() error {
+	r.exclusive <- struct{}{}
+	defer func() { <-r.exclusive }()
+	return r.store.Close()
+}
+func (r *Reconciler) EnsureRoot() error { return r.ensureRoot(true) }
 
 func NewReconciler(cfg Config) (*Reconciler, error) {
 	root, err := cleanRoot(cfg.Root)
@@ -111,13 +102,37 @@ func NewReconciler(cfg Config) (*Reconciler, error) {
 		}
 		roots = append(roots, cleaned)
 	}
+	dir := cfg.StateDir
+	if dir == "" {
+		var err error
+		dir, err = state.DefaultDir(root)
+		if err != nil {
+			return nil, err
+		}
+	}
+	dir = filepath.Clean(dir)
+	resolvedDir, err := resolveExistingParents(dir)
+	if err != nil {
+		return nil, fmt.Errorf("vfs: resolve state_dir: %w", err)
+	}
+	for _, media := range append(roots, root) {
+		resolved, err := resolveExistingParents(media)
+		if err != nil {
+			return nil, fmt.Errorf("vfs: resolve root %q: %w", media, err)
+		}
+		if overlaps(dir, media) || overlaps(resolvedDir, resolved) {
+			return nil, fmt.Errorf("vfs: state_dir overlaps media or VFS root %q", media)
+		}
+	}
+	store, err := state.Open(dir, root)
+	if err != nil {
+		return nil, err
+	}
 	return &Reconciler{
-		exclusive:    make(chan struct{}, 1),
-		config:       Config{Root: root, AllowedSourceRoots: roots},
-		manifestPath: filepath.Join(root, ".shokoanime-manifest.json"),
-		journalPath:  ChangeJournalPath(root),
-		statePath:    CrawlStatePath(root),
-		lockPath:     filepath.Join(root, ".shokoanime.lock"),
+		exclusive: make(chan struct{}, 1),
+		config:    Config{Root: root, StateDir: dir, AllowedSourceRoots: roots},
+		store:     store,
+		lockPath:  filepath.Join(dir, "reconcile.lock"),
 	}, nil
 }
 
@@ -152,7 +167,6 @@ func (r *Reconciler) WithExclusive(ctx context.Context, fn func(*Reconciler) err
 	return fn(r)
 }
 
-// ReconcileLocked applies a plan while the caller holds WithExclusive.
 // ReconcileOptions tune a reconcile.
 type ReconcileOptions struct {
 	// TrustUnchanged skips checking links the manifest already has with the
@@ -161,6 +175,8 @@ type ReconcileOptions struct {
 	// costs milliseconds, checking every link makes a small change take
 	// minutes. A full reconcile, without this option, still checks them all.
 	TrustUnchanged bool
+	// Commit persists the plan’s snapshot and related state in the same transaction as link ownership and Autoscan changes.
+	Commit func(*state.Tx) error
 }
 
 func (r *Reconciler) ReconcileLocked(ctx context.Context, plan topology.Plan, dryRun bool) (Result, error) {
@@ -175,19 +191,11 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 	if err := r.ensureRoot(!dryRun); err != nil {
 		return Result{}, err
 	}
-	previous, err := r.readManifest()
+	previous, err := r.store.Manifest(ctx)
 	if err != nil {
 		return Result{}, err
 	}
-	if !dryRun {
-		// Validate existing plugin state before mutating links. The journal is
-		// part of the reconciliation transaction: a corrupt or operator-owned
-		// journal must fail before the manifest and links move forward.
-		if _, err := r.readJournal(); err != nil {
-			return Result{}, err
-		}
-	}
-	trusted := Manifest{}
+	var trusted map[string]ManifestItem
 	if options.TrustUnchanged {
 		trusted = previous
 	}
@@ -196,7 +204,7 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 		return Result{}, err
 	}
 	result := Result{DryRun: dryRun, Actions: make([]Action, 0), Failures: failures}
-	for key, old := range previous.Entries {
+	for key, old := range previous {
 		item, keep := desired[key]
 		if keep && item.LogicalPath == old.LogicalPath {
 			continue
@@ -213,7 +221,7 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 		})
 	}
 	for key, item := range desired {
-		old, existed := previous.Entries[key]
+		old, existed := previous[key]
 		if existed && old.LogicalPath == item.LogicalPath && old.TargetPath == item.TargetPath && (options.TrustUnchanged || r.linkMatches(item.LogicalPath, item.TargetPath)) {
 			result.Actions = append(result.Actions, Action{Kind: "unchanged", LogicalPath: item.LogicalPath, TargetPath: item.TargetPath})
 			continue
@@ -237,6 +245,10 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 		return result, nil
 	}
 
+	if len(desired) == 0 && len(failures) > 0 {
+		return result, fmt.Errorf("vfs: no links could be written, first error: %s", failures[0].Reason)
+	}
+
 	// A link that cannot be changed is reported and skipped so one bad path never
 	// holds back the rest of the library. The manifest records what is actually
 	// on disk, so the next reconcile retries exactly what is left.
@@ -247,7 +259,7 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 		result.Failures = append(result.Failures, Failure{LogicalPath: item.LogicalPath, TargetPath: item.TargetPath, Reason: err.Error()})
 	}
 	emptied := make(map[string]struct{})
-	for key, old := range previous.Entries {
+	for key, old := range previous {
 		item, keep := desired[key]
 		if keep && item.LogicalPath == old.LogicalPath {
 			continue
@@ -269,7 +281,7 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 	dirs := make(verifiedDirs)
 	written := 0
 	for key, item := range desired {
-		old, existed := previous.Entries[key]
+		old, existed := previous[key]
 		sameLogicalPath := existed && old.LogicalPath == item.LogicalPath
 		if sameLogicalPath && old.TargetPath == item.TargetPath && (options.TrustUnchanged || r.linkMatches(item.LogicalPath, item.TargetPath)) {
 			entries[key] = item
@@ -289,10 +301,6 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 	if !options.TrustUnchanged {
 		r.pruneEmptyFolders(emptied)
 	}
-	manifest := Manifest{Version: manifestVersion, UpdatedAt: time.Now().UTC(), Entries: entries}
-	if err := r.writeManifest(manifest); err != nil {
-		return Result{}, err
-	}
 	changedPaths := make([]string, 0, len(result.Actions))
 	for i, action := range result.Actions {
 		if reason, isFailed := failed[action.LogicalPath]; isFailed {
@@ -309,21 +317,30 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 		}
 		changedPaths = append(changedPaths, linkPath)
 	}
-	if err := r.appendJournal(changedPaths); err != nil {
-		return Result{}, err
-	}
-	// Nothing could be written at all: that is a broken output root rather than
-	// a few bad paths, and the task should fail visibly.
 	if written == 0 && len(result.Failures) > 0 {
 		return result, fmt.Errorf("vfs: no links could be written, first error: %s", result.Failures[0].Reason)
 	}
-	return result, nil
+	// Finish recording completed filesystem operations even if the caller's
+	// budget expired during link creation.
+	err = r.store.Update(context.WithoutCancel(ctx), func(tx *state.Tx) error {
+		if err := tx.UpdateManifest(previous, entries); err != nil {
+			return err
+		}
+		if err := appendJournal(tx, changedPaths); err != nil {
+			return err
+		}
+		if options.Commit != nil {
+			return options.Commit(tx)
+		}
+		return nil
+	})
+	return result, err
 }
 
 // validatePlan returns the links to create. An entry whose target falls outside
 // the allowed source roots is left out and reported as a failure. An entry
 // that trusted has with the same path and target counts as validated.
-func (r *Reconciler) validatePlan(plan topology.Plan, trusted Manifest) (map[string]ManifestItem, []Failure, error) {
+func (r *Reconciler) validatePlan(plan topology.Plan, trusted map[string]ManifestItem) (map[string]ManifestItem, []Failure, error) {
 	desired := make(map[string]ManifestItem, len(plan.Entries))
 	logicalPaths := make(map[string]string, len(plan.Entries))
 	validator := newTargetValidator(r.config.AllowedSourceRoots)
@@ -332,7 +349,7 @@ func (r *Reconciler) validatePlan(plan topology.Plan, trusted Manifest) (map[str
 		if entry.StableKey == "" || entry.LogicalPath == "" {
 			return nil, nil, errors.New("vfs: every plan entry requires a stable key and logical path")
 		}
-		linkPath, err := r.logicalPath(entry.LogicalPath)
+		_, err := r.logicalPath(entry.LogicalPath)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -341,7 +358,7 @@ func (r *Reconciler) validatePlan(plan topology.Plan, trusted Manifest) (map[str
 		}
 		logicalPaths[entry.LogicalPath] = entry.StableKey
 		var target string
-		if known, ok := trusted.Entries[entry.StableKey]; ok && known.LogicalPath == entry.LogicalPath && known.TargetPath == filepath.Clean(entry.TargetPath) {
+		if known, ok := trusted[entry.StableKey]; ok && known.LogicalPath == entry.LogicalPath && known.TargetPath == filepath.Clean(entry.TargetPath) {
 			target = known.TargetPath
 		} else {
 			target, err = validator.validate(entry.TargetPath)
@@ -353,9 +370,6 @@ func (r *Reconciler) validatePlan(plan topology.Plan, trusted Manifest) (map[str
 				Reason:      fmt.Sprintf("target is outside the configured source roots: %v", err),
 			})
 			continue
-		}
-		if filepath.Clean(linkPath) == filepath.Clean(r.manifestPath) || filepath.Clean(linkPath) == filepath.Clean(r.journalPath) || filepath.Clean(linkPath) == filepath.Clean(r.statePath) || filepath.Clean(linkPath) == filepath.Clean(SnapshotPath(r.config.Root)) || filepath.Clean(linkPath) == filepath.Clean(LiveStatusPath(r.config.Root)) || filepath.Clean(linkPath) == filepath.Clean(r.lockPath) || filepath.Clean(linkPath) == filepath.Clean(r.themeStatePath()) || filepath.Clean(linkPath) == AnimapPath(r.config.Root) || filepath.Clean(linkPath) == AnimapStatePath(r.config.Root) {
-			return nil, nil, errors.New("vfs: plan cannot own plugin state file")
 		}
 		item := ManifestItem{LogicalPath: entry.LogicalPath, TargetPath: target}
 		if previous, exists := desired[entry.StableKey]; exists && previous != item {
@@ -589,7 +603,7 @@ func (r *Reconciler) writeLink(item ManifestItem, previous *ManifestItem, dirs v
 	}
 
 	digest := sha256.Sum256([]byte(item.LogicalPath + "\x00" + item.TargetPath))
-	tmpFile, err := os.CreateTemp(filepath.Dir(linkPath), ".shokoanime-link-"+hex.EncodeToString(digest[:8])+"-*")
+	tmpFile, err := os.CreateTemp(filepath.Dir(linkPath), ".shokolo-link-"+hex.EncodeToString(digest[:8])+"-*")
 	if err != nil {
 		return fmt.Errorf("vfs: create temporary link: %w", err)
 	}
@@ -687,70 +701,18 @@ func (r *Reconciler) ensureRoot(create bool) error {
 	return nil
 }
 
-func (r *Reconciler) readManifest() (Manifest, error) {
-	if info, err := os.Lstat(r.manifestPath); err == nil {
-		if info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return Manifest{}, fmt.Errorf("vfs: manifest is not a regular file")
-		}
-	} else if !os.IsNotExist(err) {
-		return Manifest{}, fmt.Errorf("vfs: inspect manifest: %w", err)
+// Resolve aliases before creating the state directory. The VFS and state
+// paths may both include directories that do not exist yet.
+func resolveExistingParents(path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if !os.IsNotExist(err) || filepath.Dir(path) == path {
+		return resolved, err
 	}
-	data, err := os.ReadFile(r.manifestPath)
-	if os.IsNotExist(err) {
-		return Manifest{Version: manifestVersion, Entries: make(map[string]ManifestItem)}, nil
-	}
+	parent, err := resolveExistingParents(filepath.Dir(path))
 	if err != nil {
-		return Manifest{}, fmt.Errorf("vfs: read manifest: %w", err)
+		return "", err
 	}
-	var manifest Manifest
-	if err := json.Unmarshal(data, &manifest); err != nil {
-		return Manifest{}, fmt.Errorf("vfs: decode manifest: %w", err)
-	}
-	if manifest.Version != manifestVersion {
-		return Manifest{}, fmt.Errorf("vfs: unsupported manifest version %d", manifest.Version)
-	}
-	if manifest.Entries == nil {
-		manifest.Entries = make(map[string]ManifestItem)
-	}
-	return manifest, nil
-}
-
-func (r *Reconciler) writeManifest(manifest Manifest) error {
-	data, err := json.MarshalIndent(manifest, "", "  ")
-	if err != nil {
-		return fmt.Errorf("vfs: encode manifest: %w", err)
-	}
-	tmpFile, err := os.CreateTemp(r.config.Root, ".shokoanime-manifest-*")
-	if err != nil {
-		return fmt.Errorf("vfs: create manifest temp file: %w", err)
-	}
-	tmp := tmpFile.Name()
-	if err := tmpFile.Chmod(0o600); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmp)
-		return fmt.Errorf("vfs: protect manifest temp file: %w", err)
-	}
-	if _, err := tmpFile.Write(append(data, '\n')); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmp)
-		return fmt.Errorf("vfs: write manifest: %w", err)
-	}
-	// Without this a crash soon after the rename can leave an empty manifest,
-	// which no later reconcile can read.
-	if err := tmpFile.Sync(); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmp)
-		return fmt.Errorf("vfs: sync manifest: %w", err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("vfs: close manifest temp file: %w", err)
-	}
-	if err := os.Rename(tmp, r.manifestPath); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("vfs: install manifest: %w", err)
-	}
-	return nil
+	return filepath.Join(parent, filepath.Base(path)), nil
 }
 
 func cleanRoot(value string) (string, error) {

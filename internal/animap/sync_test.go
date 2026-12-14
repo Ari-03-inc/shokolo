@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/Ari-03-inc/shokolo/internal/state"
 )
 
 // releaseServer serves animap releases the way GitHub does: the latest
@@ -69,12 +71,18 @@ func fixtureBytes(t *testing.T) []byte {
 	return data
 }
 
-func testSyncer(baseURL, dir string) *Syncer {
+func testSyncer(t *testing.T, baseURL, dir string) *Syncer {
 	s := NewSyncer()
 	s.BaseURL = baseURL
 	s.MinAnime = 1
 	s.status.Enabled = true
-	s.dataPath, s.statePath = filepath.Join(dir, "animap.json"), filepath.Join(dir, "animap-state.json")
+	store, err := state.Open(dir, "/vfs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	s.store = store
+	s.dataPath = filepath.Join(dir, "animap.json")
 	return s
 }
 
@@ -82,7 +90,7 @@ func TestSyncDownloadsChecksAndSaves(t *testing.T) {
 	data := fixtureBytes(t)
 	releases := newReleaseServer(t, "v2026.12.07", data)
 	dir := t.TempDir()
-	s := testSyncer(releases.server.URL, dir)
+	s := testSyncer(t, releases.server.URL, dir)
 	ctx := context.Background()
 
 	if err := s.Check(ctx); err != nil {
@@ -127,7 +135,7 @@ func TestSyncDownloadsChecksAndSaves(t *testing.T) {
 	}
 
 	// A restart uses the saved copy, with the error it saved.
-	restarted := testSyncer("http://127.0.0.1:1", dir)
+	restarted := testSyncer(t, "http://127.0.0.1:1", dir)
 	if err := restarted.load(); err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +155,7 @@ func TestSyncDownloadsChecksAndSaves(t *testing.T) {
 
 func TestSyncRefusesTooFewAnime(t *testing.T) {
 	releases := newReleaseServer(t, "v1", fixtureBytes(t))
-	s := testSyncer(releases.server.URL, t.TempDir())
+	s := testSyncer(t, releases.server.URL, t.TempDir())
 	s.MinAnime = 100
 	if err := s.Check(context.Background()); err == nil || s.Index() != nil {
 		t.Fatalf("err = %v, index = %v", err, s.Index())
@@ -157,13 +165,13 @@ func TestSyncRefusesTooFewAnime(t *testing.T) {
 func TestSyncSavedCopyMustMatchItsChecksum(t *testing.T) {
 	releases := newReleaseServer(t, "v1", fixtureBytes(t))
 	dir := t.TempDir()
-	if err := testSyncer(releases.server.URL, dir).Check(context.Background()); err != nil {
+	if err := testSyncer(t, releases.server.URL, dir).Check(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "animap.json"), []byte(`{}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	restarted := testSyncer(releases.server.URL, dir)
+	restarted := testSyncer(t, releases.server.URL, dir)
 	if err := restarted.load(); err == nil || restarted.Index() != nil {
 		t.Fatalf("a damaged copy was used: %v", err)
 	}
@@ -179,12 +187,12 @@ func TestSyncerOffOffersNoMapping(t *testing.T) {
 	if s.Index() == nil {
 		t.Fatal("installed mapping not offered")
 	}
-	s.Configure(false, "", "")
+	s.Configure(false, nil)
 	if s.Index() != nil || s.Status().Enabled {
 		t.Fatal("a turned-off syncer offered its mapping")
 	}
 	var nilSyncer *Syncer
-	nilSyncer.Configure(true, "", "")
+	nilSyncer.Configure(true, nil)
 	if nilSyncer.Index() != nil {
 		t.Fatal("nil syncer offered a mapping")
 	}
@@ -207,5 +215,23 @@ func TestParseChecksum(t *testing.T) {
 		if (err == nil) != test.ok || (test.ok && got != sum) {
 			t.Errorf("%q: %q, %v", test.line, got, err)
 		}
+	}
+}
+
+func TestSyncFailedCacheWriteKeepsPreviousRelease(t *testing.T) {
+	releases := newReleaseServer(t, "v1", fixtureBytes(t))
+	s := testSyncer(t, releases.server.URL, t.TempDir())
+	if err := s.Check(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	releases.publish("v2", fixtureBytes(t))
+	path := s.dataPath
+	s.dataPath = filepath.Join(path, "invalid")
+	if err := s.Check(t.Context()); err == nil || s.Status().Tag != "v1" {
+		t.Fatalf("failed write published a release: %v, %v", err, s.Status())
+	}
+	s.dataPath = path
+	if err := s.Check(t.Context()); err != nil || s.Status().Tag != "v2" || releases.downloaded() != 3 {
+		t.Fatalf("failed to retry: %v, %v", err, s.Status())
 	}
 }

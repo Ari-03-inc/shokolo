@@ -5,11 +5,11 @@ import (
 	"os"
 	"testing"
 
+	"github.com/Ari-03-inc/shokolo/internal/animap"
+	"github.com/Ari-03-inc/shokolo/internal/reconcile"
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/topology"
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
-	"github.com/crowquillx/silo-shoko-plugin/internal/animap"
-	"github.com/crowquillx/silo-shoko-plugin/internal/reconcile"
-	"github.com/crowquillx/silo-shoko-plugin/internal/shoko"
-	"github.com/crowquillx/silo-shoko-plugin/internal/topology"
 )
 
 // animapView is a committed VFS of two groups. Group 1 holds AniDB anime 100,
@@ -89,7 +89,7 @@ func newAnimapMarkerFixture(t *testing.T) *markerFixture {
 	return f
 }
 
-// vfsEpisode is a Shoko VFS episode as Silo describes it, with the size of
+// vfsEpisode is a Shokolo VFS episode as Silo describes it, with the size of
 // its file.
 func vfsEpisode(season, number int, size int64, tmdbEpisode string) *pluginv1.FetchMarkersRequest {
 	request := shokoEpisode(tmdbEpisode)
@@ -149,7 +149,7 @@ func TestFetchMarkersPrefersAnimap(t *testing.T) {
 func TestFetchMarkersAnimapNotUsed(t *testing.T) {
 	// Turned off, the plugin keeps its earlier behaviour.
 	f := newAnimapMarkerFixture(t)
-	f.server.runtime.animap.Configure(false, "", "")
+	f.server.runtime.animap.Configure(false, nil)
 	if _, err := f.server.FetchMarkers(context.Background(), vfsEpisode(1, 1, 1001, "")); err != nil {
 		t.Fatal(err)
 	}

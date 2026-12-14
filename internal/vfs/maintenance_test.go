@@ -2,7 +2,6 @@ package vfs
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -10,7 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/crowquillx/silo-shoko-plugin/internal/topology"
+	"github.com/Ari-03-inc/shokolo/internal/state"
+	"github.com/Ari-03-inc/shokolo/internal/topology"
 )
 
 func newMaintenanceReconciler(t *testing.T) (*Reconciler, string, string) {
@@ -20,10 +20,11 @@ func newMaintenanceReconciler(t *testing.T) (*Reconciler, string, string) {
 	if err := os.WriteFile(media, []byte("fixture"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	reconciler, err := NewReconciler(Config{Root: root, AllowedSourceRoots: []string{source}})
+	reconciler, err := NewReconciler(Config{Root: root, StateDir: t.TempDir(), AllowedSourceRoots: []string{source}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	return reconciler, root, media
 }
 
@@ -101,7 +102,7 @@ func TestMovedLinkKeepsAnOldPathItCouldNotRemove(t *testing.T) {
 	if !sawMove {
 		t.Fatalf("no moved update in %#v", result.Actions)
 	}
-	if entries := manifestEntries(t, root); len(entries) != 2 {
+	if entries := manifestEntries(t, reconciler); len(entries) != 2 {
 		t.Fatalf("manifest forgot the old path: %#v", entries)
 	}
 
@@ -118,22 +119,18 @@ func TestMovedLinkKeepsAnOldPathItCouldNotRemove(t *testing.T) {
 	if _, err := os.Lstat(oldLink); !os.IsNotExist(err) {
 		t.Fatalf("old link still there: %v", err)
 	}
-	if entries := manifestEntries(t, root); len(entries) != 1 {
+	if entries := manifestEntries(t, reconciler); len(entries) != 1 {
 		t.Fatalf("manifest after cleanup: %#v", entries)
 	}
 }
 
-func manifestEntries(t *testing.T, root string) map[string]ManifestItem {
+func manifestEntries(t *testing.T, r *Reconciler) map[string]ManifestItem {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join(root, ".shokoanime-manifest.json"))
+	entries, err := r.Store().Manifest(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	var manifest Manifest
-	if err := json.Unmarshal(data, &manifest); err != nil {
-		t.Fatal(err)
-	}
-	return manifest.Entries
+	return entries
 }
 
 // Old journal entries are trimmed once the journal is large. A host whose
@@ -154,29 +151,98 @@ func TestJournalTrimsOldEntries(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	before := tailMarker(t, reconciler)
 	add("a.mkv", "b.mkv")
+	trimmed := tailMarker(t, reconciler)
 	time.Sleep(20 * time.Millisecond)
 	add("c.mkv", "d.mkv", "e.mkv")
 
-	if _, _, err := reconciler.PollChanges(ctx, "0"); !errors.Is(err, ErrUnusableMarker) {
+	if _, _, err := reconciler.PollChanges(ctx, before); !errors.Is(err, ErrUnusableMarker) {
 		t.Fatalf("poll from before the trimmed entries = %v, want ErrUnusableMarker", err)
 	}
-	paths, marker, err := reconciler.PollChanges(ctx, "2")
-	if err != nil || len(paths) != 3 || marker != "5" {
+	paths, marker, err := reconciler.PollChanges(ctx, trimmed)
+	if err != nil || len(paths) != 3 || marker != tailMarker(t, reconciler) {
 		t.Fatalf("poll from the last trimmed entry = %v, %q, %v", paths, marker, err)
 	}
 	// Sequence numbers carry on after a trim, also for a reconciler that has
 	// to read the journal from disk.
-	restarted, err := NewReconciler(Config{Root: root, AllowedSourceRoots: []string{filepath.Dir(media)}})
+	restarted, err := NewReconciler(Config{Root: root, StateDir: reconciler.Store().Dir(), AllowedSourceRoots: []string{filepath.Dir(media)}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := restarted.CurrentMarker(ctx); err != nil || got != "5" {
+	t.Cleanup(func() { restarted.Close() })
+	if got, err := restarted.CurrentMarker(ctx); err != nil || got != marker {
 		t.Fatalf("marker after restart = %q, %v", got, err)
 	}
+	before = marker
 	reconciler = restarted
 	add("f.mkv")
-	if paths, marker, err := reconciler.PollChanges(ctx, "5"); err != nil || len(paths) != 1 || marker != "6" {
+	if paths, marker, err := reconciler.PollChanges(ctx, before); err != nil || len(paths) != 1 || marker == before {
 		t.Fatalf("poll after another change = %v, %q, %v", paths, marker, err)
+	}
+}
+
+func TestStateCommitRollbackAndLinkRecovery(t *testing.T) {
+	r, root, media := newMaintenanceReconciler(t)
+	ctx := t.Context()
+	initial := tailMarker(t, r)
+	plan := entryAt("key", "Show/episode.mkv", media)
+	if err := r.Store().SaveCrawl([]byte("checkpoint")); err != nil {
+		t.Fatal(err)
+	}
+	stop := errors.New("abort after snapshot")
+	err := r.WithExclusive(ctx, func(locked *Reconciler) error {
+		_, err := locked.ReconcileLockedWith(ctx, plan, false, ReconcileOptions{Commit: func(tx *state.Tx) error {
+			if err := tx.SaveSnapshot("revision", true, nil, nil); err != nil {
+				return err
+			}
+			return stop
+		}})
+		return err
+	})
+	if !errors.Is(err, stop) {
+		t.Fatal(err)
+	}
+	if len(manifestEntries(t, r)) != 0 || tailMarker(t, r) != initial {
+		t.Fatal("rollback published changes")
+	}
+	if revision, err := r.Store().Revision(); err != nil || revision != "" {
+		t.Fatal(revision, err)
+	}
+	if data, err := r.Store().Crawl(); err != nil || string(data) != "checkpoint" {
+		t.Fatal(string(data), err)
+	}
+	// The filesystem lies outside the transaction. A retry adopts the exact
+	// matching link and publishes it once.
+	if _, err := r.Reconcile(ctx, plan, false); err != nil {
+		t.Fatal(err)
+	}
+	if paths, _, err := r.PollChanges(ctx, initial); err != nil || len(paths) != 1 || len(manifestEntries(t, r)) != 1 {
+		t.Fatal(paths, err)
+	}
+	if files, err := os.ReadDir(root); err != nil || len(files) != 1 || files[0].Name() != "Show" {
+		t.Fatal(files, err)
+	}
+	for _, name := range []string{"state.db", "reconcile.lock"} {
+		if _, err := os.Stat(filepath.Join(r.Store().Dir(), name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestSeparateReconcilersLockBeforeCreatingVFS(t *testing.T) {
+	base := t.TempDir()
+	dir, root, source := filepath.Join(base, "state"), filepath.Join(base, "library"), filepath.Join(base, "media")
+	a, b := testReconciler(t, dir, root, source), testReconciler(t, dir, root, source)
+	err := a.WithExclusive(t.Context(), func(*Reconciler) error {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		defer cancel()
+		return b.WithExclusive(ctx, func(*Reconciler) error { return errors.New("entered locked section") })
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatal(err)
 	}
 }

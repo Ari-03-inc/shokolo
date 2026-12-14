@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Ari-03-inc/shokolo/internal/state"
 )
 
 const (
@@ -57,7 +58,7 @@ type Status struct {
 	LastErrorAt time.Time
 }
 
-// Report describes the status for a task output or status file.
+// Report describes the status for a task output or status record.
 func (s Status) Report(now time.Time) map[string]any {
 	at := func(value time.Time) any {
 		if value.IsZero() {
@@ -81,7 +82,7 @@ func (s Status) Report(now time.Time) map[string]any {
 	return report
 }
 
-// savedState is what is kept beside the saved copy of the file.
+// savedState records the release and checksum of the cached JSON in SQLite.
 type savedState struct {
 	Tag         string    `json:"tag"`
 	SHA256      string    `json:"sha256"`
@@ -108,13 +109,13 @@ type Syncer struct {
 	Logf          func(format string, args ...any)
 	Now           func() time.Time
 
-	mu        sync.Mutex
-	index     *Index
-	status    Status
-	sha       string
-	dataPath  string
-	statePath string
-	cancel    context.CancelFunc
+	mu       sync.Mutex
+	index    *Index
+	status   Status
+	sha      string
+	dataPath string
+	store    *state.Store
+	cancel   context.CancelFunc
 }
 
 // NewSyncer returns a Syncer for animap's GitHub releases.
@@ -167,8 +168,8 @@ func (s *Syncer) Install(index *Index, tag string) {
 // Configure turns syncing on or off and names where the last good copy and
 // its state are kept. Syncing starts at once when it is turned on or the
 // paths change, and stops when it is turned off; the mapping it holds is then
-// no longer offered. Empty paths keep the mapping in memory only.
-func (s *Syncer) Configure(enabled bool, dataPath, statePath string) {
+// no longer offered. A nil store keeps the mapping in memory only.
+func (s *Syncer) Configure(enabled bool, store *state.Store) {
 	if s == nil {
 		return
 	}
@@ -179,11 +180,15 @@ func (s *Syncer) Configure(enabled bool, dataPath, statePath string) {
 		s.stopLocked()
 		return
 	}
-	if s.cancel != nil && s.dataPath == dataPath && s.statePath == statePath {
+	if s.cancel != nil && s.store == store {
 		return
 	}
 	s.stopLocked()
-	s.dataPath, s.statePath = dataPath, statePath
+	s.store = store
+	s.dataPath = ""
+	if store != nil {
+		s.dataPath = filepath.Join(store.Dir(), fileName)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
 	go s.run(ctx)
@@ -208,7 +213,7 @@ func (s *Syncer) stopLocked() {
 
 func (s *Syncer) run(ctx context.Context) {
 	if err := s.load(); err != nil {
-		s.logf("shokoanime: animap: not using the saved copy: %v", err)
+		s.logf("shokolo: animap: not using the saved copy: %v", err)
 	}
 	for {
 		wait := s.Interval
@@ -216,7 +221,7 @@ func (s *Syncer) run(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			s.logf("shokoanime: animap: %v", err)
+			s.logf("shokolo: animap: %v", err)
 			wait = s.RetryInterval
 		}
 		if wait <= 0 {
@@ -249,23 +254,21 @@ func (s *Syncer) now() time.Time {
 // the SHA-256 saved with it.
 func (s *Syncer) load() error {
 	s.mu.Lock()
-	dataPath, statePath, held := s.dataPath, s.statePath, s.index != nil
+	dataPath, store, held := s.dataPath, s.store, s.index != nil
 	s.mu.Unlock()
-	if dataPath == "" || statePath == "" {
+	if store == nil {
 		return nil
-	}
-	stateData, err := os.ReadFile(statePath)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
 	}
 	var saved savedState
-	if err := json.Unmarshal(stateData, &saved); err != nil {
-		return fmt.Errorf("read %s: %w", filepath.Base(statePath), err)
+	found, err := store.Get("animap", &saved)
+	if err != nil || !found {
+		return err
 	}
 	s.mu.Lock()
+	if store != s.store {
+		s.mu.Unlock()
+		return nil
+	}
 	// The saved times say when the copy was fetched and checked, and the
 	// saved error why the last attempt failed, which a restart keeps.
 	if !held || s.status.Tag == saved.Tag {
@@ -291,11 +294,14 @@ func (s *Syncer) load() error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.store != store {
+		return nil
+	}
 	if s.index == nil {
 		s.index, s.sha = index, saved.SHA256
 		s.status.Tag, s.status.Anime, s.status.GeneratedAt = saved.Tag, index.Anime(), index.GeneratedAt
 	}
-	s.logf("shokoanime: animap: using saved release %s (%d anime, built %s)", saved.Tag, index.Anime(), index.GeneratedAt.Format(time.DateOnly))
+	s.logf("shokolo: animap: using saved release %s (%d anime, built %s)", saved.Tag, index.Anime(), index.GeneratedAt.Format(time.DateOnly))
 	return nil
 }
 
@@ -316,10 +322,10 @@ func (s *Syncer) Check(ctx context.Context) error {
 		s.status.CheckedAt = now
 	}
 	state := s.savedStateLocked()
-	statePath := s.statePath
+	store := s.store
 	s.mu.Unlock()
-	if statePath != "" {
-		if saveErr := writeFileAtomic(statePath, state); saveErr != nil && err == nil {
+	if store != nil {
+		if saveErr := store.Put(ctx, "animap", state); saveErr != nil && err == nil {
 			err = fmt.Errorf("save state: %w", saveErr)
 			s.mu.Lock()
 			s.status.LastError, s.status.LastErrorAt = err.Error(), now
@@ -329,8 +335,8 @@ func (s *Syncer) Check(ctx context.Context) error {
 	return err
 }
 
-func (s *Syncer) savedStateLocked() []byte {
-	state := savedState{
+func (s *Syncer) savedStateLocked() savedState {
+	return savedState{
 		Tag:         s.status.Tag,
 		SHA256:      s.sha,
 		GeneratedAt: s.status.GeneratedAt.UTC(),
@@ -340,8 +346,6 @@ func (s *Syncer) savedStateLocked() []byte {
 		LastError:   s.status.LastError,
 		LastErrorAt: s.status.LastErrorAt.UTC(),
 	}
-	data, _ := json.MarshalIndent(state, "", "  ")
-	return append(data, '\n')
 }
 
 func (s *Syncer) check(ctx context.Context) error {
@@ -353,9 +357,7 @@ func (s *Syncer) check(ctx context.Context) error {
 	held := s.index != nil && s.status.Tag == tag
 	dataPath := s.dataPath
 	s.mu.Unlock()
-	if held && (dataPath == "" || s.savedCopyIs(tag) || !dirExists(filepath.Dir(dataPath))) {
-		// Nothing to save, or nowhere yet to save it, as before the first
-		// reconcile makes the VFS root.
+	if held && (dataPath == "" || s.savedCopyIs(tag)) {
 		return nil
 	}
 	sumFile, err := s.get(ctx, s.downloadURL(tag, fileName+".sha256"), 4096)
@@ -382,17 +384,24 @@ func (s *Syncer) check(ctx context.Context) error {
 	if minimum := s.MinAnime; index.Anime() < minimum {
 		return fmt.Errorf("release %s: only %d anime, fewer than %d", tag, index.Anime(), minimum)
 	}
-	s.mu.Lock()
-	s.index, s.sha = index, got
-	s.status.Tag, s.status.Anime, s.status.GeneratedAt = tag, index.Anime(), index.GeneratedAt
-	s.status.FetchedAt = s.now()
-	s.mu.Unlock()
-	s.logf("shokoanime: animap: using release %s (%d anime, built %s)", tag, index.Anime(), index.GeneratedAt.Format(time.DateOnly))
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if dataPath != "" {
 		if err := writeFileAtomic(dataPath, data); err != nil {
 			return fmt.Errorf("save %s: %w", fileName, err)
 		}
 	}
+	s.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	s.index, s.sha = index, got
+	s.status.Tag, s.status.Anime, s.status.GeneratedAt = tag, index.Anime(), index.GeneratedAt
+	s.status.FetchedAt = s.now()
+	s.mu.Unlock()
+	s.logf("shokolo: animap: using release %s (%d anime, built %s)", tag, index.Anime(), index.GeneratedAt.Format(time.DateOnly))
 	return nil
 }
 
@@ -400,17 +409,14 @@ func (s *Syncer) check(ctx context.Context) error {
 // beside it is that release.
 func (s *Syncer) savedCopyIs(tag string) bool {
 	s.mu.Lock()
-	dataPath, statePath := s.dataPath, s.statePath
+	dataPath, store := s.dataPath, s.store
 	s.mu.Unlock()
 	if _, err := os.Stat(dataPath); err != nil {
 		return false
 	}
-	data, err := os.ReadFile(statePath)
-	if err != nil {
-		return false
-	}
 	var saved savedState
-	return json.Unmarshal(data, &saved) == nil && saved.Tag == tag && saved.SHA256 != ""
+	found, err := store.Get("animap", &saved)
+	return err == nil && found && saved.Tag == tag && saved.SHA256 != ""
 }
 
 func (s *Syncer) baseURL() string {
@@ -521,14 +527,9 @@ func parseChecksum(data []byte) (string, error) {
 	return sum, nil
 }
 
-func dirExists(dir string) bool {
-	info, err := os.Stat(dir)
-	return err == nil && info.IsDir()
-}
-
 // writeFileAtomic replaces path with data, so a reader never sees half a file.
 func writeFileAtomic(path string, data []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".shokoanime-animap-*")
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".shokolo-animap-*")
 	if err != nil {
 		return err
 	}
