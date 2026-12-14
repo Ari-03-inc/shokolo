@@ -235,6 +235,8 @@ func newConfiguredState(entries []*pluginv1.ConfigEntry) (configuredState, error
 		Client:           client,
 		Reconciler:       reconciler,
 		ManagedFolderMap: cfg.ManagedFolderMap,
+		LocalArtwork:     cfg.ImageMode == config.ImageLocal,
+		RefreshMetadata:  cfg.SiloAPIKey != "",
 		IncludeTags:      cfg.IncludeTags,
 		ExcludeTags:      cfg.ExcludeTags,
 	})
@@ -274,6 +276,7 @@ const (
 func (s *runtimeServer) startBackgroundCrawl(engine *reconcile.Engine) {
 	s.continueCrawl(engine, false)
 }
+
 func (s *runtimeServer) continueCrawl(engine *reconcile.Engine, force bool) {
 	s.crawlMu.Lock()
 	defer s.crawlMu.Unlock()
@@ -325,7 +328,7 @@ func runCrawlToCompletion(ctx context.Context, engine *reconcile.Engine, force b
 
 func logReconcileFailures(result vfs.Result) {
 	for _, failure := range result.Failures {
-		fmt.Fprintf(os.Stderr, "shokolo: could not link %q: %s\n", failure.LogicalPath, failure.Reason)
+		fmt.Fprintf(os.Stderr, "shokolo: could not reconcile %q: %s\n", failure.LogicalPath, failure.Reason)
 	}
 	if result.Themes != nil {
 		logThemeFailures(*result.Themes)
@@ -890,6 +893,19 @@ func (s *runtimeServer) imageURL(ctx context.Context, cfg config.Connection, bar
 	if !ok {
 		return ""
 	}
+	if cfg.ImageMode == config.ImageLocal {
+		// Never send a private Shoko URL to Silo in local mode. Silo applies
+		// its own network policy to optional public fallbacks.
+		engine, err := s.engineState()
+		if err != nil {
+			return ""
+		}
+		view, err := engine.View()
+		if err != nil {
+			return ""
+		}
+		return view.RemoteImageURL(imageID)
+	}
 	if cfg.ImageMode == config.ImageS3 {
 		s.mu.RLock()
 		images := s.images
@@ -993,15 +1009,11 @@ func (s *scheduledTaskServer) Run(ctx context.Context, req *pluginv1.RunSchedule
 		}
 		return &pluginv1.RunScheduledTaskResponse{Output: output}, nil
 	}
-	dryRun, force := false, false
-	if req.GetInput() != nil {
-		if value, ok := req.GetInput().AsMap()["dry_run"].(bool); ok {
-			dryRun = value
-		}
-		force, _ = req.GetInput().AsMap()["force_mass_delete"].(bool)
-	}
+	input := req.GetInput().AsMap()
+	dryRun, _ := input["dry_run"].(bool)
+	force, _ := input["force_mass_delete"].(bool)
 	if !dryRun {
-		if err := s.runtime.takeBackgroundCrawlError(); err != nil {
+		if err := s.runtime.takeBackgroundCrawlError(); err != nil && !(force && errors.Is(err, vfs.ErrMassDeletionBlocked)) {
 			return nil, err
 		}
 	}
@@ -1410,6 +1422,8 @@ func runBootstrap(args []string) error {
 		Client:           client,
 		Reconciler:       reconciler,
 		ManagedFolderMap: cfg.ManagedFolderMap,
+		LocalArtwork:     cfg.ImageMode == config.ImageLocal,
+		RefreshMetadata:  cfg.SiloAPIKey != "",
 		IncludeTags:      cfg.IncludeTags,
 		ExcludeTags:      cfg.ExcludeTags,
 	})

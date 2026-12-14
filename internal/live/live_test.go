@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Ari-03-inc/shokolo/internal/reconcile"
@@ -422,4 +423,50 @@ func TestWatcherJoinsCatchUpOnShutdown(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("watcher did not exit")
 	}
+}
+
+type catchUpHandler struct {
+	recordingHandler
+	release chan struct{}
+}
+
+func (h *catchUpHandler) Connected(ctx context.Context, reconnect bool) {
+	h.recordingHandler.Connected(ctx, reconnect)
+	if !reconnect {
+		select {
+		case <-ctx.Done():
+		case <-h.release:
+		}
+	}
+}
+
+func TestWatcherCoalescesReconnectsDuringCatchUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		h := &catchUpHandler{release: make(chan struct{})}
+		var stream *fakeStream
+		attempts := 0
+		watcher := New(Config{Dial: func(context.Context, signalr.Config) (Stream, error) {
+			attempts++
+			stream = newFakeStream()
+			return stream, nil
+		}}, h)
+		go watcher.Run(ctx)
+		synctest.Wait()
+		for i := range 3 {
+			stream.fail <- errors.New("lost stream")
+			synctest.Wait()
+			time.Sleep(minBackoff << i)
+			synctest.Wait()
+		}
+		if attempts != 4 || !reflect.DeepEqual(h.connected, []bool{false}) {
+			t.Fatal(attempts, h.connected)
+		}
+		close(h.release)
+		synctest.Wait()
+		if !reflect.DeepEqual(h.connected, []bool{false, true}) {
+			t.Fatal(h.connected)
+		}
+	})
 }

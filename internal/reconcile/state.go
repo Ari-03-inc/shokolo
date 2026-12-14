@@ -17,6 +17,7 @@ const (
 	maxStateBytes = 256 << 20
 )
 
+var errInvalidCheckpoint = errors.New("reconcile: invalid crawl checkpoint")
 var errStaleState = errors.New("reconcile: stale crawl state")
 
 type phase string
@@ -76,7 +77,7 @@ func loadState(store *state.Store) (*crawlState, error) {
 	}
 	var c crawlState
 	if err := json.Unmarshal(data, &c); err != nil {
-		return nil, fmt.Errorf("reconcile: decode checkpoint: %w", err)
+		return nil, fmt.Errorf("%w: %v", errInvalidCheckpoint, err)
 	}
 	if c.Version != stateVersion {
 		return nil, errStaleState
@@ -85,7 +86,7 @@ func loadState(store *state.Store) (*crawlState, error) {
 		c.SeriesDone == nil || c.Series == nil || c.GroupDone == nil || c.Groups == nil || c.GroupSeries == nil ||
 		c.EpisodeDone == nil || c.Episodes == nil || c.SeriesOrderings == nil || c.SeriesTags == nil ||
 		c.LayoutIndex < 0 || c.LayoutIndex > len(c.LayoutIDs) {
-		return nil, errors.New("reconcile: incomplete crawl checkpoint")
+		return nil, errInvalidCheckpoint
 	}
 	return &c, nil
 }

@@ -75,3 +75,16 @@ func TestCrawlSkipsMissingOrHiddenEntities(t *testing.T) {
 		server.Close()
 	}
 }
+
+func TestInvalidCheckpointClearsOnRead(t *testing.T) {
+	e, _ := newSweepEngine(t, &fakeShoko{})
+	if err := e.reconciler.Store().SaveCrawl([]byte("{")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Step(t.Context(), 0); err == nil {
+		t.Fatal("malformed checkpoint ignored")
+	}
+	if pending, err := e.Pending(t.Context()); pending || err != nil {
+		t.Fatal(pending, err)
+	}
+}

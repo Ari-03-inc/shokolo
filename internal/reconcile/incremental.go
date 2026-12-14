@@ -63,8 +63,10 @@ type SnapshotInfo struct {
 // View is the snapshot of the last commit with the plan built from it. It is
 // shared between callers and must not be changed.
 type View struct {
-	Snapshot shoko.Snapshot
-	Plan     topology.Plan
+	remoteOnce sync.Once
+	remoteURLs map[string]string
+	Snapshot   shoko.Snapshot
+	Plan       topology.Plan
 	// CommittedAt is when the snapshot was last committed to the VFS.
 	CommittedAt time.Time
 }
@@ -157,9 +159,8 @@ func (e *Engine) SnapshotData(context.Context) (shoko.Snapshot, error) {
 // written and journaled. It fails with ErrNoSnapshot or ErrCrawlPending when a
 // full crawl has to run first.
 //
-// Shoko is read without holding the VFS lock, so scan-source polls are not
-// held up by a large batch. If another commit lands meanwhile, the changes
-// are read again on top of it.
+// File, series and group lookups run outside the VFS lock. If another
+// commit lands meanwhile, the changes are read again on top of it.
 func (e *Engine) Apply(ctx context.Context, changes Changes) (Outcome, error) {
 	return e.update(ctx, func(state *crawlState) error {
 		return e.refresh(ctx, state, changes)
@@ -170,10 +171,9 @@ func (e *Engine) Apply(ctx context.Context, changes Changes) (Outcome, error) {
 // changes Shoko sent no event for or sent while nobody was listening. It
 // reads the file list of every mapped folder and re-reads the files that
 // differ, then re-reads every group with its series, which covers renamed
-// groups and series and seasons that were added, removed or reordered. It
-// costs a fraction of a full crawl, and like Apply only touches the links
-// that change. Changes to the episodes of a series whose files did not change
-// are left to a full crawl. It fails as Apply does.
+// groups and series and seasons that were added, removed or reordered. Like
+// Apply, it only touches the links that change. When metadata or artwork is
+// enabled, it also checks episode listings for edits that do not affect files.
 func (e *Engine) Sweep(ctx context.Context) (Outcome, error) {
 	return e.update(ctx, func(state *crawlState) error {
 		return e.sweep(ctx, state)
@@ -349,7 +349,7 @@ func (e *Engine) sweep(ctx context.Context, state *crawlState) error {
 		}
 	}
 	for _, id := range order {
-		if _, old := known[id]; !old {
+		if _, old := known[id]; !old || e.localArtwork || e.refreshMetadata {
 			touch(listed[id])
 		}
 	}
@@ -374,6 +374,10 @@ func (e *Engine) sweep(ctx context.Context, state *crawlState) error {
 	}
 	if err := e.refreshGraph(ctx, state, seriesToFetch, sortedSet(groupSetOf(state))); err != nil {
 		return err
+	}
+	if e.localArtwork || e.refreshMetadata {
+		// Every series was already read individually with its episodes.
+		return nil
 	}
 	// A series that no group lists any more has moved to a group the snapshot
 	// does not have. Reading the series names that group.

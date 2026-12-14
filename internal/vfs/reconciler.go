@@ -53,8 +53,7 @@ type Action struct {
 	Reason      string `json:"reason,omitempty"`
 }
 
-// Failure is one link the reconcile could not create or remove. Other links are
-// unaffected, and the link is retried by the next reconcile.
+// Failure reports an individual link, artwork or theme operation to retry.
 type Failure struct {
 	LogicalPath string `json:"logical_path"`
 	TargetPath  string `json:"target_path,omitempty"`
@@ -120,10 +119,20 @@ func NewReconciler(cfg Config) (*Reconciler, error) {
 	if err != nil {
 		return nil, fmt.Errorf("vfs: resolve state_dir: %w", err)
 	}
-	for _, media := range append(roots, root) {
+	resolvedRoot, err := resolveExistingParents(root)
+	if err != nil {
+		return nil, fmt.Errorf("vfs: resolve output root: %w", err)
+	}
+	if overlaps(dir, root) || overlaps(resolvedDir, resolvedRoot) {
+		return nil, fmt.Errorf("vfs: state_dir overlaps media or VFS root %q", root)
+	}
+	for _, media := range roots {
 		resolved, err := resolveExistingParents(media)
 		if err != nil {
 			return nil, fmt.Errorf("vfs: resolve root %q: %w", media, err)
+		}
+		if overlaps(resolvedRoot, resolved) {
+			return nil, fmt.Errorf("vfs: output root %q resolves inside or overlaps source root %q", root, media)
 		}
 		if overlaps(dir, media) || overlaps(resolvedDir, resolved) {
 			return nil, fmt.Errorf("vfs: state_dir overlaps media or VFS root %q", media)
@@ -182,6 +191,7 @@ type ReconcileOptions struct {
 	// minutes. A full reconcile, without this option, still checks them all.
 	TrustUnchanged  bool
 	ForceMassDelete bool
+	Artwork         *Artwork
 	// Commit persists the plan’s snapshot and related state in the same transaction as link ownership and Autoscan changes.
 	Commit func(*state.Tx) error
 }
@@ -271,7 +281,9 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 		return result, nil
 	}
 
-	if len(desired) == 0 && len(failures) > 0 {
+	// Retained keys are not evidence of a healthy source. If every target
+	// failed validation, do not remove the other links in the manifest.
+	if len(desired) == len(retained) && len(failures) > 0 && (len(retained) == 0 || len(retained) < len(previous)) {
 		return result, fmt.Errorf("vfs: no links could be written, first error: %s", failures[0].Reason)
 	}
 
@@ -342,9 +354,23 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 	if written == 0 && len(result.Failures) > 0 {
 		return result, fmt.Errorf("vfs: no links could be written, first error: %s", result.Failures[0].Reason)
 	}
+	var artwork map[string]artworkFile
+	if options.Artwork != nil {
+		var paths []string
+		artwork, paths = r.syncArtwork(ctx, options.Artwork, &result)
+		changedPaths = append(changedPaths, paths...)
+	}
 	// Finish recording completed filesystem operations even if the caller's
 	// budget expired during link creation.
 	err = r.store.Update(context.WithoutCancel(ctx), func(tx *state.Tx) error {
+		if artwork != nil {
+			if err := tx.Put(artworkKey, artwork); err != nil {
+				return err
+			}
+		}
+		if err := tx.Put("source_roots", r.config.AllowedSourceRoots); err != nil {
+			return err
+		}
 		if err := tx.UpdateManifest(previous, entries); err != nil {
 			return err
 		}
@@ -367,12 +393,21 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 
 // Attribute a link to its most specific mapped source root.
 func (r *Reconciler) checkDeletions(previous, desired map[string]ManifestItem) error {
+	// The previous roots also cover folders removed from the new settings.
+	var roots []string
+	if found, err := r.store.Get("source_roots", &roots); err != nil {
+		return err
+	} else if !found {
+		roots = r.config.AllowedSourceRoots
+	} else if len(roots) == 0 {
+		return errors.New("vfs: missing prior source roots")
+	}
 	type counts struct{ total, removed int }
 	folders := make(map[string]counts)
 	removed := 0
 	for key, old := range previous {
 		root := ""
-		for _, candidate := range r.config.AllowedSourceRoots {
+		for _, candidate := range roots {
 			if len(candidate) > len(root) && strictUnder(old.TargetPath, candidate) {
 				root = candidate
 			}
@@ -426,7 +461,7 @@ func (r *Reconciler) validatePlan(plan topology.Plan, trusted map[string]Manifes
 			failures = append(failures, Failure{
 				LogicalPath: entry.LogicalPath,
 				TargetPath:  entry.TargetPath,
-				Reason:      fmt.Sprintf("target is outside the configured source roots: %v", err),
+				Reason:      fmt.Sprintf("target validation failed for the configured source roots: %v", err),
 			})
 			continue
 		}
@@ -536,7 +571,7 @@ func (v *targetValidator) validate(target string) (string, error) {
 		case mode&os.ModeSymlink != 0:
 			path, err := filepath.EvalSymlinks(target)
 			if err != nil {
-				return target, nil
+				return "", err
 			}
 			resolved = path
 		default:
@@ -570,8 +605,12 @@ func validateTarget(target string, roots []string) (string, error) {
 		// Existing targets are checked after resolving symlinks. Missing media is
 		// still planned, but its existing parent must resolve inside the root.
 		check := target
-		if _, err := os.Lstat(check); err != nil {
+		if info, err := os.Lstat(check); err != nil {
 			check = filepath.Dir(check)
+		} else if info.Mode()&fs.ModeSymlink != 0 {
+			if _, err := filepath.EvalSymlinks(check); err != nil {
+				return "", err
+			}
 		}
 		resolved, err := filepath.EvalSymlinks(check)
 		if err != nil {
@@ -684,8 +723,31 @@ func (r *Reconciler) writeLink(item ManifestItem, previous *ManifestItem, dirs v
 	return nil
 }
 
+// Never create missing item directories or follow a symlinked parent.
+func (r *Reconciler) existingParentPath(logical string) (string, error) {
+	path, err := r.logicalPath(logical)
+	if err != nil {
+		return "", err
+	}
+	if !strictUnder(path, r.Root()) {
+		return "", ErrOutsideRoot
+	}
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		if err := checkDirectory(dir); err != nil {
+			return "", err
+		}
+		if dir == r.Root() {
+			break
+		}
+	}
+	return path, nil
+}
+
 func (r *Reconciler) removeOwned(item ManifestItem) error {
-	linkPath, err := r.logicalPath(item.LogicalPath)
+	linkPath, err := r.existingParentPath(item.LogicalPath)
+	if os.IsNotExist(err) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}

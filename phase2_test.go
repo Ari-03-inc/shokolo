@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/Ari-03-inc/shokolo/internal/vfs"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +19,7 @@ import (
 	"github.com/Ari-03-inc/shokolo/internal/reconcile"
 	"github.com/Ari-03-inc/shokolo/internal/shoko"
 	"github.com/Ari-03-inc/shokolo/internal/state"
+	"github.com/Ari-03-inc/shokolo/internal/vfs"
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"google.golang.org/protobuf/types/known/structpb"
 )
@@ -86,6 +86,8 @@ func TestPreferredOrderingFromCrawlToMetadata(t *testing.T) {
 			fmt.Fprintf(w, "[%s]", strings.Join(episodes, ","))
 		case "/Episode/42":
 			fmt.Fprint(w, ep)
+		case "/User/Current":
+			fmt.Fprint(w, "{}")
 		default:
 			t.Errorf("unexpected route %s", r.URL)
 			http.NotFound(w, r)
@@ -184,11 +186,19 @@ func TestPreferredOrderingFromCrawlToMetadata(t *testing.T) {
 	if _, err = rt.engine.Apply(ctx, reconcile.Changes{Series: []int{7}}); !errors.Is(err, vfs.ErrMassDeletionBlocked) {
 		t.Fatal(err)
 	}
-	out, err = rt.engine.StepWith(ctx, 0, true)
-	if err != nil || len(out.Plan.Entries) != 0 || len(out.Plan.Diagnostics) != 1 || !strings.Contains(out.Plan.Diagnostics[0].Message, "exclude_tags") {
-		t.Fatal(out, err)
+	rt.crawlErr = fmt.Errorf("previous background crawl: %w", err)
+	input, err := structpb.NewStruct(map[string]any{"force_mass_delete": true})
+	if err != nil {
+		t.Fatal(err)
 	}
-	for k, slot := range out.Plan.Slots {
+	if _, err = (&scheduledTaskServer{runtime: rt}).Run(ctx, &pluginv1.RunScheduledTaskRequest{TaskKey: "reconcile", Input: input}); err != nil {
+		t.Fatal(err)
+	}
+	view, err = rt.engine.View()
+	if err != nil || len(view.Plan.Entries) != 0 || len(view.Plan.Diagnostics) != 1 || !strings.Contains(view.Plan.Diagnostics[0].Message, "exclude_tags") {
+		t.Fatal(view, err)
+	}
+	for k, slot := range view.Plan.Slots {
 		if k.Kind == state.Season && !slot.Tombstone {
 			t.Fatal(slot)
 		}

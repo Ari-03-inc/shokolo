@@ -33,13 +33,14 @@ const (
 var stateSaveInterval = 5 * time.Second
 
 type Engine struct {
-	client                   *shoko.Client
-	reconciler               *vfs.Reconciler
-	managedFolderMap         map[int]string
-	folderIDs                []int
-	fingerprint              string
-	concurrency              int
-	includeTags, excludeTags string
+	client                        *shoko.Client
+	reconciler                    *vfs.Reconciler
+	managedFolderMap              map[int]string
+	folderIDs                     []int
+	fingerprint                   string
+	concurrency                   int
+	includeTags, excludeTags      string
+	localArtwork, refreshMetadata bool
 
 	// Views are immutable. The next Apply can take exclusive ownership of
 	// the mutable state from the last commit when its revision still matches.
@@ -52,11 +53,12 @@ type Engine struct {
 // Config contains the already validated runtime objects. The engine never
 // writes to Shoko. It updates the configured VFS and local state database.
 type Config struct {
-	Client                   *shoko.Client
-	Reconciler               *vfs.Reconciler
-	ManagedFolderMap         map[int]string
-	Concurrency              int
-	IncludeTags, ExcludeTags string
+	Client                        *shoko.Client
+	Reconciler                    *vfs.Reconciler
+	ManagedFolderMap              map[int]string
+	Concurrency                   int
+	IncludeTags, ExcludeTags      string
+	LocalArtwork, RefreshMetadata bool
 }
 
 type Outcome struct {
@@ -99,6 +101,8 @@ func New(cfg Config) (*Engine, error) {
 	digest := sha256.Sum256(fingerprintData)
 	return &Engine{
 		client:           cfg.Client,
+		localArtwork:     cfg.LocalArtwork,
+		refreshMetadata:  cfg.RefreshMetadata,
 		includeTags:      cfg.IncludeTags,
 		excludeTags:      cfg.ExcludeTags,
 		reconciler:       cfg.Reconciler,
@@ -145,6 +149,9 @@ func (e *Engine) StepWith(ctx context.Context, budget time.Duration, forceMassDe
 			return err
 		}
 		state, err := loadState(locked.Store())
+		if errors.Is(err, errInvalidCheckpoint) {
+			return errors.Join(err, locked.Store().ClearCrawl())
+		}
 		if errors.Is(err, errStaleState) {
 			state = nil
 			err = nil
@@ -553,7 +560,7 @@ func (e *Engine) fetchGroups(ctx context.Context, state *crawlState) error {
 		// Shoko order seeds new seasons. Existing assignments take precedence.
 		memberIDs := make([]int, 0, len(item.series))
 		for _, series := range item.series {
-			if series.IDs.ID <= 0 {
+			if _, visible := state.Series[series.IDs.ID]; series.IDs.ID <= 0 || (state.SeriesDone[series.IDs.ID] && !visible) {
 				continue
 			}
 			state.Series[series.IDs.ID] = series
@@ -695,7 +702,8 @@ func (e *Engine) commit(ctx context.Context, locked *vfs.Reconciler, state *craw
 	if err != nil {
 		return topology.Plan{}, vfs.Result{}, err
 	}
-	plan, err := e.plan(stateSnapshot(state), prior)
+	snapshot := stateSnapshot(state)
+	plan, err := e.plan(snapshot, prior)
 	if err != nil {
 		return topology.Plan{}, vfs.Result{}, err
 	}
@@ -704,6 +712,11 @@ func (e *Engine) commit(ctx context.Context, locked *vfs.Reconciler, state *craw
 		return plan, vfs.Result{}, err
 	}
 	opts.Commit = publish
+	if e.localArtwork || e.refreshMetadata {
+		if err := e.prepareMetadata(ctx, snapshot, &plan, &opts); err != nil {
+			return plan, vfs.Result{}, err
+		}
+	}
 	result, err := locked.ReconcileLockedWith(ctx, plan, false, opts)
 	if err != nil {
 		return plan, result, err

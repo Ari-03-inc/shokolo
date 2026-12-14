@@ -1,13 +1,16 @@
 package vfs
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"github.com/Ari-03-inc/shokolo/internal/state"
-	"github.com/Ari-03-inc/shokolo/internal/topology"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/Ari-03-inc/shokolo/internal/state"
+	"github.com/Ari-03-inc/shokolo/internal/topology"
 )
 
 func TestMassDeletionBlockedBeforeMutation(t *testing.T) {
@@ -32,6 +35,8 @@ func TestMassDeletionBlockedBeforeMutation(t *testing.T) {
 			t.Fatal(err)
 		}
 		marker := tailMarker(t, r)
+		// The removed folder may no longer appear in the current mapping.
+		r.config.AllowedSourceRoots = r.config.AllowedSourceRoots[:1]
 		committed := false
 		apply := func(force bool) error {
 			return r.WithExclusive(t.Context(), func(r *Reconciler) error {
@@ -136,5 +141,97 @@ func TestThemesOptInAndFailClosed(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(f.show, "theme.ogg")); !os.IsNotExist(err) {
 		t.Fatal(err)
+	}
+}
+
+func TestMassDeletionStrictThresholds(t *testing.T) {
+	r, _, media := newMaintenanceReconciler(t)
+	for _, tc := range []struct {
+		total, removed int
+		block          bool
+	}{{99, 50, false}, {204, 51, false}, {203, 51, true}, {4, 4, false}, {5, 5, true}} {
+		prev := make(map[string]ManifestItem)
+		desired := make(map[string]ManifestItem)
+		for i := range tc.total {
+			key := fmt.Sprint(i)
+			prev[key] = ManifestItem{LogicalPath: key, TargetPath: media}
+			if i >= tc.removed {
+				desired[key] = prev[key]
+			}
+		}
+		err := r.checkDeletions(prev, desired)
+		if errors.Is(err, ErrMassDeletionBlocked) != tc.block || err != nil && !tc.block {
+			t.Fatalf("%+v: %v", tc, err)
+		}
+	}
+}
+
+func TestBrokenTargetAndNoValidReplacement(t *testing.T) {
+	r, _, media := newMaintenanceReconciler(t)
+	if _, err := r.Reconcile(t.Context(), entryAt("1", "a.mkv", media), false); err != nil {
+		t.Fatal(err)
+	}
+	broken := filepath.Join(filepath.Dir(media), "broken")
+	if err := os.Symlink("missing", broken); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"1", "2"} {
+		result, err := r.Reconcile(t.Context(), entryAt(key, "b.mkv", broken), false)
+		if (err != nil) != (key == "2") || len(result.Failures) != 1 || !r.linkMatches("a.mkv", media) {
+			t.Fatal(result, err)
+		}
+	}
+	both := entryAt("1", "a.mkv", media)
+	both.Entries = append(both.Entries, link("2", "b.mkv", media))
+	if _, err := r.Reconcile(t.Context(), both, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(t.Context(), entryAt("1", "a.mkv", broken), false); err == nil || !r.linkMatches("b.mkv", media) {
+		t.Fatal("lost another link during a source outage", err)
+	}
+}
+
+func TestPeriodicThemeSyncIndependentOfReconcileLock(t *testing.T) {
+	f := newThemeFixture(t)
+	f.sync(f.pair())
+	name := filepath.Join(f.vfsShow, "theme.mp3")
+	write(t, name, "new")
+	// Make the change visible on filesystems with coarse timestamp resolution.
+	future := time.Now().Add(time.Minute)
+	if err := os.Chtimes(f.vfsShow, future, future); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	err := f.reconciler.WithExclusive(ctx, func(r *Reconciler) error {
+		result, err := r.SyncChangedThemes(ctx)
+		if err != nil {
+			return err
+		}
+		if result.WrittenBack != 1 {
+			return fmt.Errorf("sync: %+v", result)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(f.show, "theme.mp3")
+	if os.SameFile(regularFile(t, name), regularFile(t, source)) || read(t, source) != "new" {
+		t.Fatal("write-back must make a separate copy")
+	}
+}
+
+func TestArtworkSniffing(t *testing.T) {
+	for _, tc := range []struct{ data, contentType, ext string }{
+		{"RIFFxxxxWEBPVP8 ", "application/octet-stream", ".webp"},
+		{"\x89PNG\r\n\x1a\n", "image/jpeg", ".png"},
+		{"\xff\xd8\xff", "", ".jpg"},
+		{"abc", "image/webp; charset=binary", ".webp"},
+		{"<html>", "text/html", ""},
+	} {
+		if got := imageExtension([]byte(tc.data), tc.contentType); got != tc.ext {
+			t.Fatalf("%q: got %q, want %q", tc.data, got, tc.ext)
+		}
 	}
 }

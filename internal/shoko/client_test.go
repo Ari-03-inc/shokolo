@@ -662,3 +662,23 @@ func TestCappedEpisodePages(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoteImageOnlyAcceptsPublicHTTPS(t *testing.T) {
+	for _, url := range []string{"http://images.example.org/a", "https://localhost/a", "https://192.168.1.3/a", "https://[::1]/a", "https://u:p@images.example.org/a", "https://images.example.org/a"} {
+		data, err := json.Marshal(map[string]string{"RemoteURL": " " + url + " "})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var img Image
+		if err := json.Unmarshal(data, &img); err != nil {
+			t.Fatal(err)
+		}
+		want := ""
+		if url == "https://images.example.org/a" {
+			want = url
+		}
+		if img.RemoteURL != want {
+			t.Fatal(url, img.RemoteURL)
+		}
+	}
+}

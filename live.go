@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Ari-03-inc/shokolo/internal/config"
 	"github.com/Ari-03-inc/shokolo/internal/identity"
 	"github.com/Ari-03-inc/shokolo/internal/live"
 	"github.com/Ari-03-inc/shokolo/internal/reconcile"
@@ -54,10 +55,11 @@ var liveStartDelay = 30 * time.Second
 // and series changes to the VFS, and asks Silo to refresh shows whose
 // metadata or artwork changed.
 type liveUpdates struct {
-	runtime    *runtimeServer
-	engine     *reconcile.Engine
-	reconciler *vfs.Reconciler
-	client     *shoko.Client
+	runtime      *runtimeServer
+	engine       *reconcile.Engine
+	reconciler   *vfs.Reconciler
+	client       *shoko.Client
+	localArtwork bool
 	// admin is nil when no Silo admin API key is set, and queue with it.
 	admin *silocatalog.Admin
 	queue *refreshQueue
@@ -97,13 +99,14 @@ func (s *runtimeServer) startLiveUpdates(state configuredState) (*liveUpdates, c
 	}
 	status := &liveStatus{startedAt: time.Now()}
 	updates := &liveUpdates{
-		runtime:    s,
-		engine:     state.engine,
-		reconciler: state.reconciler,
-		client:     state.client,
-		shows:      make(map[string]string),
-		folders:    make(map[string]showFolder),
-		status:     status,
+		runtime:      s,
+		engine:       state.engine,
+		reconciler:   state.reconciler,
+		client:       state.client,
+		localArtwork: state.cfg.ImageMode == config.ImageLocal,
+		shows:        make(map[string]string),
+		folders:      make(map[string]showFolder),
+		status:       status,
 	}
 	if state.cfg.SiloBaseURL != "" && state.cfg.SiloAPIKey != "" {
 		updates.admin = silocatalog.NewAdmin(silocatalog.AdminConfig{BaseURL: state.cfg.SiloBaseURL, APIKey: state.cfg.SiloAPIKey}, nil)
@@ -138,7 +141,7 @@ func (s *runtimeServer) startLiveUpdates(state configuredState) (*liveUpdates, c
 		if !state.cfg.LiveUpdates {
 			return
 		}
-		if updates.queue != nil {
+		if updates.queue != nil || updates.localArtwork {
 			go updates.watchShowPosters(ctx)
 		}
 		go updates.sweepRegularly(ctx)
@@ -245,6 +248,20 @@ func (l *liveUpdates) sweepRegularly(ctx context.Context) {
 // could not be applied, to be tried again.
 func (l *liveUpdates) Apply(ctx context.Context, batch live.Batch) live.Batch {
 	var retry live.Batch
+	// Shoko image events usually request only a Silo refresh. Local artwork
+	// first needs a fresh snapshot of the image IDs.
+	if l.localArtwork && !batch.Refresh.Empty() {
+		batch.VFS.Merge(reconcile.Changes{Series: batch.Refresh.Series, Groups: batch.Refresh.Groups})
+		if len(batch.Refresh.Episodes) > 0 {
+			if shows, err := l.describeShows(ctx); err == nil {
+				for _, id := range batch.Refresh.Episodes {
+					if parent := shows.episodeSeries[id]; parent > 0 {
+						batch.VFS.Merge(reconcile.Changes{Series: []int{parent}})
+					}
+				}
+			}
+		}
+	}
 	l.status.update(func(s *liveStatus) {
 		s.batches++
 		s.lastBatchAt = time.Now()
@@ -745,21 +762,28 @@ func (l *liveUpdates) watchShowPosters(ctx context.Context) {
 			last = posters
 		default:
 			changed := changedGroups(last, posters)
-			last = posters
 			if len(changed) > 0 {
 				// Show metadata reads the cached list, which would
 				// otherwise hand Silo's refresh the old poster.
 				l.runtime.setShowPosters(l.client, posters)
-				if shows, err := l.describeShows(ctx); err == nil {
+				if l.localArtwork {
+					if _, ok := l.applyVFS(ctx, reconcile.Changes{Groups: changed}); !ok {
+						break
+					}
+				}
+				if shows, err := l.describeShows(ctx); err == nil && l.queue != nil {
 					markers := make([]string, 0, len(changed))
 					for _, groupID := range changed {
 						if marker, ok := shows.byGroup[groupID]; ok {
 							markers = append(markers, marker)
 						}
 					}
-					l.queueRefreshes(shows, markers)
+					if !l.queueRefreshes(shows, markers) {
+						break
+					}
 				}
 			}
+			last = posters
 		}
 		select {
 		case <-ctx.Done():

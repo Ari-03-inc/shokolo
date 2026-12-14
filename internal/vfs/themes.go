@@ -2,7 +2,6 @@ package vfs
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -28,9 +27,9 @@ func (r *Reconciler) ThemeSyncEnabled() bool { return r.config.ThemeSync }
 const (
 	themeStateVersion = 1
 	themeStateKey     = "themes"
-	themeTempPrefix   = ".shokolo-theme-"
-	vfsThemeFolder    = "theme-music"
-	maxThemeBytes     = 256 << 20
+
+	vfsThemeFolder = "theme-music"
+	maxThemeBytes  = 256 << 20
 )
 
 // themeAudioExtensions are the audio types Silo accepts as themes.
@@ -172,7 +171,7 @@ func (r *Reconciler) syncThemes(ctx context.Context, pairs *[]topology.ThemePair
 		if record.Origin != "source" {
 			continue
 		}
-		vfsPath, err := r.logicalPath(key)
+		vfsPath, err := r.existingParentPath(key)
 		if err != nil {
 			continue
 		}
@@ -192,7 +191,7 @@ func (r *Reconciler) syncThemes(ctx context.Context, pairs *[]topology.ThemePair
 }
 
 func (r *Reconciler) markSeen(state *themeState, pair topology.ThemePair) {
-	vfsDir, err := r.logicalPath(pair.VFSDir)
+	vfsDir, err := r.existingParentPath(pair.VFSDir)
 	if err != nil {
 		return
 	}
@@ -244,7 +243,7 @@ func (r *Reconciler) syncThemePair(pair topology.ThemePair, state *themeState, r
 	fail := func(key, target string, err error) {
 		result.Failures = append(result.Failures, Failure{LogicalPath: key, TargetPath: target, Reason: err.Error()})
 	}
-	vfsDir, err := r.logicalPath(pair.VFSDir)
+	vfsDir, err := r.existingParentPath(pair.VFSDir)
 	if err != nil || checkDirectory(vfsDir) != nil {
 		return nil // the VFS folder does not exist yet
 	}
@@ -544,52 +543,12 @@ func copyTheme(source, destination string, replace bool) error {
 	if info.Size() > maxThemeBytes {
 		return errors.New("vfs: theme file is too large")
 	}
-	random := make([]byte, 8)
-	if _, err := rand.Read(random); err != nil {
-		return err
-	}
-	temp := filepath.Join(filepath.Dir(destination), themeTempPrefix+hex.EncodeToString(random))
-	if err := copyFile(source, temp); err != nil {
-		_ = os.Remove(temp)
-		return err
-	}
-	defer os.Remove(temp)
-	if replace {
-		return os.Rename(temp, destination)
-	}
-	// Publish without clobbering an existing file. Both names are on the destination filesystem.
-	if err := os.Link(temp, destination); err != nil {
-		if os.IsExist(err) {
-			return errors.New("vfs: a different theme with the same name already exists")
-		}
-		return err
-	}
-	return nil
-}
-
-func copyFile(source, destination string) error {
 	in, err := os.Open(source)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
-	if err != nil {
-		return err
-	}
-	n, err := io.Copy(out, io.LimitReader(in, maxThemeBytes+1))
-	if n > maxThemeBytes {
-		err = errors.New("vfs: theme file is too large")
-	}
-	if err != nil {
-		_ = out.Close()
-		return err
-	}
-	if err := out.Sync(); err != nil {
-		_ = out.Close()
-		return err
-	}
-	return out.Close()
+	return installCopy(destination, in, maxThemeBytes, replace)
 }
 
 func (r *Reconciler) recordTheme(state *themeState, key, vfsDir, sourcePath, origin, vfsPath string) {
@@ -655,6 +614,18 @@ func (r *Reconciler) readThemeState() (*themeState, error) {
 	}
 	if saved.Version != themeStateVersion || saved.Files == nil {
 		return nil, errors.New("vfs: invalid theme state")
+	}
+	pairs := make(map[string]bool, len(saved.Pairs))
+	for _, pair := range saved.Pairs {
+		if _, err := r.logicalPath(pair.VFSDir); err != nil || !filepath.IsAbs(pair.SourceDir) {
+			return nil, errors.New("vfs: invalid theme pair")
+		}
+		pairs[pair.VFSDir] = true
+	}
+	for key, record := range saved.Files {
+		if !pairs[record.VFSDir] || path.Clean(key) != key || !strings.HasPrefix(key, record.VFSDir+"/") || !filepath.IsAbs(record.SourcePath) || (record.Origin != "source" && record.Origin != "vfs") {
+			return nil, fmt.Errorf("vfs: invalid theme record for %q", key)
+		}
 	}
 	return &saved, nil
 }

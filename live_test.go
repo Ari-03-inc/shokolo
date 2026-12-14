@@ -572,6 +572,9 @@ func TestSiloRefreshRetries503(t *testing.T) {
 	f.failRefresh = false
 	f.mu.Unlock()
 	modifySnapshot(t, f.updates.reconciler, "UPDATE refresh_queue SET next_attempt=0")
-	f.updates.queue.wake <- struct{}{}
+	select {
+	case f.updates.queue.wake <- struct{}{}:
+	default:
+	}
 	f.waitForRefreshes(t, 2)
 }

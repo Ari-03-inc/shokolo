@@ -2,7 +2,6 @@ package vfs
 
 import (
 	"context"
-
 	"os"
 	"path/filepath"
 	"testing"
