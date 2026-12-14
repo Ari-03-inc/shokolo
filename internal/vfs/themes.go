@@ -102,8 +102,9 @@ func (r *Reconciler) SyncThemes(ctx context.Context) (ThemeResult, error) {
 	return result, err
 }
 
-// SyncThemesLocked syncs theme songs while the caller holds WithExclusive. A
-// non-nil pairs replaces the saved pairs, as a reconcile does.
+// SyncThemesLocked syncs theme songs while the caller holds WithExclusive.
+// With sync enabled, non-nil pairs replace the saved pairs. With sync off,
+// only recorded hardlinks are detached.
 func (r *Reconciler) SyncThemesLocked(ctx context.Context, pairs *[]topology.ThemePair) (ThemeResult, error) {
 	return r.SyncThemesLockedIn(ctx, pairs, nil)
 }
@@ -121,9 +122,6 @@ func (r *Reconciler) SyncThemesLockedIn(ctx context.Context, pairs *[]topology.T
 // never acquire the reconcile lock.
 func (r *Reconciler) syncThemes(ctx context.Context, pairs *[]topology.ThemePair, only map[string]bool) (ThemeResult, error) {
 	var result ThemeResult
-	if !r.config.ThemeSync {
-		return result, nil
-	}
 	select {
 	case r.themes <- struct{}{}:
 		defer func() { <-r.themes }()
@@ -138,6 +136,29 @@ func (r *Reconciler) syncThemes(ctx context.Context, pairs *[]topology.ThemePair
 	state, err := r.readThemeState()
 	if err != nil {
 		return result, err
+	}
+	if !r.config.ThemeSync {
+		// Only inspect saved paths. Never discover, remove or write back
+		// themes while sync is disabled.
+		var changed []string
+		for key, record := range state.Files {
+			if err := ctx.Err(); err != nil {
+				return result, err
+			}
+			path, err := r.detachRecordedTheme(key, record)
+			if err != nil && !os.IsNotExist(err) {
+				result.Failures = append(result.Failures, Failure{LogicalPath: key, TargetPath: record.SourcePath, Reason: err.Error()})
+			}
+			if path != "" {
+				r.recordTheme(state, key, record.VFSDir, record.SourcePath, record.Origin, path)
+				result.Linked++
+				changed = append(changed, path)
+			}
+		}
+		if len(changed) == 0 {
+			return result, nil
+		}
+		return result, r.saveThemes(ctx, state, changed)
 	}
 	if pairs != nil {
 		state.Pairs = append([]topology.ThemePair(nil), (*pairs)...)
@@ -182,7 +203,32 @@ func (r *Reconciler) syncThemes(ctx context.Context, pairs *[]topology.ThemePair
 			}
 		}
 	}
-	return result, r.store.Update(context.WithoutCancel(ctx), func(tx *dbstate.Tx) error {
+	return result, r.saveThemes(ctx, state, changed)
+}
+
+// Replace only a regular VFS file that still shares its source's inode.
+func (r *Reconciler) detachRecordedTheme(key string, record themeRecord) (string, error) {
+	path, err := r.existingParentPath(key)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", err
+	}
+	source, err := os.Lstat(record.SourcePath)
+	if err != nil || !os.SameFile(info, source) {
+		return "", err
+	}
+	// Read the bytes from the VFS, even if the saved media root has changed.
+	if err := copyTheme(path, path, true); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func (r *Reconciler) saveThemes(ctx context.Context, state *themeState, changed []string) error {
+	return r.store.Update(context.WithoutCancel(ctx), func(tx *dbstate.Tx) error {
 		if err := tx.Put(themeStateKey, state); err != nil {
 			return err
 		}

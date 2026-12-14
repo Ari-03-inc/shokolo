@@ -69,6 +69,8 @@ type runtimeServer struct {
 
 	crawlMu       sync.Mutex
 	crawlCancel   context.CancelFunc
+	crawlDone     chan struct{}
+	crawlForce    bool
 	crawlErr      error
 	verifiedUntil time.Time
 	// images holds the S3 copies of Shoko images in the S3 image mode.
@@ -280,25 +282,40 @@ func (s *runtimeServer) startBackgroundCrawl(engine *reconcile.Engine) {
 func (s *runtimeServer) continueCrawl(engine *reconcile.Engine, force bool) {
 	s.crawlMu.Lock()
 	defer s.crawlMu.Unlock()
-	if s.crawlCancel != nil {
-		return
-	}
 	s.mu.RLock()
 	current := s.engine == engine
 	s.mu.RUnlock()
 	if !current {
 		return
 	}
+	previous := s.crawlDone
+	if s.crawlCancel != nil {
+		if !force || s.crawlForce {
+			return
+		}
+		s.crawlCancel()
+	}
 	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
 	s.crawlCancel = cancel
+	s.crawlDone = done
+	s.crawlForce = force
 	s.crawlErr = nil
 	go func() {
+		defer close(done)
+		// Let the canceled crawl finish checkpointing without holding up
+		// the scheduled task or the mutex used by its completion handler.
+		if previous != nil {
+			<-previous
+		}
 		err := runCrawlToCompletion(ctx, engine, force)
 		s.crawlMu.Lock()
 		defer s.crawlMu.Unlock()
-		// A canceled context means a reconfigure, and a newer engine owns the VFS.
+		// Reconfiguration or a forced replacement supersedes this worker.
 		if ctx.Err() == nil {
 			s.crawlCancel = nil
+			s.crawlDone = nil
+			s.crawlForce = false
 			s.crawlErr = err
 		}
 		cancel()
@@ -347,6 +364,8 @@ func (s *runtimeServer) cancelBackgroundCrawl() {
 	if s.crawlCancel != nil {
 		s.crawlCancel()
 		s.crawlCancel = nil
+		s.crawlDone = nil
+		s.crawlForce = false
 	}
 	s.crawlErr = nil
 }

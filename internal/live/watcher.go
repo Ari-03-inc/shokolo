@@ -257,6 +257,9 @@ func (w *Watcher) requeue(retry Batch) {
 	if w.pending.Empty() {
 		w.first, w.last = now, now
 	}
+	if retry.VFS.Empty() && !retry.Refresh.Empty() {
+		retry.RefreshRetried = true
+	}
 	retry.Merge(w.pending)
 	w.pending = retry
 }

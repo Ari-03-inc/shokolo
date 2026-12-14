@@ -126,6 +126,19 @@ func TestTranslate(t *testing.T) {
 	}
 }
 
+func TestRefreshRetryDistinguishesNewImageEvents(t *testing.T) {
+	w := New(Config{}, nil)
+	w.requeue(Batch{Refresh: Refresh{Series: []int{7}}})
+	w.add(Batch{VFS: reconcile.Changes{Files: []int{9}}})
+	if !w.pending.RefreshRetried {
+		t.Fatal("unrelated file event revived artwork work")
+	}
+	w.add(Batch{Refresh: Refresh{Series: []int{7}}})
+	if w.pending.RefreshRetried {
+		t.Fatal("new image event treated as a retry")
+	}
+}
+
 // fakeStream replays invocations, then blocks until closed or fails.
 type fakeStream struct {
 	invocations chan signalr.Invocation

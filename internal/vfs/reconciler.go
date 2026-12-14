@@ -357,7 +357,7 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 	var artwork map[string]artworkFile
 	if options.Artwork != nil {
 		var paths []string
-		artwork, paths = r.syncArtwork(ctx, options.Artwork, &result)
+		artwork, paths = r.syncArtwork(ctx, options.Artwork, options.TrustUnchanged, &result)
 		changedPaths = append(changedPaths, paths...)
 	}
 	// Finish recording completed filesystem operations even if the caller's
@@ -414,7 +414,7 @@ func (r *Reconciler) checkDeletions(previous, desired map[string]ManifestItem) e
 		}
 		count := folders[root]
 		count.total++
-		if item, ok := desired[key]; !ok || item.LogicalPath != old.LogicalPath {
+		if _, ok := desired[key]; !ok {
 			count.removed++
 			removed++
 		}

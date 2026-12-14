@@ -250,7 +250,7 @@ func (l *liveUpdates) Apply(ctx context.Context, batch live.Batch) live.Batch {
 	var retry live.Batch
 	// Shoko image events usually request only a Silo refresh. Local artwork
 	// first needs a fresh snapshot of the image IDs.
-	if l.localArtwork && !batch.Refresh.Empty() {
+	if l.localArtwork && !batch.RefreshRetried && !batch.Refresh.Empty() {
 		batch.VFS.Merge(reconcile.Changes{Series: batch.Refresh.Series, Groups: batch.Refresh.Groups})
 		if len(batch.Refresh.Episodes) > 0 {
 			if shows, err := l.describeShows(ctx); err == nil {
@@ -290,17 +290,16 @@ func (l *liveUpdates) Apply(ctx context.Context, batch live.Batch) live.Batch {
 			// numbers, so it has to read the show again.
 			batch.Refresh.Series = append(slices.Clone(batch.Refresh.Series), moved...)
 		case ctx.Err() != nil:
+			return batch
 		case l.applyFailures+1 >= maxApplyFailures:
 			l.applyFailures = 0
 			if l.vfsBuilt(ctx) {
 				logf("shokolo: crawling Shoko, since its changes still could not be applied")
 				l.runtime.startBackgroundCrawl(l.engine)
 			}
+			return live.Batch{Refresh: batch.Refresh}
 		default:
 			l.applyFailures++
-			retry.VFS = batch.VFS
-		}
-		if !applied && !batch.Refresh.Empty() {
 			return batch
 		}
 	}

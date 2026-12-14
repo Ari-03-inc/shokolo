@@ -117,7 +117,7 @@ func imageExtension(data []byte, contentType string) string {
 
 // syncArtwork runs after link validation and the deletion guard. Until a
 // replacement is safely installed, retain the prior image and its ownership.
-func (r *Reconciler) syncArtwork(ctx context.Context, a *Artwork, result *Result) (map[string]artworkFile, []string) {
+func (r *Reconciler) syncArtwork(ctx context.Context, a *Artwork, trustUnchanged bool, result *Result) (map[string]artworkFile, []string) {
 	// A retained link can still need its old folder's artwork. Wait for a
 	// successful link pass before retiring any images in that case.
 	allowRemoval := len(result.Failures) == 0
@@ -132,11 +132,24 @@ func (r *Reconciler) syncArtwork(ctx context.Context, a *Artwork, result *Result
 	}
 	installed := make(map[string]string)
 	pending := make(map[string][]string)
-	for path, file := range owned {
-		base := strings.TrimSuffix(path, filepath.Ext(path))
-		if a.Images[base] == file.ID {
-			installed[base] = path
+	for logical, file := range owned {
+		base := strings.TrimSuffix(logical, filepath.Ext(logical))
+		if a.Images[base] != file.ID {
+			continue
 		}
+		if !trustUnchanged {
+			path, err := r.existingParentPath(logical)
+			if err == nil {
+				_, err = os.Lstat(path)
+			}
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				fail(logical, err)
+			}
+		}
+		installed[base] = logical
 	}
 	for base, id := range a.Images {
 		if installed[base] == "" {
@@ -159,6 +172,7 @@ func (r *Reconciler) syncArtwork(ctx context.Context, a *Artwork, result *Result
 			continue
 		}
 		sum := sha256.Sum256(data)
+		image := artworkFile{ID: id, Hash: hex.EncodeToString(sum[:])}
 		for _, base := range pending[id] {
 			logical := base + ext
 			path, err := r.existingParentPath(logical)
@@ -166,17 +180,12 @@ func (r *Reconciler) syncArtwork(ctx context.Context, a *Artwork, result *Result
 				fail(logical, err)
 				continue
 			}
-			old, managed := owned[logical]
-			replace, err := verifyArtwork(path, old, managed)
-			if err == nil {
-				err = installCopy(path, bytes.NewReader(data), int64(len(data)), replace)
-			}
-			if err != nil {
+			if err := installArtwork(path, data, owned[logical].Hash, image.Hash); err != nil {
 				fail(logical, err)
 				continue
 			}
 			installed[base] = logical
-			owned[logical] = artworkFile{ID: id, Hash: hex.EncodeToString(sum[:])}
+			owned[logical] = image
 			changed = append(changed, path)
 		}
 	}
@@ -190,9 +199,12 @@ func (r *Reconciler) syncArtwork(ctx context.Context, a *Artwork, result *Result
 		}
 		path, err := r.existingParentPath(logical)
 		if err == nil {
-			var present bool
-			present, err = verifyArtwork(path, old, true)
-			if err == nil && present {
+			var hash string
+			hash, err = artworkHash(path)
+			if err == nil && hash != "" && hash != old.Hash {
+				err = ErrNotOwned
+			}
+			if err == nil && hash != "" {
 				err = os.Remove(path)
 				if err == nil {
 					changed = append(changed, path)
@@ -210,23 +222,32 @@ func (r *Reconciler) syncArtwork(ctx context.Context, a *Artwork, result *Result
 	return owned, changed
 }
 
-func verifyArtwork(path string, old artworkFile, managed bool) (bool, error) {
+func installArtwork(path string, data []byte, oldHash, newHash string) error {
+	hash, err := artworkHash(path)
+	if err != nil {
+		return err
+	}
+	// A prior install may have reached disk before its ownership commit failed.
+	if hash == newHash {
+		return nil
+	}
+	if hash != "" && hash != oldHash {
+		return ErrNotOwned
+	}
+	return installCopy(path, bytes.NewReader(data), int64(len(data)), hash != "")
+}
+
+// An empty hash denotes a missing file. Never follow a symlink to adopt artwork.
+func artworkHash(path string) (string, error) {
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
-		return false, nil
+		return "", nil
 	}
 	if err != nil {
-		return false, err
+		return "", err
 	}
-	if !managed || !info.Mode().IsRegular() {
-		return false, ErrNotOwned
+	if !info.Mode().IsRegular() {
+		return "", ErrNotOwned
 	}
-	hash, err := fileHash(path)
-	if err != nil {
-		return false, err
-	}
-	if hash != old.Hash {
-		return false, ErrNotOwned
-	}
-	return true, nil
+	return fileHash(path)
 }

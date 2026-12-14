@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Ari-03-inc/shokolo/internal/topology"
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"google.golang.org/protobuf/types/known/structpb"
 )
@@ -435,6 +436,61 @@ func TestNextTaskRunReportsBackgroundFailure(t *testing.T) {
 	_, err := task.Run(ctx, &pluginv1.RunScheduledTaskRequest{TaskKey: "reconcile"})
 	if err == nil || !strings.Contains(err.Error(), "500") {
 		t.Fatalf("err = %v, want the background failure", err)
+	}
+}
+
+func TestForcedReconcileReplacesRunningBackgroundCrawl(t *testing.T) {
+	started, canceled := make(chan struct{}), make(chan struct{})
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v3/ManagedFolder":
+			if attempts.Add(1) == 1 {
+				close(started)
+				<-r.Context().Done()
+				close(canceled)
+				return
+			}
+			fmt.Fprint(w, `[{"id":1}]`)
+		case "/api/v3/ManagedFolder/1/File":
+			fmt.Fprint(w, "[]")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	source, media := mediaFixture(t)
+	rt := configuredRuntime(t, server.URL, compatAPIKey, fmt.Sprintf(`{"1":%q}`, source), filepath.Join(t.TempDir(), "vfs"))
+	var plan topology.Plan
+	for i := range 5 {
+		plan.Entries = append(plan.Entries, topology.Entry{StableKey: fmt.Sprint(i), LogicalPath: fmt.Sprintf("Show/%d.mkv", i), TargetPath: media})
+	}
+	if result, err := rt.reconciler.Reconcile(t.Context(), plan, false); err != nil || len(result.Failures) != 0 {
+		t.Fatal(result, err)
+	}
+	rt.startBackgroundCrawl(rt.engine)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("background crawl did not start")
+	}
+	input, err := structpb.NewStruct(map[string]any{"force_mass_delete": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := &scheduledTaskServer{runtime: rt}
+	if _, err := task.Run(t.Context(), &pluginv1.RunScheduledTaskRequest{TaskKey: "reconcile", Input: input}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-canceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("forced reconcile did not cancel the original crawl")
+	}
+	waitForBackgroundCrawl(t, rt)
+	links, err := rt.reconciler.Store().Manifest(t.Context())
+	if err != nil || len(links) != 0 || attempts.Load() != 2 {
+		t.Fatalf("after forced crawl: %d attempts, %d remaining links, %v", attempts.Load(), len(links), err)
 	}
 }
 

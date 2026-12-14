@@ -531,14 +531,35 @@ func TestLiveFranchiseMovieRefresh(t *testing.T) {
 
 func TestFailedApplyCarriesRefresh(t *testing.T) {
 	f := newLiveFixture(t)
+	f.updates.localArtwork = true
+	f.updates.status = &liveStatus{}
 	if _, err := f.updates.engine.Step(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	before, err := f.updates.reconciler.Store().Revision()
+	if err != nil {
 		t.Fatal(err)
 	}
 	modifySnapshot(t, f.updates.reconciler, "UPDATE snapshot SET data='{'")
 	batch := live.Batch{VFS: reconcile.Changes{Series: []int{7}}, Refresh: live.Refresh{Series: []int{7}}}
-	if retry := f.updates.Apply(t.Context(), batch); !reflect.DeepEqual(retry, batch) || f.updates.queue.Pending() != 0 {
-		t.Fatal(retry)
+	for attempt := 1; attempt < maxApplyFailures; attempt++ {
+		if retry := f.updates.Apply(t.Context(), batch); !reflect.DeepEqual(retry, batch) || f.updates.queue.Pending() != 0 {
+			t.Fatal(attempt, retry)
+		}
 	}
+	retry := f.updates.Apply(t.Context(), batch)
+	waitForBackgroundCrawl(t, f.runtime)
+	if !reflect.DeepEqual(retry, live.Batch{Refresh: batch.Refresh}) {
+		t.Fatalf("expected only the refresh after giving up, got %+v", retry)
+	}
+	if after, err := f.updates.reconciler.Store().Revision(); err != nil || after == before {
+		t.Fatal("background crawl did not replace the snapshot", err)
+	}
+	retry.RefreshRetried = true // set by the watcher when requeuing
+	if next := f.updates.Apply(t.Context(), retry); !next.Empty() || f.updates.status.applies != maxApplyFailures {
+		t.Fatal("refresh retried VFS changes", next)
+	}
+	f.waitForRefreshes(t, 1)
 }
 
 func TestSiloRefreshRetries503(t *testing.T) {

@@ -219,18 +219,17 @@ func (e *Engine) StepWith(ctx context.Context, budget time.Duration, forceMassDe
 			// A failed batch still records the lookups in it that succeeded.
 			dirty = true
 			if err != nil {
+				if isBudgetExpiry(stepCtx, ctx, err) {
+					outcome = e.progress(state)
+					return persist()
+				}
 				if ctx.Err() == nil {
 					state.ConsecutiveErrors++
 					if state.ConsecutiveErrors >= maxCrawlErrors {
 						return errors.Join(fmt.Errorf("reconcile: discarded stalled %s checkpoint after %d failures: %v", state.Phase, maxCrawlErrors, err), locked.Store().ClearCrawl())
 					}
 				}
-				saveErr := persist()
-				if isBudgetExpiry(stepCtx, ctx, err) {
-					outcome = e.progress(state)
-					return saveErr
-				}
-				return errors.Join(err, saveErr)
+				return errors.Join(err, persist())
 			}
 			state.ConsecutiveErrors = 0
 			// Checkpoint each phase transition, including a deferred commit.
@@ -724,7 +723,8 @@ func (e *Engine) commit(ctx context.Context, locked *vfs.Reconciler, state *craw
 	if afterReconcileHook != nil {
 		afterReconcileHook()
 	}
-	if !locked.ThemeSyncEnabled() {
+	// Full crawls also detach recorded legacy hardlinks when sync is off.
+	if incremental && !locked.ThemeSyncEnabled() {
 		return plan, result, nil
 	}
 	var only map[string]bool
@@ -737,7 +737,9 @@ func (e *Engine) commit(ctx context.Context, locked *vfs.Reconciler, state *craw
 	if err != nil {
 		themes.Failures = append(themes.Failures, vfs.Failure{Reason: "theme sync: " + err.Error()})
 	}
-	result.Themes = &themes
+	if locked.ThemeSyncEnabled() || themes.Linked > 0 || len(themes.Failures) > 0 {
+		result.Themes = &themes
+	}
 	return plan, result, nil
 }
 

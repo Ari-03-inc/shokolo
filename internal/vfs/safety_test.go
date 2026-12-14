@@ -235,3 +235,116 @@ func TestArtworkSniffing(t *testing.T) {
 		}
 	}
 }
+
+func TestMassDeletionAllowsRenamedShows(t *testing.T) {
+	for _, count := range []int{5, 60} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			r, root, media := newMaintenanceReconciler(t)
+			var before, after topology.Plan
+			for i := range count {
+				key := fmt.Sprint(i)
+				before.Entries = append(before.Entries, link(key, "Series/Old Name/"+key+".mkv", media))
+				after.Entries = append(after.Entries, link(key, "Series/New Name/"+key+".mkv", media))
+			}
+			// Keep one other show so only the global threshold can fire at 60.
+			var remaining topology.Plan
+			if count == 60 {
+				remaining = entryAt("other", "Series/Other/1.mkv", media)
+				before.Entries = append(before.Entries, remaining.Entries...)
+				after.Entries = append(after.Entries, remaining.Entries...)
+			}
+			for _, plan := range []topology.Plan{before, after} {
+				if result, err := r.Reconcile(t.Context(), plan, false); err != nil || len(result.Failures) != 0 {
+					t.Fatal(result.Failures, err)
+				}
+			}
+			if _, err := r.Reconcile(t.Context(), remaining, false); !errors.Is(err, ErrMassDeletionBlocked) {
+				t.Fatalf("deleting %d links: %v", count, err)
+			}
+			for i, entry := range after.Entries[:count] {
+				if _, err := os.Lstat(filepath.Join(root, before.Entries[i].LogicalPath)); !os.IsNotExist(err) {
+					t.Fatal("old path still present", err)
+				}
+				resolvesTo(t, filepath.Join(root, entry.LogicalPath), media)
+			}
+		})
+	}
+}
+
+func TestArtworkRecoversAfterFailedCommitAndMissingFile(t *testing.T) {
+	r, root, media := newMaintenanceReconciler(t)
+	plan := entryAt("1", "Show/episode.mkv", media)
+	poster := filepath.Join(root, "Show/poster.jpg")
+	downloads := 0
+	art := &Artwork{
+		Images: map[string]string{"Show/poster": "image"},
+		Download: func(context.Context, string) ([]byte, string, error) {
+			downloads++
+			return []byte("poster"), "image/jpeg", nil
+		},
+	}
+	rollback := errors.New("commit failed")
+	opts := ReconcileOptions{Artwork: art, Commit: func(*state.Tx) error { return rollback }}
+	run := func(wantErr error, wantDownloads int) {
+		t.Helper()
+		err := r.WithExclusive(t.Context(), func(r *Reconciler) error {
+			result, err := r.ReconcileLockedWith(t.Context(), plan, false, opts)
+			if len(result.Failures) != 0 {
+				t.Fatal(result.Failures)
+			}
+			return err
+		})
+		if !errors.Is(err, wantErr) || downloads != wantDownloads {
+			t.Fatalf("downloads = %d, want %d, err = %v", downloads, wantDownloads, err)
+		}
+	}
+	run(rollback, 1)
+	before := regularFile(t, poster)
+	opts.Commit = nil
+	run(nil, 2)
+	run(nil, 2)
+	if !os.SameFile(before, regularFile(t, poster)) {
+		t.Fatal("matching poster was rewritten instead of adopted")
+	}
+	if err := os.Remove(poster); err != nil {
+		t.Fatal(err)
+	}
+	opts.TrustUnchanged = true
+	run(nil, 2)
+	opts.TrustUnchanged = false
+	run(nil, 3)
+	if read(t, poster) != "poster" {
+		t.Fatal("missing poster was not restored")
+	}
+	run(nil, 3)
+}
+
+func TestArtworkRejectsUnmanagedConflicts(t *testing.T) {
+	r, root, media := newMaintenanceReconciler(t)
+	write(t, filepath.Join(root, "poster.jpg"), "user")
+	fanart := filepath.Join(root, "fanart.jpg")
+	if err := os.Symlink(media, fanart); err != nil {
+		t.Fatal(err)
+	}
+	art := &Artwork{
+		Images: map[string]string{"poster": "image", "fanart": "image"},
+		Download: func(context.Context, string) ([]byte, string, error) {
+			return []byte("fixture"), "image/jpeg", nil
+		},
+	}
+	err := r.WithExclusive(t.Context(), func(r *Reconciler) error {
+		result, err := r.ReconcileLockedWith(t.Context(), topology.Plan{}, false, ReconcileOptions{Artwork: art})
+		if len(result.Failures) != 2 {
+			t.Fatal(result.Failures)
+		}
+		for _, failure := range result.Failures {
+			if failure.Reason != "artwork: "+ErrNotOwned.Error() {
+				t.Fatal(failure)
+			}
+		}
+		return err
+	})
+	if err != nil || read(t, filepath.Join(root, "poster.jpg")) != "user" || !r.linkMatches("fanart.jpg", media) {
+		t.Fatal("unexpected change to unmanaged artwork", err)
+	}
+}

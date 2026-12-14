@@ -189,7 +189,7 @@ Theme sync is off by default. Enable **Sync theme songs** (`theme_sync`) to copy
 - Enable **Write new themes to source folders** (`theme_write_back`) as well to copy new VFS themes, such as those from [Theme Songs](https://github.com/crowquillx/silo-theme-songs), into the media folder. Shokolo reuses the existing theme folder or creates `theme-music` when needed.
 - A theme you delete from a media folder is removed from the VFS, but only while that media folder is reachable.
 
-Nothing in a media folder is ever overwritten or deleted, and a name clash is reported instead. Each copy is a separate file so editing the VFS copy leaves the original unchanged. On upgrade, an enabled full sync detaches existing theme hardlinks. Turning sync off leaves previously created files untouched.
+Nothing in a media folder is ever overwritten or deleted, and a name clash is reported instead. Each copy is a separate file so editing the VFS copy leaves the original unchanged. Even with theme sync off, a full reconcile replaces recorded theme hardlinks from older versions with independent VFS copies. Other existing themes stay untouched.
 
 A media folder is only paired with a movie, show or season when every Shoko file in it belongs to that item, so shared download folders and managed-folder roots are left alone. Themes sync after each reconcile. Autoscan polls, at most every 5 minutes and in the background, sync the movie, show and season folders that something was written into, which is how a theme Theme Songs downloads reaches the media folder. A theme added in a media folder appears in the VFS after the next reconcile, since reading every media folder on each poll takes minutes on a slow share.
 
