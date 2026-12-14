@@ -646,11 +646,10 @@ func (r *Reconciler) removeOwned(item ManifestItem) error {
 	return nil
 }
 
-// pruneDepth is how deep folders are made in the VFS: show, season, and a
-// theme-music folder in either.
-const pruneDepth = 3
+// The deepest folder is Series/<show>/<season>/theme-music.
+const pruneDepth = 4
 
-// pruneEmptyFolders removes the show, season and theme folders that no longer
+// pruneEmptyFolders removes the item, season, extra and theme folders that no longer
 // hold anything, such as those a renamed group leaves behind. Only a full
 // reconcile does this, and it leaves the folders in keep, which this reconcile
 // removed links from: Silo scans the folder of each removed link, and that
@@ -676,6 +675,9 @@ func pruneEmptyBelow(dir string, depth int, keep map[string]struct{}) {
 		if depth > 1 {
 			pruneEmptyBelow(child, depth-1, keep)
 		}
+		if depth == pruneDepth && (entry.Name() == topology.SeriesRoot || entry.Name() == topology.MoviesRoot) {
+			continue
+		}
 		// Removing a folder that still holds something fails, which is the check.
 		_ = syscall.Rmdir(child)
 	}
@@ -697,6 +699,13 @@ func (r *Reconciler) ensureRoot(create bool) error {
 	}
 	if info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
 		return ErrUnsafeRoot
+	}
+	if create {
+		for _, name := range []string{topology.SeriesRoot, topology.MoviesRoot} {
+			if err := ensureParents(r.config.Root, filepath.Join(r.config.Root, name)); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

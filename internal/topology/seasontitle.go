@@ -27,7 +27,7 @@ import (
 // the part of their AniDB main title that the first of them does not have.
 func SeasonTitles(show string, mainSeriesID int, members []shoko.Series) []string {
 	show = strings.TrimSpace(show)
-	names := distinctSeasonNames(mainSeriesID, members)
+	names := distinctSeasonNames(mainSeriesID, SeasonSeries(members))
 	matches := func(name string, stem string) bool {
 		_, ok := cutTitlePrefix(name, stem)
 		return ok

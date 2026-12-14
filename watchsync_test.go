@@ -632,7 +632,7 @@ func TestListRemoteStateListsWatchedEpisodes(t *testing.T) {
 	if item.GetWatched().GetPlayCount() != 2 || item.GetWatched().GetLastWatchedAt().AsTime().Format("2006-01-02T15:04:05Z") != "2026-11-01T20:15:00Z" {
 		t.Fatalf("watched = %v", item.GetWatched())
 	}
-	if len(first.GetWarnings()) != 1 || !strings.Contains(first.GetWarnings()[0], "1 watched Shoko episodes with no TVDB") {
+	if len(first.GetWarnings()) != 1 || !strings.Contains(first.GetWarnings()[0], "1 watched Shoko items with no matching external ID") {
 		t.Fatalf("first page warnings = %v", first.GetWarnings())
 	}
 
@@ -705,5 +705,35 @@ func TestEpisodeFaultTellsAMissingEpisodeFromAMissingAPI(t *testing.T) {
 	off := episodeFault(42, &shoko.HTTPError{Endpoint: "/Episode/42", StatusCode: http.StatusNotFound}, "read")
 	if off.GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY || !strings.Contains(off.GetSafeMessage(), "APIv3") {
 		t.Fatalf("missing route fault = %v", off)
+	}
+}
+
+func TestMovieWatchImportAndExport(t *testing.T) {
+	const movie = pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE
+	backends, server := newFakeBackends(t)
+	backends.watched["1"] = `{"total":2,"list":[
+		{"IDs":{"ID":42,"ParentSeries":7,"TvDB":[99],"TMDB":{"Movie":[372058],"Episode":[44]},"IMDB":["tt5311514"]},"Watched":"2026-11-01T20:15:00Z"},
+		{"IDs":{"ID":44,"ParentSeries":7,"TMDB":{"Movie":[372058]}},"AniDB":{"Type":"Trailer"},"Watched":"2026-11-01T20:16:00Z"}
+	]}`
+	srv := configuredWatchSync(t, server.URL)
+	state, err := srv.ListRemoteState(t.Context(), &pluginv1.WatchSyncListRemoteStateRequest{Context: listContext(server.URL, true)})
+	if err != nil || len(state.GetItems()) != 1 {
+		t.Fatal(state, err)
+	}
+	item := state.Items[0]
+	if item.Media.MediaType != movie || !reflect.DeepEqual(item.Media.ExternalIds, map[string]string{"tmdb": "372058", "imdb": "tt5311514"}) {
+		t.Fatal(item)
+	}
+	for i, event := range []*pluginv1.WatchSyncEvent{stopEvent("play", true, 6300, 6360), exportEvent("history", "export")} {
+		event.Media.MediaType = movie
+		id := event.Media.MediaItemId
+		path := fmt.Sprintf("/vfs/Movies/Your Name. (2016)/Your Name. (2016) [Shoko Movie=7] [Shoko Episode=%d] [Shoko File=9].mkv", 42+i)
+		backends.items[id] = strings.Replace(itemJSON(id, true, path), `"type":"episode"`, `"type":"movie"`, 1)
+		if got := applyOne(t, srv, server.URL, event); got.Status != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
+			t.Fatal(got)
+		}
+	}
+	if marked := backends.markedEpisodes(); !reflect.DeepEqual(marked, []string{"42", "43"}) {
+		t.Fatal(marked)
 	}
 }

@@ -389,6 +389,14 @@ type Series struct {
 	Images      Images         `json:"images"`
 }
 
+// AnimeID also works when Shoko supplies the ID only in the included anime.
+func (s Series) AnimeID() int {
+	if s.IDs.AniDB == 0 && s.AniDB != nil {
+		return s.AniDB.ID
+	}
+	return s.IDs.AniDB
+}
+
 // Snapshot is the graph consumed by the topology planner.
 type Snapshot struct {
 	ManagedFolders map[int]ManagedFolder
@@ -397,4 +405,40 @@ type Snapshot struct {
 	GroupSeries    map[int][]int
 	Series         map[int]Series
 	Episodes       map[int]Episode
+}
+
+// TMDBMovie holds the movie fields exposed by Shoko's v3 TMDB routes.
+// Runtime is normalized to minutes for Silo.
+type TMDBMovie struct {
+	ID             int             `json:"id"`
+	Title          string          `json:"title"`
+	OriginalTitle  string          `json:"originalTitle"`
+	Overview       string          `json:"overview"`
+	ReleasedAt     string          `json:"releasedAt"`
+	Runtime        int32           `json:"runtime"`
+	Tagline        string          `json:"tagline"`
+	ContentRatings []ContentRating `json:"contentRatings"`
+	UserRating     *Rating         `json:"userRating"`
+}
+
+func (m *TMDBMovie) UnmarshalJSON(data []byte) error {
+	type plain TMDBMovie
+	var raw struct {
+		plain
+		Runtime json.RawMessage `json:"runtime"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*m = TMDBMovie(raw.plain)
+	// Shoko 6 serializes TimeSpan as HH:mm:ss. Also accept numeric minutes.
+	var duration string
+	if json.Unmarshal(raw.Runtime, &duration) == nil {
+		if t, err := time.Parse("15:04:05", duration); err == nil {
+			m.Runtime = int32(t.Hour()*60 + t.Minute())
+		}
+	} else {
+		_ = json.Unmarshal(raw.Runtime, &m.Runtime)
+	}
+	return nil
 }

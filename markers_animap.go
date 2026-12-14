@@ -88,9 +88,13 @@ func aniDBEpisodesIn(view *reconcile.View, req *pluginv1.FetchMarkersRequest, mo
 			return nil
 		}
 	}
+	kind := topology.KindEpisode
+	if movie {
+		kind = topology.KindMovie
+	}
 	var found []anidbEpisode
 	for _, entry := range view.Plan.Entries {
-		if entry.Kind != topology.KindEpisode {
+		if entry.Kind != kind {
 			continue
 		}
 		if !movie && (entry.SeasonNumber != season || entry.EpisodeNumber != number) {
@@ -102,9 +106,6 @@ func aniDBEpisodesIn(view *reconcile.View, req *pluginv1.FetchMarkersRequest, mo
 		series, seriesKnown := view.Snapshot.Series[entry.ShokoSeriesID]
 		episode, episodeKnown := view.Snapshot.Episodes[entry.ShokoEpisodeID]
 		if sized == nil && (!episodeKnown || !linksEpisode(episode, tmdbEpisode, tvdbEpisode)) {
-			continue
-		}
-		if movie && (!seriesKnown || series.AniDB == nil || !strings.EqualFold(series.AniDB.Type, "movie")) {
 			continue
 		}
 		if !seriesKnown || !episodeKnown {
@@ -153,7 +154,7 @@ func anidbEpisodeOf(series shoko.Series, episode shoko.Episode) (anidbEpisode, b
 	if episode.AniDB == nil || episode.AniDB.EpisodeNumber < 1 {
 		return anidbEpisode{}, false
 	}
-	anime := series.IDs.AniDB
+	anime := series.AnimeID()
 	if anime < 1 {
 		anime = episode.AniDB.AnimeID
 	}

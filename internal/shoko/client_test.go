@@ -488,3 +488,42 @@ func TestNotFoundTellsAMissingItemFromAMissingRoute(t *testing.T) {
 		t.Fatalf("managed folders while APIv3 is off = %v", err)
 	}
 }
+
+func TestTMDBMovieRoutes(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("include") != "ContentRatings" {
+			t.Error(r.URL)
+		}
+		switch r.URL.Path {
+		case "/api/v3/Series/1/TMDB/Movie":
+			w.WriteHeader(404)
+		case "/api/v3/Series/2/TMDB/Movie":
+			w.WriteHeader(204)
+		case "/api/v3/Series/3/TMDB/Movie":
+			fmt.Fprint(w, `[{"ID":42,"Runtime":"01:46:00.0000000"}]`)
+		case "/api/v3/TMDB/Movie/42":
+			fmt.Fprint(w, `{"ID":42,"Runtime":106}`)
+		default:
+			w.WriteHeader(403)
+		}
+	}))
+	defer server.Close()
+	c, err := NewClient(Config{BaseURL: server.URL, APIKey: "key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int{1, 2} {
+		if got, err := c.SeriesTMDBMovies(t.Context(), id); err != nil || len(got) != 0 {
+			t.Fatal(got, err)
+		}
+	}
+	if got, err := c.SeriesTMDBMovies(t.Context(), 3); err != nil || len(got) != 1 || got[0].Runtime != 106 {
+		t.Fatal(got, err)
+	}
+	if got, ok, err := c.TMDBMovie(t.Context(), 42); err != nil || !ok || got.ID != 42 || got.Runtime != 106 {
+		t.Fatal(got, ok, err)
+	}
+	if _, err := c.SeriesTMDBMovies(t.Context(), 4); err == nil {
+		t.Fatal("permission error swallowed")
+	}
+}

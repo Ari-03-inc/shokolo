@@ -118,9 +118,9 @@ func TestEndToEndFixtureReconcileAndScanJournal(t *testing.T) {
 		t.Fatalf("real reconcile action_count = %#v, want 3", got)
 	}
 
-	linkOne := filepath.Join(outputRoot, "Fixture Show", "Season 01", "Fixture Show - S01E01 [Shoko Series=7] [AniDB Anime=7007] [Shoko Episode=42] [Shoko File=100].mkv")
-	linkTwo := filepath.Join(outputRoot, "Fixture Show", "Season 01", "Fixture Show - S01E02 [Shoko Series=7] [AniDB Anime=7007] [Shoko Episode=43] [Shoko File=100].mkv")
-	linkThree := filepath.Join(outputRoot, "Fixture Show", "Season 01", "Fixture Show - S01E03 [Shoko Series=7] [AniDB Anime=7007] [Shoko Episode=44] [Shoko File=101].mkv")
+	linkOne := filepath.Join(outputRoot, "Series", "Fixture Show", "Season 01", "Fixture Show - S01E01 [Shoko Series=7] [AniDB Anime=7007] [Shoko Episode=42] [Shoko File=100].mkv")
+	linkTwo := filepath.Join(outputRoot, "Series", "Fixture Show", "Season 01", "Fixture Show - S01E02 [Shoko Series=7] [AniDB Anime=7007] [Shoko Episode=43] [Shoko File=100].mkv")
+	linkThree := filepath.Join(outputRoot, "Series", "Fixture Show", "Season 01", "Fixture Show - S01E03 [Shoko Series=7] [AniDB Anime=7007] [Shoko Episode=44] [Shoko File=101].mkv")
 	for _, link := range []string{linkOne, linkTwo, linkThree} {
 		info, err := os.Lstat(link)
 		if err != nil {
@@ -195,5 +195,97 @@ func TestEndToEndFixtureReconcileAndScanJournal(t *testing.T) {
 	}
 	if replayedResponse.GetNextMarker() != marker || len(replayedResponse.GetSourcePaths()) != len(wantPaths) {
 		t.Fatalf("replay = paths %v, marker %q; want paths %v, marker %q", replayedResponse.GetSourcePaths(), replayedResponse.GetNextMarker(), wantPaths, marker)
+	}
+}
+
+func TestMovieScanMetadataAndImages(t *testing.T) {
+	const poster = "11111111-1111-4111-8111-111111111111"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v3/ManagedFolder":
+			fmt.Fprint(w, `[{"ID":1}]`)
+		case "/api/v3/ManagedFolder/1/File":
+			fmt.Fprint(w, `{"Total":1,"List":[{"ID":9,"Locations":[{"ManagedFolderID":1,"RelativePath":"Show/ep1.mkv","IsAccessible":true}],"SeriesIDs":[{"SeriesID":{"ID":7},"EpisodeIDs":[{"ID":42}]}]}]}`)
+		case "/api/v3/Series/7":
+			fmt.Fprintf(w, `{"IDs":{"ID":7,"AniDB":11863,"TvDB":[101],"TMDB":{"Show":[202],"Movie":[372058]}},
+ "Name":"Your Name.","Description":"[b]Shoko synopsis[/b]","AniDB":{"Type":"Movie","AirDate":"2016-08-26","Rating":{"Value":850,"MaxValue":1000}},
+ "Images":{"Posters":[{"UID":%q,"Available":true}],"Backdrops":[{"UID":"22222222-2222-4222-8222-222222222222","Available":true}],"Logos":[{"UID":"33333333-3333-4333-8333-333333333333","Available":true}]}}`, poster)
+		case "/api/v3/Series/7/Episode":
+			fmt.Fprint(w, `[{"IDs":{"ID":42,"ParentSeries":7},"AniDB":{"Type":"Normal","EpisodeNumber":1}}]`)
+		case "/api/v3/Series/7/Tags":
+			fmt.Fprint(w, `[{"Name":"drama"}]`)
+		case "/api/v3/Series/7/Cast":
+			fmt.Fprint(w, `[{"Staff":{"Name":"CoMix Wave Films","Type":"Company"},"RoleName":"Studio","RoleDetails":"Animation Work"},{"Staff":{"Name":"Makoto Shinkai"},"RoleName":"Director"}]`)
+		case "/api/v3/Series/7/TMDB/Movie":
+			fmt.Fprint(w, `[{"ID":372058,"Title":"Your Name.","OriginalTitle":"君の名は。","Overview":"TMDB overview","Tagline":"A story across time","ReleasedAt":"2016-08-26","Runtime":"01:46:00","ContentRatings":[{"Country":"US","Rating":"PG"},{"Country":"US","Rating":"PG-13"},{"Country":"CA","Rating":"R"}],"UserRating":{"Value":8.4,"MaxValue":10,"Votes":123}}]`)
+		case "/api/v3/Episode":
+			fmt.Fprint(w, `{"Total":1,"List":[{"IDs":{"ID":42,"ParentSeries":7,"TvDB":[101]},"Watched":"2026-11-01T20:15:00Z"}]}`)
+		default:
+			t.Errorf("unexpected movie request %s", r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	source, target := mediaFixture(t)
+	root := filepath.Join(t.TempDir(), "vfs")
+	rt := configuredRuntime(t, server.URL, compatAPIKey, fmt.Sprintf(`{"1":%q}`, source), root)
+	ctx := t.Context()
+	if _, err := rt.engine.Step(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "Movies/Your Name. (2016)/Your Name. (2016) [Shoko Movie=7] [AniDB Anime=11863] [Shoko Episode=42] [Shoko File=9].mkv")
+	if got, err := filepath.EvalSymlinks(link); err != nil || got != target {
+		t.Fatal(got, err)
+	}
+	metadata := metadataServer{runtime: rt}
+	search, err := metadata.Search(ctx, &pluginv1.SearchMetadataRequest{ProviderIds: stringStruct(map[string]string{"_filepath": link, "shoko_group": "5"})})
+	if err != nil || len(search.GetResults()) != 1 {
+		t.Fatal(search, err)
+	}
+	hit := search.Results[0]
+	if hit.ProviderId != "movie:7" || hit.Title != "Your Name." || hit.ItemType != "movie" || hit.ImageUrl != shokoImageScheme+poster || hit.Year != 2016 {
+		t.Fatal(hit)
+	}
+	ids := stringMap(hit.ProviderIds)
+	if ids["shoko_series"] != "7" || ids["shoko_movie"] != "7" || ids["anidb"] != "11863" || ids["tmdb"] != "372058" || ids["tvdb"] != "" || ids["shoko_group"] != "" {
+		t.Fatal(ids)
+	}
+	legacy := stringStruct(map[string]string{"shoko_group": "5", "shoko_series": "7"})
+	for _, req := range []*pluginv1.GetMetadataRequest{
+		{ProviderId: hit.ProviderId, ProviderIds: legacy},
+		{ProviderId: "group:5", ItemType: "movie", ProviderIds: legacy},
+		{ProviderId: "group:5", FilePath: link},
+	} {
+		response, err := metadata.GetMetadata(ctx, req)
+		item := response.GetItem()
+		if err != nil || item.GetProviderId() != "movie:7" || item.ItemType != "movie" || item.Title != "Your Name." || item.OriginalTitle != "君の名は。" || item.Year != 2016 || item.ReleaseDate != "2016-08-26" || item.Runtime != 106 || item.Tagline != "A story across time" || item.ContentRating != "PG-13" || item.Overview != "Shoko synopsis" {
+			t.Fatal(item, err)
+		}
+		if item.PosterPath != hit.ImageUrl || item.BackdropPath == "" || item.LogoPath == "" || strings.Join(item.Genres, ",") != "Drama" || strings.Join(item.Studios, ",") != "CoMix Wave Films" || len(item.People) != 1 || item.People[0].Name != "Makoto Shinkai" {
+			t.Fatal(item)
+		}
+		if got := stringMap(item.ProviderIds); got["tmdb"] != "372058" || got["tvdb"] != "" || got["shoko_movie"] != "7" {
+			t.Fatal(got)
+		}
+		sources := item.Ratings.GetFields()["sources"].GetStructValue().GetFields()
+		if sources["anidb"].GetStructValue().GetFields()["score"].GetNumberValue() != 85 || sources["tmdb"].GetStructValue().GetFields()["score"].GetNumberValue() != 84 {
+			t.Fatal(item.Ratings)
+		}
+	}
+	for _, req := range []*pluginv1.GetImagesRequest{{ProviderId: hit.ProviderId, ProviderIds: legacy}, {ItemType: "movie", ProviderId: "group:5", ProviderIds: legacy}} {
+		gallery, err := metadata.GetImages(ctx, req)
+		if err != nil || len(gallery.GetImages()) != 3 || gallery.Images[0].Url != hit.ImageUrl {
+			t.Fatal(gallery, err)
+		}
+	}
+	seasons, err := metadata.GetSeasons(ctx, &pluginv1.GetSeasonsRequest{SeriesProviderId: hit.ProviderId, ProviderIds: legacy})
+	if err != nil || len(seasons.GetSeasons()) > 0 {
+		t.Fatal(seasons, err)
+	}
+	// Watched episodes may have no direct movie link. Recover it from the committed series.
+	sync := watchSyncServer{runtime: rt}
+	state, err := sync.ListRemoteState(ctx, &pluginv1.WatchSyncListRemoteStateRequest{Context: listContext(server.URL, true)})
+	if err != nil || len(state.GetItems()) != 1 || state.Items[0].Media.MediaType != pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE || state.Items[0].Media.ExternalIds["tmdb"] != "372058" {
+		t.Fatal(state, err)
 	}
 }

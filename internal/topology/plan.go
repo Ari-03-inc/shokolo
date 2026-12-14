@@ -4,6 +4,7 @@
 package topology
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -33,10 +34,6 @@ type Policy struct {
 
 type Kind string
 
-const (
-	KindEpisode Kind = "episode"
-)
-
 type Entry struct {
 	StableKey   string `json:"stable_key"`
 	LogicalPath string `json:"logical_path"`
@@ -45,6 +42,12 @@ type Entry struct {
 	// SourceRoot is the mapped managed-folder root the target is under.
 	SourceRoot     string `json:"source_root,omitempty"`
 	Kind           Kind   `json:"kind"`
+	ExtraKind      string `json:"extra_kind,omitempty"`
+	MediaRoot      string `json:"media_root"`
+	ItemDir        string `json:"item_dir"`
+	SeasonDir      string `json:"season_dir,omitempty"`
+	AniDBAnimeID   int    `json:"anidb_anime_id,omitempty"`
+	PartNumber     int    `json:"part_number,omitempty"`
 	ShokoFileID    int    `json:"shoko_file_id"`
 	ShokoGroupID   int    `json:"shoko_group_id,omitempty"`
 	ShokoSeriesID  int    `json:"shoko_series_id"`
@@ -62,7 +65,7 @@ type Diagnostic struct {
 type Plan struct {
 	Entries     []Entry      `json:"entries"`
 	Diagnostics []Diagnostic `json:"diagnostics,omitempty"`
-	// ThemePairs links VFS show and season folders to the media folders their
+	// ThemePairs links VFS movie, show and season folders to the media folders their
 	// theme songs are kept in sync with.
 	ThemePairs []ThemePair `json:"theme_pairs,omitempty"`
 }
@@ -94,7 +97,7 @@ func Build(snapshot shoko.Snapshot, policy Policy) (Plan, error) {
 		return Plan{}, err
 	}
 	plan := Plan{Entries: make([]Entry, 0)}
-	seenKeys := make(map[string]struct{})
+	bindings := make(map[string]shoko.CrossReferencePercentage)
 	groupLayouts := newSnapshotGroupLayouts(snapshot)
 	seriesGroups := newSeriesGroups(snapshot)
 	// A variation is another version of an episode, so it is left out where
@@ -102,7 +105,8 @@ func Build(snapshot shoko.Snapshot, policy Policy) (Plan, error) {
 	// mark the parts of an episode split across files as variations, to clear
 	// them from Shoko's release review, and those parts are the episode's only
 	// files. So variations are added last, and only for episodes that still
-	// have no link.
+	// have no link. An explicit split movie part is kept even when another
+	// part already covers the same episode.
 	covered := make(map[int]struct{})
 	for _, variations := range []bool{false, true} {
 		for _, file := range snapshot.Files {
@@ -112,9 +116,10 @@ func Build(snapshot shoko.Snapshot, policy Policy) (Plan, error) {
 			if file.IsVariation != variations {
 				continue
 			}
-			plan.addFile(snapshot, policy, file, covered, seenKeys, groupLayouts, seriesGroups)
+			plan.addFile(snapshot, policy, file, covered, bindings, groupLayouts, seriesGroups)
 		}
 	}
+	plan.render(snapshot, bindings)
 	sort.Slice(plan.Entries, func(i, j int) bool {
 		if plan.Entries[i].LogicalPath == plan.Entries[j].LogicalPath {
 			return plan.Entries[i].StableKey < plan.Entries[j].StableKey
@@ -126,9 +131,9 @@ func Build(snapshot shoko.Snapshot, policy Policy) (Plan, error) {
 }
 
 // addFile adds an entry for each episode the file is linked to. Unless the
-// policy includes variations, a variation is skipped for the episodes in
-// covered: those a file that is not a variation already has a link for.
-func (plan *Plan) addFile(snapshot shoko.Snapshot, policy Policy, file shoko.File, covered map[int]struct{}, seenKeys map[string]struct{}, groupLayouts map[int]GroupLayout, seriesGroups map[int]int) {
+// policy includes variations, variations are skipped for covered episodes
+// except when the file holds a part of a split movie.
+func (plan *Plan) addFile(snapshot shoko.Snapshot, policy Policy, file shoko.File, covered map[int]struct{}, bindings map[string]shoko.CrossReferencePercentage, groupLayouts map[int]GroupLayout, seriesGroups map[int]int) {
 	skipCovered := file.IsVariation && !policy.IncludeVariations
 	location, ok, diagnostic := chooseLocation(file, policy.ManagedFolderMap)
 	if !ok {
@@ -147,12 +152,10 @@ func (plan *Plan) addFile(snapshot shoko.Snapshot, policy Policy, file shoko.Fil
 		return
 	}
 	sourceRoot := policy.ManagedFolderMap[location.ManagedFolderID]
+	var movie, tv bool
 	for _, reference := range file.SeriesIDs {
-		seriesID := 0
-		if reference.SeriesID.ID != nil {
-			seriesID = *reference.SeriesID.ID
-		}
 		for _, episodeReference := range reference.EpisodeIDs {
+			seriesID := pointerValue(reference.SeriesID.ID)
 			episode, episodeID, ok := resolveEpisode(snapshot, seriesID, episodeReference)
 			if !ok {
 				plan.Diagnostics = append(plan.Diagnostics, Diagnostic{
@@ -160,9 +163,6 @@ func (plan *Plan) addFile(snapshot shoko.Snapshot, policy Policy, file shoko.Fil
 					Message:  fmt.Sprintf("could not resolve episode xref (shoko id %d, AniDB id %d)", pointerValue(episodeReference.ID), episodeReference.AniDB),
 					Severity: "warning",
 				})
-				continue
-			}
-			if _, done := covered[episodeID]; done && skipCovered {
 				continue
 			}
 			if seriesID == 0 {
@@ -177,18 +177,57 @@ func (plan *Plan) addFile(snapshot shoko.Snapshot, policy Policy, file shoko.Fil
 				})
 				continue
 			}
-			groupID := seriesGroups[seriesID]
-			group := snapshot.Groups[groupID]
-			entry := makeEntry(sourceRoot, relative, file, series, seriesID, episode, episodeID, group, groupID, groupLayouts[groupID], snapshot)
-			if _, seen := seenKeys[entry.StableKey]; seen {
+			kind, known := classify(series)
+			if !known {
+				plan.Diagnostics = append(plan.Diagnostics, Diagnostic{FileID: file.ID, Severity: "warning", Message: fmt.Sprintf("missing or ambiguous AniDB.Type for series %d, using Series", seriesID)})
+			}
+			movie = movie || kind == KindMovie
+			tv = tv || kind == KindEpisode
+			if _, done := covered[episodeID]; done && skipCovered && !(kind == KindMovie && splitPart(episodeReference.Percentage)) {
 				continue
 			}
-			seenKeys[entry.StableKey] = struct{}{}
+			groupID := seriesGroups[seriesID]
+			target := filepath.Join(sourceRoot, relative)
+			entry := Entry{
+				StableKey:      stableKey(file.ID, episodeID),
+				TargetPath:     target,
+				SourcePath:     target,
+				SourceRoot:     filepath.Clean(sourceRoot),
+				Kind:           kind,
+				ShokoFileID:    file.ID,
+				ShokoGroupID:   groupID,
+				ShokoSeriesID:  seriesID,
+				ShokoEpisodeID: episodeID,
+				AniDBAnimeID:   cmp.Or(series.AnimeID(), reference.SeriesID.AniDB),
+			}
+			if _, seen := bindings[entry.StableKey]; seen {
+				continue
+			}
+			bindings[entry.StableKey] = episodeReference.Percentage
+			segment := cleanSegment(rootSegment(strings.TrimSpace(series.Name), series.AniDB.AirYear()))
+			if kind == KindMovie {
+				entry.MediaRoot = MoviesRoot
+				entry.ShokoGroupID = cmp.Or(groupID, series.IDs.ParentGroup)
+				if !IsRegularEpisode(episode) {
+					entry.Kind, entry.ExtraKind = KindMovieExtra, movieExtra(episode)
+				}
+			} else {
+				entry.MediaRoot = SeriesRoot
+				entry.SeasonNumber, entry.EpisodeNumber = EpisodeNumbers(episode)
+				if groupID != 0 {
+					segment = groupRootSegment(snapshot, snapshot.Groups[groupID], groupID, series)
+					entry.SeasonNumber, entry.EpisodeNumber = groupLayouts[groupID].Position(series, episode)
+				}
+			}
+			entry.ItemDir = filepath.Join(entry.MediaRoot, segment)
 			plan.Entries = append(plan.Entries, entry)
 			if !file.IsVariation {
 				covered[episodeID] = struct{}{}
 			}
 		}
+	}
+	if movie && tv {
+		plan.Diagnostics = append(plan.Diagnostics, Diagnostic{FileID: file.ID, Severity: "warning", Message: "file cross-references both a Movie and a TV series"})
 	}
 }
 
@@ -299,34 +338,103 @@ func resolveEpisode(snapshot shoko.Snapshot, seriesID int, reference shoko.Episo
 	return shoko.Episode{}, 0, false
 }
 
-func makeEntry(sourceRoot, relative string, file shoko.File, series shoko.Series, seriesID int, episode shoko.Episode, episodeID int, group shoko.Group, groupID int, groupLayout GroupLayout, snapshot shoko.Snapshot) Entry {
-	relative = filepath.FromSlash(relative)
-	target := filepath.Join(sourceRoot, relative)
-	ext := filepath.Ext(relative)
-	seriesSegment := rootSegment(cleanSegment(series.Name), series.AniDB.AirYear())
-	if groupID != 0 {
-		seriesSegment = groupRootSegment(snapshot, group, groupID, series)
+// ItemToken identifies the Silo library item, independent of the folder name.
+// A movie keeps its franchise ID on Entry but never inherits the group's marker.
+func (e Entry) ItemToken() identity.Token {
+	if e.Kind == KindMovie || e.Kind == KindMovieExtra {
+		return identity.Token{MovieID: e.ShokoSeriesID}
 	}
-	season, number := EpisodeNumbers(episode)
-	if groupID != 0 {
-		season, number = groupLayout.Position(series, episode)
+	if e.ShokoGroupID > 0 {
+		return identity.Token{GroupID: e.ShokoGroupID}
 	}
-	markers := identity.FormatMarkers(identity.Token{GroupID: groupID, SeriesID: seriesID, AniDBAnimeID: series.IDs.AniDB, EpisodeID: episodeID, FileID: file.ID})
-	suffix := fmt.Sprintf(" - S%02dE%02d %s%s", season, number, markers, ext)
-	name := truncateBytes(fileTitle(series.Name), maxNameBytes-len(suffix)) + suffix
-	return Entry{
-		StableKey:      stableKey(file.ID, episodeID),
-		LogicalPath:    filepath.Join(seriesSegment, fmt.Sprintf("Season %02d", season), cleanSegment(name)),
-		TargetPath:     target,
-		SourcePath:     target,
-		SourceRoot:     filepath.Clean(sourceRoot),
-		Kind:           KindEpisode,
-		ShokoFileID:    file.ID,
-		ShokoGroupID:   groupID,
-		ShokoSeriesID:  seriesID,
-		ShokoEpisodeID: episodeID,
-		SeasonNumber:   season,
-		EpisodeNumber:  number,
+	return identity.Token{SeriesID: e.ShokoSeriesID}
+}
+
+func splitPart(p shoko.CrossReferencePercentage) bool {
+	return p.Group > 1 || p.Start > 0 || (p.End > 0 && p.End < 100) || (p.Size > 0 && p.Size < 100)
+}
+
+// Resolve collisions and number parts after selecting files, so ignored files
+// and filtered releases cannot create a collision or an extra movie part.
+func (plan *Plan) render(snapshot shoko.Snapshot, bindings map[string]shoko.CrossReferencePercentage) {
+	owners := make(map[string]identity.Token)
+	collisions := make(map[string]bool)
+	movies := make(map[int][]*Entry)
+	for i := range plan.Entries {
+		e := &plan.Entries[i]
+		key := strings.ToLower(e.ItemDir)
+		owner := e.ItemToken()
+		if prior, ok := owners[key]; ok && prior != owner {
+			collisions[key] = true
+		}
+		owners[key] = owner
+		if e.Kind == KindMovie {
+			movies[e.ShokoSeriesID] = append(movies[e.ShokoSeriesID], e)
+		}
+	}
+	for _, parts := range movies {
+		numberMovieParts(parts, snapshot.Episodes, bindings)
+	}
+	for i := range plan.Entries {
+		e := &plan.Entries[i]
+		title := filepath.Base(e.ItemDir)
+		token := e.ItemToken()
+		if collisions[strings.ToLower(e.ItemDir)] {
+			suffix := " " + identity.FormatMarkers(token)
+			e.ItemDir = filepath.Join(e.MediaRoot, truncateBytes(title, maxNameBytes-len(suffix))+suffix)
+		}
+		token.AniDBAnimeID, token.EpisodeID, token.FileID = e.AniDBAnimeID, e.ShokoEpisodeID, e.ShokoFileID
+		dir := e.ItemDir
+		suffix := ""
+		switch e.Kind {
+		case KindEpisode:
+			token.SeriesID = e.ShokoSeriesID
+			e.SeasonDir = filepath.Join(dir, fmt.Sprintf("Season %02d", e.SeasonNumber))
+			dir = e.SeasonDir
+			title = fileTitle(snapshot.Series[e.ShokoSeriesID].Name)
+			suffix = fmt.Sprintf(" - S%02dE%02d", e.SeasonNumber, e.EpisodeNumber)
+		case KindMovie:
+			if e.PartNumber > 0 {
+				suffix = fmt.Sprintf(" - pt%d", e.PartNumber)
+			}
+		case KindMovieExtra:
+			dir = filepath.Join(dir, e.ExtraKind+"s")
+			title = cleanSegment(cmp.Or(snapshot.Episodes[e.ShokoEpisodeID].Name, e.ExtraKind))
+		}
+		suffix += " " + identity.FormatMarkers(token) + filepath.Ext(e.TargetPath)
+		e.LogicalPath = filepath.Join(dir, cleanSegment(truncateBytes(title, maxNameBytes-len(suffix))+suffix))
+	}
+}
+
+// A regular episode can be split across files. Alternate full releases of
+// the same episode occupy the same slot and do not create additional parts.
+func numberMovieParts(parts []*Entry, episodes map[int]shoko.Episode, bindings map[string]shoko.CrossReferencePercentage) {
+	sort.Slice(parts, func(i, j int) bool {
+		a, b := parts[i], parts[j]
+		return cmp.Or(
+			cmp.Compare(naturalNumber(episodes[a.ShokoEpisodeID]), naturalNumber(episodes[b.ShokoEpisodeID])),
+			cmp.Compare(a.ShokoEpisodeID, b.ShokoEpisodeID),
+			cmp.Compare(bindings[a.StableKey].Start, bindings[b.StableKey].Start),
+			cmp.Compare(a.ShokoFileID, b.ShokoFileID),
+		) < 0
+	})
+	offset := 0
+	for len(parts) > 0 {
+		n := 1
+		for n < len(parts) && parts[n].ShokoEpisodeID == parts[0].ShokoEpisodeID {
+			n++
+		}
+		split := 0
+		for _, e := range parts[:n] {
+			if splitPart(bindings[e.StableKey]) {
+				split++
+				e.PartNumber = offset + split
+			} else if offset > 0 || n < len(parts) {
+				e.PartNumber = offset + 1
+			}
+		}
+		offset += max(split, 1)
+		parts = parts[n:]
 	}
 }
 
@@ -336,7 +444,7 @@ func groupRootSegment(snapshot shoko.Snapshot, group shoko.Group, groupID int, c
 
 func groupYear(snapshot shoko.Snapshot, group shoko.Group, groupID int, current shoko.Series) int {
 	if group.IDs.MainSeries != 0 {
-		if main, ok := snapshot.Series[group.IDs.MainSeries]; ok {
+		if main, ok := snapshot.Series[group.IDs.MainSeries]; ok && !IsMovie(main) {
 			if year := main.AniDB.AirYear(); year != 0 {
 				return year
 			}
@@ -351,7 +459,7 @@ func groupYear(snapshot shoko.Snapshot, group shoko.Group, groupID int, current 
 		}
 		seen[memberID] = struct{}{}
 		member, ok := snapshot.Series[memberID]
-		if !ok {
+		if !ok || IsMovie(member) {
 			continue
 		}
 		date, complete := completeAirDate(member)

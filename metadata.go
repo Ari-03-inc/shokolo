@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
@@ -19,7 +20,7 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
-// A show is a Shoko group, so its details are built from every series in the
+// A show is a Shoko group, so its details are built from the TV seasons in the
 // group, the way Shokofin builds a show: dates, status, genres, studios, cast
 // and rating are combined across the series, and title aliases come from the
 // main series.
@@ -74,6 +75,20 @@ func addShowDetails(ctx context.Context, client *shoko.Client, item *pluginv1.Me
 	item.TitleAliases = titleAliases(mainSeries(members, mainSeriesID))
 	item.TitleAliasesComplete = len(item.TitleAliases) > 0
 
+	addCredits(item, details)
+	restricted := false
+	for _, series := range members {
+		restricted = restricted || (series.AniDB != nil && series.AniDB.Restricted)
+	}
+	if err := firstError(details, func(d seriesDetails) error { return d.tmdbErr }); err != nil && !restricted {
+		logDetailError("content rating", err)
+	} else {
+		item.ContentRating = contentRating(details, restricted)
+	}
+	return nil
+}
+
+func addCredits(item *pluginv1.MetadataItem, details []seriesDetails) {
 	if err := firstError(details, func(d seriesDetails) error { return d.genresErr }); err != nil {
 		logDetailError("genres", err)
 	} else {
@@ -85,16 +100,6 @@ func addShowDetails(ctx context.Context, client *shoko.Client, item *pluginv1.Me
 		item.Studios = studios(details)
 		item.People = people(details)
 	}
-	restricted := false
-	for _, series := range members {
-		restricted = restricted || (series.AniDB != nil && series.AniDB.Restricted)
-	}
-	if err := firstError(details, func(d seriesDetails) error { return d.tmdbErr }); err != nil && !restricted {
-		logDetailError("content rating", err)
-	} else {
-		item.ContentRating = contentRating(details, restricted)
-	}
-	return nil
 }
 
 func firstError(details []seriesDetails, pick func(seriesDetails) error) error {
@@ -455,16 +460,22 @@ func contentRating(details []seriesDetails, restricted bool) string {
 	if restricted {
 		return "18+"
 	}
-	best, bestAge := "", -1
+	var ratings []shoko.ContentRating
 	for _, detail := range details {
 		for _, show := range detail.tmdbShows {
-			for _, rating := range show.ContentRatings {
-				value := strings.ToUpper(strings.TrimSpace(rating.Rating))
-				age, known := usContentRatingAge[value]
-				if known && strings.EqualFold(rating.Country, "US") && age > bestAge {
-					best, bestAge = value, age
-				}
-			}
+			ratings = append(ratings, show.ContentRatings...)
+		}
+	}
+	return strictestUSRating(ratings)
+}
+
+func strictestUSRating(ratings []shoko.ContentRating) string {
+	best, bestAge := "", -1
+	for _, rating := range ratings {
+		value := strings.ToUpper(strings.TrimSpace(rating.Rating))
+		age, known := usContentRatingAge[value]
+		if known && strings.EqualFold(rating.Country, "US") && age > bestAge {
+			best, bestAge = value, age
 		}
 	}
 	return best
@@ -566,4 +577,83 @@ func sanitizeDescription(value string) string {
 	value = descriptionEmptyBracket.ReplaceAllString(value, "")
 	value = descriptionBlankLines.ReplaceAllString(value, "\n\n")
 	return strings.TrimSpace(value)
+}
+
+// Only a unique movie link identifies this film. TV IDs on the same series
+// belong to a different catalog item.
+func movieIDs(series shoko.Series) map[string]string {
+	ids := identity.Token{MovieID: series.IDs.ID, SeriesID: series.IDs.ID, AniDBAnimeID: series.AnimeID()}.ProviderIDs()
+	if movies := series.IDs.TMDB.Movie; len(movies) == 1 && movies[0] > 0 {
+		ids["tmdb"] = strconv.Itoa(movies[0])
+	}
+	if len(series.IDs.IMDB) == 1 {
+		ids["imdb"] = series.IDs.IMDB[0]
+	}
+	return ids
+}
+
+func movieMetadata(ctx context.Context, client *shoko.Client, series shoko.Series, language string) (*pluginv1.MetadataItem, error) {
+	item := seriesMetadata(series, "movie")
+	item.ReleaseDate = seriesAirDate(series)
+	item.Ratings = anidbRatings([]shoko.Series{series})
+	item.TitleAliases = titleAliases(series)
+	item.TitleAliasesComplete = len(item.TitleAliases) > 0
+	setTitleLanguage(item, language, series)
+
+	var d seriesDetails
+	d.genres, d.genresErr = client.SeriesGenres(ctx, series.IDs.ID)
+	d.cast, d.castErr = client.SeriesCast(ctx, series.IDs.ID)
+	addCredits(item, []seriesDetails{d})
+	movies, err := client.SeriesTMDBMovies(ctx, series.IDs.ID)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		logDetailError("TMDB movie details", err)
+		movies = nil
+	}
+	var ratings []shoko.ContentRating
+	for _, movie := range movies {
+		if len(series.IDs.TMDB.Movie) == 1 && movie.ID != series.IDs.TMDB.Movie[0] {
+			continue
+		}
+		ratings = append(ratings, movie.ContentRatings...)
+		if len(movies) != 1 || len(series.IDs.TMDB.Movie) > 1 {
+			continue
+		}
+		item.Title = cmp.Or(item.Title, movie.Title)
+		item.OriginalTitle = cmp.Or(movie.OriginalTitle, item.OriginalTitle, item.Title)
+		item.Overview = cmp.Or(item.Overview, sanitizeDescription(movie.Overview))
+		item.Tagline = movie.Tagline
+		item.Runtime = movie.Runtime
+		date, _, _ := strings.Cut(movie.ReleasedAt, "T")
+		item.ReleaseDate = cmp.Or(startDate(date), item.ReleaseDate)
+		if item.ReleaseDate != "" {
+			item.Year = int32(positiveID(item.ReleaseDate[:4]))
+		}
+		addMovieRating(item, movie.UserRating)
+	}
+	item.ContentRating = strictestUSRating(ratings)
+	if series.AniDB != nil && series.AniDB.Restricted {
+		item.ContentRating = "18+"
+	}
+	return item, nil
+}
+
+// Silo stores the top-level TMDB rating out of ten and source scores out of 100.
+func addMovieRating(item *pluginv1.MetadataItem, rating *shoko.Rating) {
+	if rating == nil || rating.MaxValue <= 0 || rating.Value <= 0 {
+		return
+	}
+	score := 10 * math.Min(rating.Value/rating.MaxValue, 1)
+	source := map[string]any{"score": math.Round(score*1000) / 100}
+	if rating.Votes > 0 {
+		source["votes"] = rating.Votes
+	}
+	sources, _ := item.Ratings.AsMap()["sources"].(map[string]any)
+	if sources == nil {
+		sources = map[string]any{}
+	}
+	sources["tmdb"] = source
+	item.Ratings, _ = structpb.NewStruct(map[string]any{"sources": sources, "tmdb": score})
 }

@@ -193,7 +193,7 @@ func TestFetchMarkersShokoFailureIsAnError(t *testing.T) {
 	}
 }
 
-func TestFetchMarkersMoviePrefersTVDB(t *testing.T) {
+func TestFetchMarkersMoviePrefersTMDB(t *testing.T) {
 	f := newMarkerFixture(t)
 	_, err := f.server.FetchMarkers(context.Background(), &pluginv1.FetchMarkersRequest{
 		ItemType:    "movie",
@@ -202,7 +202,7 @@ func TestFetchMarkersMoviePrefersTVDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if lookups := f.lookups(); len(lookups) != 1 || lookups[0] != "details=true&tvdb_id=1234" {
+	if lookups := f.lookups(); len(lookups) != 1 || lookups[0] != "details=true&tmdb_id=372058" {
 		t.Fatalf("lookups = %v", lookups)
 	}
 }

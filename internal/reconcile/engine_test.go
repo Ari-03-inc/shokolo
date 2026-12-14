@@ -101,7 +101,7 @@ func TestStepResumesFromPersistentStateAndPollReplaysAfterRestart(t *testing.T) 
 	if !completed.Complete || len(completed.Result.Actions) != 1 {
 		t.Fatalf("resumed outcome = %#v", completed)
 	}
-	if _, err := os.Lstat(filepath.Join(outputRoot, "Resume Show", "Season 01", "Resume Show - S01E01 [Shoko Series=7] [Shoko Episode=42] [Shoko File=9].mkv")); err != nil {
+	if _, err := os.Lstat(filepath.Join(outputRoot, "Series", "Resume Show", "Season 01", "Resume Show - S01E01 [Shoko Series=7] [Shoko Episode=42] [Shoko File=9].mkv")); err != nil {
 		t.Fatalf("generated link: %v", err)
 	}
 
@@ -203,11 +203,11 @@ func TestStepDropsSnapshotAfterFailedCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	source, root := t.TempDir(), filepath.Join(t.TempDir(), "vfs")
-	if err := os.MkdirAll(root, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(root, "Series"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	// A regular file where the show's folder belongs breaks the only link.
-	if err := os.WriteFile(filepath.Join(root, "S (2020)"), nil, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "Series", "S (2020)"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	reconciler, err := vfs.NewReconciler(vfs.Config{Root: root, StateDir: t.TempDir(), AllowedSourceRoots: []string{source}})
@@ -241,13 +241,13 @@ func TestStepKeepsShokoGroupOrder(t *testing.T) {
 		case "/ManagedFolder/1/File":
 			fmt.Fprint(w, `{"total":1,"list":[{"id":1,"locations":[{"managedFolderId":1,"relativePath":"f.mkv","isAccessible":true}],"seriesIds":[{"seriesId":{"id":2},"episodeIds":[{"id":101}]}]}]}`)
 		case "/Series/2":
-			fmt.Fprint(w, `{"ids":{"id":2,"parentGroup":1},"name":"Later ID","aniDB":{"type":"Movie"}}`)
+			fmt.Fprint(w, `{"ids":{"id":2,"parentGroup":1},"name":"Later ID","aniDB":{"type":"OVA"}}`)
 		case "/Series/2/Episode":
 			fmt.Fprint(w, `{"total":1,"list":[{"ids":{"id":101,"parentSeries":2},"aniDB":{"type":"Episode","episodeNumber":1}}]}`)
 		case "/Group/1":
 			fmt.Fprint(w, `{"ids":{"id":1},"name":"G"}`)
 		case "/Group/1/Series":
-			fmt.Fprint(w, `[{"ids":{"id":9,"parentGroup":1},"name":"First in Shoko","aniDB":{"type":"TV"}},{"ids":{"id":2,"parentGroup":1},"name":"Later ID","aniDB":{"type":"Movie"}}]`)
+			fmt.Fprint(w, `[{"ids":{"id":9,"parentGroup":1},"name":"First in Shoko","aniDB":{"type":"TV"}},{"ids":{"id":2,"parentGroup":1},"name":"Later ID","aniDB":{"type":"OVA"}}]`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -272,6 +272,6 @@ func TestStepKeepsShokoGroupOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(outcome.Plan.Entries) != 1 || outcome.Plan.Entries[0].SeasonNumber != 2 {
-		t.Fatalf("entries = %#v, want the movie in season 2", outcome.Plan.Entries)
+		t.Fatalf("entries = %#v, want the OVA in season 2", outcome.Plan.Entries)
 	}
 }

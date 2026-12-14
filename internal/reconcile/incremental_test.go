@@ -33,6 +33,7 @@ type fakeShoko struct {
 	// memberOrder lists series in the order groups list them; series not in
 	// it follow by ID.
 	memberOrder []int
+	movies      map[int]bool
 	// groupNames overrides a group's name, which is Group <id> by default.
 	groupNames map[int]string
 	// beforeFile runs, once, before the first single-file lookup is
@@ -180,10 +181,14 @@ func (f *fakeShoko) fileJSON(id int) any {
 }
 
 func (f *fakeShoko) seriesJSON(id, group int) any {
+	kind := "TV"
+	if f.movies[id] {
+		kind = "Movie"
+	}
 	return map[string]any{
 		"ids":   map[string]any{"id": id, "parentGroup": group},
 		"name":  fmt.Sprintf("Series %d", id),
-		"aniDB": map[string]any{"type": "TV", "airDate": "2020-01-01"},
+		"aniDB": map[string]any{"type": kind, "airDate": "2020-01-01"},
 	}
 }
 
@@ -274,7 +279,7 @@ func TestApplyUpdatesOnlyWhatShokoReportedChanged(t *testing.T) {
 	if pending, err := engine.Pending(ctx); err != nil || pending {
 		t.Fatalf("crawl state left after commit: %v", err)
 	}
-	want := []string{"Group 3 (2020)/Season 01/Series 7 - S01E01 [Shoko Group=3] [Shoko Series=7] [Shoko Episode=42] [Shoko File=9].mkv"}
+	want := []string{"Series/Group 3 (2020)/Season 01/Series 7 - S01E01 [Shoko Group=3] [Shoko Series=7] [Shoko Episode=42] [Shoko File=9].mkv"}
 	if got := vfsLinks(t, outputRoot); strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("links after crawl =\n%s", strings.Join(got, "\n"))
 	}
@@ -312,7 +317,7 @@ func TestApplyUpdatesOnlyWhatShokoReportedChanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, link := range vfsLinks(t, outputRoot) {
-		if !strings.HasPrefix(link, "Group 4 (2020)/") || !strings.Contains(link, "[Shoko Group=4]") {
+		if !strings.HasPrefix(link, "Series/Group 4 (2020)/") || !strings.Contains(link, "[Shoko Group=4]") {
 			t.Fatalf("link not moved to the new group: %s", link)
 		}
 	}
@@ -323,7 +328,7 @@ func TestApplyUpdatesOnlyWhatShokoReportedChanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, link := range vfsLinks(t, outputRoot) {
-		if !strings.HasPrefix(link, "Renamed (2020)/") {
+		if !strings.HasPrefix(link, "Series/Renamed (2020)/") {
 			t.Fatalf("link not moved to the renamed group's folder: %s", link)
 		}
 	}
@@ -589,11 +594,13 @@ func TestApplyKeepsShokosSeasonOrder(t *testing.T) {
 		files: map[int]fakeFile{
 			9:  {path: "a.mkv", series: 7, episode: 42},
 			10: {path: "b.mkv", series: 8, episode: 43},
+			11: {path: "film.mkv", series: 9, episode: 44},
 		},
-		seriesGroup: map[int]int{7: 3, 8: 3},
-		episodes:    map[int][2]int{42: {7, 1}, 43: {8, 1}},
+		seriesGroup: map[int]int{7: 3, 8: 3, 9: 3},
+		episodes:    map[int][2]int{42: {7, 1}, 43: {8, 1}, 44: {9, 1}},
 		// Series 8 is the group's first season.
-		memberOrder: []int{8, 7},
+		memberOrder: []int{8, 9, 7},
+		movies:      map[int]bool{9: true},
 		requests:    make(map[string]int),
 	}
 	server := httptest.NewServer(http.HandlerFunc(fake.handler))
@@ -613,10 +620,24 @@ func TestApplyKeepsShokosSeasonOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := vfsLinks(t, outputRoot)
-	if len(before) != 2 || !strings.Contains(before[0], "Season 01/Series 8") {
+	if len(before) != 3 || !strings.HasPrefix(before[0], "Movies/Series 9 (2020)/Series 9 (2020) [Shoko Movie=9]") || !strings.HasPrefix(before[1], "Series/Group 3 (2020)/Season 01/Series 8") || !strings.HasPrefix(before[2], "Series/Group 3 (2020)/Season 02/Series 7") {
 		t.Fatalf("links after crawl = %v", before)
 	}
-	for _, changes := range []Changes{{Series: []int{7}}, {Groups: []int{3}}, {Files: []int{9, 10}}} {
+	// Start with a fresh engine to rehydrate the committed graph from SQLite.
+	engine, err = New(Config{Client: client, Reconciler: reconciler, ManagedFolderMap: map[int]string{1: sourceRoot}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := engine.View()
+	if err != nil || len(view.Plan.Entries) != 3 {
+		t.Fatal(err)
+	}
+	for i, entry := range view.Plan.Entries {
+		if entry.LogicalPath != before[i] {
+			t.Fatal(entry, before)
+		}
+	}
+	for _, changes := range []Changes{{Series: []int{7}}, {Groups: []int{3}}, {Files: []int{9, 10, 11}}} {
 		outcome, err := engine.Apply(ctx, changes)
 		if err != nil {
 			t.Fatal(err)

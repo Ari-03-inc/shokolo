@@ -870,3 +870,35 @@ func (c *Client) Image(ctx context.Context, imageID string) ([]byte, string, err
 	}
 	return body, contentType, nil
 }
+
+// SeriesTMDBMovies returns no links on servers without this optional route.
+func (c *Client) SeriesTMDBMovies(ctx context.Context, seriesID int) ([]TMDBMovie, error) {
+	if seriesID < 1 {
+		return nil, errors.New("shoko: series ID must be positive")
+	}
+	var movies []TMDBMovie
+	err := c.get(ctx, "/Series/"+strconv.Itoa(seriesID)+"/TMDB/Movie", url.Values{"include": {"ContentRatings"}}, &movies)
+	if IsNotFound(err) || IsRouteMissing(err) {
+		return nil, nil
+	}
+	return movies, err
+}
+
+// TMDBMovie looks up one movie by its TMDB ID.
+func (c *Client) TMDBMovie(ctx context.Context, id int) (TMDBMovie, bool, error) {
+	if id < 1 {
+		return TMDBMovie{}, false, errors.New("shoko: TMDB movie ID must be positive")
+	}
+	var movie TMDBMovie
+	err := c.get(ctx, "/TMDB/Movie/"+strconv.Itoa(id), url.Values{"include": {"ContentRatings"}}, &movie)
+	if IsNotFound(err) || IsRouteMissing(err) {
+		return TMDBMovie{}, false, nil
+	}
+	if err != nil {
+		return TMDBMovie{}, false, err
+	}
+	if movie.ID != id {
+		return TMDBMovie{}, false, fmt.Errorf("shoko: unexpected TMDB movie ID %d for %d", movie.ID, id)
+	}
+	return movie, true, nil
+}

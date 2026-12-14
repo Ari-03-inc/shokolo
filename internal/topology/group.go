@@ -7,7 +7,7 @@ import (
 )
 
 // GroupLayout follows the Shoko group: the group is the show, and each of its
-// series is one season, whatever the series' type. Seasons are numbered in the
+// non-movie series is one season. Seasons are numbered in the
 // order Shoko lists the group's series, so no ordering is decided here. Regular
 // episodes go in their series' season and everything else in season zero.
 type GroupLayout struct {
@@ -18,10 +18,10 @@ type GroupLayout struct {
 // NewGroupLayout takes members in the order Shoko returned them.
 func NewGroupLayout(members []shoko.Series) GroupLayout {
 	layout := GroupLayout{
-		OrderedMembers: append([]shoko.Series(nil), members...),
+		OrderedMembers: SeasonSeries(members),
 		SeasonBySeries: make(map[int]int, len(members)),
 	}
-	for index, series := range members {
+	for index, series := range layout.OrderedMembers {
 		layout.SeasonBySeries[series.IDs.ID] = index + 1
 	}
 	return layout
@@ -33,7 +33,7 @@ func (l GroupLayout) SeasonNumber(seriesID int) int {
 
 func (l GroupLayout) Position(series shoko.Series, episode shoko.Episode) (int, int) {
 	season := l.SeasonBySeries[series.IDs.ID]
-	if isRegularEpisode(episode) {
+	if IsRegularEpisode(episode) {
 		return season, naturalNumber(episode)
 	}
 	return 0, specialNumber(max(season-1, 0), episode)
@@ -42,7 +42,7 @@ func (l GroupLayout) Position(series shoko.Series, episode shoko.Episode) (int, 
 // EpisodeNumbers returns the coordinates of an episode of a series that belongs
 // to no group.
 func EpisodeNumbers(episode shoko.Episode) (int, int) {
-	if isRegularEpisode(episode) {
+	if IsRegularEpisode(episode) {
 		return 1, naturalNumber(episode)
 	}
 	return 0, specialNumber(0, episode)
@@ -86,12 +86,13 @@ func naturalNumber(episode shoko.Episode) int {
 	return 1
 }
 
-func isRegularEpisode(episode shoko.Episode) bool {
+// IsRegularEpisode distinguishes main episodes and film parts from extras.
+func IsRegularEpisode(episode shoko.Episode) bool {
 	if episode.AniDB == nil {
 		return false
 	}
 	switch strings.ToLower(episode.AniDB.Type) {
-	case "episode", "normal":
+	case "episode", "normal", "regular":
 		return true
 	}
 	return false

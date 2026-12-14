@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -65,12 +66,12 @@ func TestAdminFindsAndRefreshesAShow(t *testing.T) {
 	if err != nil || len(libraries) != 1 || libraries[0].ID != "7" {
 		t.Fatalf("Libraries = %#v, %v", libraries, err)
 	}
-	contentID, found, err := admin.ShowContentID(ctx, "7", "[Shoko Group=12]")
+	contentID, found, err := admin.ContentID(ctx, "7", "[Shoko Group=12]")
 	if err != nil || !found || contentID != "show-12" {
-		t.Fatalf("ShowContentID = %q, %v, %v", contentID, found, err)
+		t.Fatalf("ContentID = %q, %v, %v", contentID, found, err)
 	}
-	if _, found, err := admin.ShowContentID(ctx, "7", "[Shoko Group=99]"); err != nil || found {
-		t.Fatalf("ShowContentID for an unknown group = %v, %v", found, err)
+	if _, found, err := admin.ContentID(ctx, "7", "[Shoko Group=99]"); err != nil || found {
+		t.Fatalf("ContentID for an unknown group = %v, %v", found, err)
 	}
 	if found, err := admin.Refresh(ctx, "show-12"); err != nil || !found {
 		t.Fatalf("Refresh = %v, %v", found, err)
@@ -188,5 +189,52 @@ func TestCatalogProfilePrefersThePrimaryProfile(t *testing.T) {
 				t.Fatalf("catalogProfile = %q, %v; want %q", got, err, tc.want)
 			}
 		})
+	}
+}
+
+func TestMovieLookupFollowsRootAndCatalogCursors(t *testing.T) {
+	const marker = "[Shoko Movie=7]"
+	const folder = "/vfs/Movies/Film (2024)"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch r.URL.Path {
+		case "/api/v2/profiles":
+			fmt.Fprint(w, `{"items":[{"id":"admin","is_primary":true}]}`)
+		case "/api/v2/libraries/roots", "/api/v2/catalog":
+			if q.Get("library_id") != "2" {
+				t.Error(q)
+			}
+			if r.URL.Path == "/api/v2/catalog" && (q.Get("type") != "movie" || q.Get("q") != "Film") {
+				t.Error(q)
+			}
+			if q.Get("cursor") == "" {
+				fmt.Fprint(w, `{"items":[`)
+				for i := range 20 {
+					if i > 0 {
+						fmt.Fprint(w, ",")
+					}
+					fmt.Fprintf(w, `{"type":"series","content_id":"other-%d","sample_file_path":"[Shoko Movie=70]"}`, i)
+				}
+				fmt.Fprint(w, `],"page":{"next_cursor":"next+/=","has_more":true}}`)
+				return
+			}
+			if q.Get("cursor") != "next+/=" {
+				t.Error(q)
+			}
+			fmt.Fprint(w, `{"items":[{"content_id":"movie-7","type":"movie","sample_file_path":"Film [Shoko Movie=7].mkv"}]}`)
+		case "/api/v2/catalog/items/movie-7":
+			fmt.Fprintf(w, `{"versions":[{"file_path":%q}]}`, folder+"/Film.mkv")
+		default:
+			t.Error(r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	admin := NewAdmin(AdminConfig{BaseURL: server.URL, APIKey: "key"}, nil)
+	if id, ok, err := admin.ContentID(t.Context(), "2", marker); err != nil || !ok || id != "movie-7" {
+		t.Fatal(id, ok, err)
+	}
+	if id, ok, err := admin.ItemByFolder(t.Context(), "2", "movie", folder, []string{"Film"}); err != nil || !ok || id != "movie-7" {
+		t.Fatal(id, ok, err)
 	}
 }

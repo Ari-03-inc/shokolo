@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"github.com/Ari-03-inc/shokolo/internal/identity"
 	"github.com/Ari-03-inc/shokolo/internal/shoko"
 	"github.com/Ari-03-inc/shokolo/internal/silocatalog"
+	"github.com/Ari-03-inc/shokolo/internal/topology"
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -149,10 +151,8 @@ func (s *watchSyncServer) ApplyEvents(ctx context.Context, req *pluginv1.WatchSy
 // connection, so this one, off by default, keeps the import opt-in.
 const importWatchedSetting = "import_watched"
 
-// ListRemoteState lists the episodes the connection's Shoko user has watched,
-// for Silo to import, when the connection has importing turned on. Silo
-// matches each one to its episode by the TVDB, TMDB or IMDb episode ID the
-// plugin's metadata gave that episode, so episodes without one are skipped.
+// ListRemoteState imports watched movies and episodes when the profile opts in.
+// Silo matches external movie or episode IDs, skipping items without a link.
 // Every sync reads the whole list: Shoko cannot list only recent watches.
 func (s *watchSyncServer) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncListRemoteStateRequest) (*pluginv1.WatchSyncListRemoteStateResponse, error) {
 	auth := req.GetContext()
@@ -180,10 +180,20 @@ func (s *watchSyncServer) ListRemoteState(ctx context.Context, req *pluginv1.Wat
 		return &pluginv1.WatchSyncListRemoteStateResponse{Fault: shokoFault(err)}, nil
 	}
 	response := &pluginv1.WatchSyncListRemoteStateResponse{}
+	var snapshot shoko.Snapshot
+	if engine, err := s.runtime.engineState(); err == nil {
+		snapshot, _ = engine.SnapshotData(ctx)
+	}
 	unlinked, undated := 0, 0
 	for _, episode := range episodes {
-		state, reason := remoteWatchedState(episode)
+		series := snapshot.Series[episode.IDs.ParentSeries]
+		if episode.AniDB == nil {
+			episode.AniDB = snapshot.Episodes[episode.IDs.ID].AniDB
+		}
+		state, reason := remoteWatchedState(episode, series)
 		switch reason {
+		case skipMovieExtra:
+			continue
 		case skipUnlinked:
 			unlinked++
 		case skipUndated:
@@ -193,10 +203,10 @@ func (s *watchSyncServer) ListRemoteState(ctx context.Context, req *pluginv1.Wat
 		}
 	}
 	if unlinked > 0 {
-		response.Warnings = append(response.Warnings, fmt.Sprintf("skipped %d watched Shoko episodes with no TVDB, TMDB or IMDb episode link, which Silo cannot match", unlinked))
+		response.Warnings = append(response.Warnings, fmt.Sprintf("skipped %d watched Shoko items with no matching external ID", unlinked))
 	}
 	if undated > 0 {
-		response.Warnings = append(response.Warnings, fmt.Sprintf("skipped %d watched Shoko episodes with no watched date", undated))
+		response.Warnings = append(response.Warnings, fmt.Sprintf("skipped %d watched Shoko items with no watched date", undated))
 	}
 	if len(episodes) > 0 && page*size < total {
 		response.NextPageToken = strconv.Itoa(page + 1)
@@ -222,18 +232,37 @@ const (
 	notSkipped skipReason = iota
 	skipUnlinked
 	skipUndated
+	skipMovieExtra
 )
 
-// remoteWatchedState describes a watched Shoko episode for Silo's import. Its
-// external IDs are the ones episodeIDs gives the episode's Silo item, so the
-// two match. The season and episode numbers are left out on purpose: Silo
-// would read them as numbers in the TVDB or TMDB show, which Shoko's are not.
-func remoteWatchedState(episode shoko.Episode) (*pluginv1.WatchSyncRemoteState, skipReason) {
-	ids := episodeIDs(episode)
+// Match only on external IDs. VFS episode numbers are local to Shoko groups.
+func remoteWatchedState(episode shoko.Episode, series shoko.Series) (*pluginv1.WatchSyncRemoteState, skipReason) {
+	mediaType := pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE
+	title := episodeTitle(episode)
+	key := identity.FormatProviderID("episode", episode.IDs.ID)
+	var ids map[string]string
+	if len(episode.IDs.TMDB.Movie) > 0 || topology.IsMovie(series) {
+		// Watching an extra must never mark the feature watched.
+		if episode.AniDB != nil && episode.AniDB.Type != "" && !topology.IsRegularEpisode(episode) {
+			return nil, skipMovieExtra
+		}
+		mediaType = pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE
+		key = identity.FormatProviderID("movie", cmp.Or(episode.IDs.ParentSeries, episode.IDs.ID))
+		title = cmp.Or(series.Name, title)
+		ids = movieIDs(series)
+		if links := episode.IDs.TMDB.Movie; len(links) > 0 && links[0] > 0 {
+			ids["tmdb"] = strconv.Itoa(links[0])
+		}
+		if len(episode.IDs.IMDB) > 0 {
+			ids["imdb"] = episode.IDs.IMDB[0]
+		}
+	} else {
+		ids = episodeIDs(episode)
+	}
 	external := map[string]string{}
-	for _, namespace := range []string{"tvdb", "tmdb", "imdb"} {
-		if id := ids[namespace]; id != "" {
-			external[namespace] = id
+	for _, ns := range []string{"tvdb", "tmdb", "imdb"} {
+		if ids[ns] != "" {
+			external[ns] = ids[ns]
 		}
 	}
 	if len(external) == 0 || episode.IDs.ID < 1 {
@@ -244,10 +273,10 @@ func remoteWatchedState(episode shoko.Episode) (*pluginv1.WatchSyncRemoteState, 
 		return nil, skipUndated
 	}
 	return &pluginv1.WatchSyncRemoteState{
-		ProviderItemKey: identity.FormatProviderID("episode", episode.IDs.ID),
+		ProviderItemKey: key,
 		Media: &pluginv1.WatchSyncMedia{
-			MediaType:   pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE,
-			Title:       episodeTitle(episode),
+			MediaType:   mediaType,
+			Title:       title,
 			ExternalIds: external,
 		},
 		Watched: &pluginv1.WatchSyncRemoteWatchedState{

@@ -96,88 +96,101 @@ func within(path, root string) bool {
 	return err == nil && relative != "." && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
 }
 
-// ShowContentID returns the ID of the show whose files carry marker, such as
-// "[Shoko Group=12]", in a library. Silo matches its search against each
-// show folder's path and a sample file path, and the plugin puts the marker in
-// every file name. found is false when Silo has not matched such a show.
-func (a *Admin) ShowContentID(ctx context.Context, libraryID, marker string) (contentID string, found bool, err error) {
-	query := url.Values{
-		"library_id": {libraryID},
-		"q":          {marker},
-		"limit":      {"10"},
-	}
-	var response struct {
-		Items []struct {
-			ContentID      string `json:"content_id"`
-			RootPath       string `json:"root_path"`
-			SampleFilePath string `json:"sample_file_path"`
-		} `json:"items"`
-	}
-	status, err := a.do(ctx, http.MethodGet, "/api/v2/libraries/roots?"+query.Encode(), nil, &response)
-	if err != nil {
-		return "", false, err
-	}
-	if status == http.StatusNotFound {
-		return "", false, nil
-	}
-	for _, item := range response.Items {
-		if item.ContentID == "" {
-			continue
-		}
-		if strings.Contains(item.SampleFilePath, marker) || strings.Contains(item.RootPath, marker) {
-			return item.ContentID, true, nil
-		}
-	}
-	return "", false, nil
+type catalogHit struct {
+	ContentID      string `json:"content_id"`
+	Type           string `json:"type"`
+	RootPath       string `json:"root_path"`
+	SampleFilePath string `json:"sample_file_path"`
 }
 
-// ShowByFolder finds the show in a library whose folder is folder, by
-// searching the catalog for each of titles and checking each series found.
-// Silo lists a show among a library's roots only after a full library scan,
-// so a show added by an autoscan is found this way instead. found is false
-// when no show has that folder.
-func (a *Admin) ShowByFolder(ctx context.Context, libraryID, folder string, titles []string) (contentID string, found bool, err error) {
+// find follows Silo's opaque cursors until a root or catalog item matches.
+func (a *Admin) find(ctx context.Context, endpoint string, query url.Values, match func(catalogHit) (bool, error)) (string, bool, error) {
+	seen := map[string]bool{}
+	for {
+		var response struct {
+			Items []catalogHit `json:"items"`
+			Page  struct {
+				Next string `json:"next_cursor"`
+			} `json:"page"`
+		}
+		_, err := a.do(ctx, http.MethodGet, endpoint+"?"+query.Encode(), nil, &response)
+		if err != nil {
+			return "", false, err
+		}
+		for _, hit := range response.Items {
+			if hit.ContentID == "" {
+				continue
+			}
+			ok, err := match(hit)
+			if err != nil {
+				return "", false, err
+			}
+			if ok {
+				return hit.ContentID, true, nil
+			}
+		}
+		next := response.Page.Next
+		if next == "" {
+			return "", false, nil
+		}
+		if seen[next] {
+			return "", false, &Error{Temporary, "Silo repeated a catalog cursor"}
+		}
+		seen[next] = true
+		query.Set("cursor", next)
+	}
+}
+
+// ContentID searches library roots by the marker in the sample file or folder.
+func (a *Admin) ContentID(ctx context.Context, libraryID, marker string) (string, bool, error) {
+	query := url.Values{"library_id": {libraryID}, "q": {marker}, "limit": {"20"}}
+	return a.find(ctx, "/api/v2/libraries/roots", query, func(hit catalogHit) (bool, error) {
+		return strings.Contains(hit.SampleFilePath, marker) || strings.Contains(hit.RootPath, marker), nil
+	})
+}
+
+// ItemByFolder finds items added by Autoscan before a full scan lists them
+// among the library's roots. Titles narrow the search, the folder decides.
+func (a *Admin) ItemByFolder(ctx context.Context, libraryID, itemType, folder string, titles []string) (string, bool, error) {
 	folder = filepath.Clean(folder)
-	checked := make(map[string]bool)
+	checked := map[string]bool{}
+	match := func(hit catalogHit) (bool, error) {
+		if hit.Type != itemType || checked[hit.ContentID] {
+			return false, nil
+		}
+		checked[hit.ContentID] = true
+		var detail struct {
+			FolderPaths []string `json:"folder_paths"`
+			Versions    []struct {
+				FilePath string `json:"file_path"`
+			} `json:"versions"`
+		}
+		_, err := a.do(ctx, http.MethodGet, "/api/v2/catalog/items/"+url.PathEscape(hit.ContentID), nil, &detail)
+		if err != nil {
+			return false, err
+		}
+		for _, path := range detail.FolderPaths {
+			if filepath.Clean(path) == folder {
+				return true, nil
+			}
+		}
+		if itemType == "movie" {
+			for _, version := range detail.Versions {
+				if filepath.Dir(version.FilePath) == folder {
+					return true, nil
+				}
+			}
+		}
+		return false, nil
+	}
 	for _, title := range titles {
 		if strings.TrimSpace(title) == "" {
 			continue
 		}
-		query := url.Values{
-			"library_id": {libraryID},
-			"q":          {title},
-			"type":       {"series"},
-			"limit":      {"20"},
-		}
-		var response struct {
-			Items []struct {
-				ContentID string `json:"content_id"`
-				Type      string `json:"type"`
-			} `json:"items"`
-		}
-		if _, err := a.do(ctx, http.MethodGet, "/api/v2/catalog?"+query.Encode(), nil, &response); err != nil {
-			return "", false, err
-		}
-		for _, item := range response.Items {
-			if item.ContentID == "" || item.Type != "series" || checked[item.ContentID] {
-				continue
-			}
-			checked[item.ContentID] = true
-			var detail struct {
-				FolderPaths []string `json:"folder_paths"`
-			}
-			status, err := a.do(ctx, http.MethodGet, "/api/v2/catalog/items/"+url.PathEscape(item.ContentID), nil, &detail)
-			if err != nil {
-				return "", false, err
-			}
-			if status == http.StatusNotFound {
-				continue
-			}
-			for _, path := range detail.FolderPaths {
-				if filepath.Clean(path) == folder {
-					return item.ContentID, true, nil
-				}
-			}
+		query := url.Values{"library_id": {libraryID}, "q": {title}, "type": {itemType}, "limit": {"20"}}
+		id, found, err := a.find(ctx, "/api/v2/catalog", query, match)
+		if found || err != nil {
+			return id, found, err
 		}
 	}
 	return "", false, nil

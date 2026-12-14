@@ -19,9 +19,7 @@ func extra(kind string, number int) shoko.Episode {
 	return shoko.Episode{AniDB: &shoko.AnimeMetadata{Type: kind, EpisodeNumber: number}}
 }
 
-// Every series in a group is a season, in the order Shoko lists them. The IDs and
-// types here are deliberately out of order to show neither affects the result.
-func TestEverySeriesIsASeasonInShokoOrder(t *testing.T) {
+func TestNonMovieSeasonsKeepShokoOrder(t *testing.T) {
 	members := []shoko.Series{
 		member(50, "Movie"),
 		member(10, "TV"),
@@ -32,7 +30,10 @@ func TestEverySeriesIsASeasonInShokoOrder(t *testing.T) {
 		member(70, "Unknown"),
 	}
 	layout := NewGroupLayout(members)
-	for index, series := range members {
+	if len(layout.OrderedMembers) != 5 {
+		t.Fatal(layout.OrderedMembers)
+	}
+	for index, series := range layout.OrderedMembers {
 		want := index + 1
 		if got := layout.SeasonNumber(series.IDs.ID); got != want {
 			t.Errorf("%s series %d season = %d, want %d", series.AniDB.Type, series.IDs.ID, got, want)
@@ -51,19 +52,15 @@ func TestSeriesWithoutMetadataStillGetsASeason(t *testing.T) {
 	}
 }
 
-func TestMoviesAreNotCollapsedIntoOneSeason(t *testing.T) {
-	first, second := member(1, "Movie"), member(2, "Movie")
-	layout := NewGroupLayout([]shoko.Series{first, second})
-	if season, number := layout.Position(first, regular(1)); season != 1 || number != 1 {
-		t.Fatalf("first movie = S%02dE%02d, want S01E01", season, number)
-	}
-	if season, number := layout.Position(second, regular(1)); season != 2 || number != 1 {
-		t.Fatalf("second movie = S%02dE%02d, want S02E01", season, number)
+func TestMovieGroupHasNoSeasons(t *testing.T) {
+	layout := NewGroupLayout([]shoko.Series{member(1, "Movie"), member(2, "MOVIE")})
+	if len(layout.OrderedMembers) != 0 || len(layout.SeasonBySeries) != 0 {
+		t.Fatal(layout)
 	}
 }
 
 func TestSeasonZeroNumbersAreUniqueAcrossSeriesAndTypes(t *testing.T) {
-	members := []shoko.Series{member(1, "TV"), member(2, "OVA"), member(3, "Movie")}
+	members := []shoko.Series{member(1, "TV"), member(2, "OVA"), member(3, "Web")}
 	layout := NewGroupLayout(members)
 	seen := map[int]string{}
 	for _, series := range members {
@@ -88,7 +85,7 @@ func TestSeasonZeroNumbersAreUniqueAcrossSeriesAndTypes(t *testing.T) {
 func TestSeasonZeroNumberStaysInFiveDigitsForHugeGroups(t *testing.T) {
 	members := make([]shoko.Series, 150)
 	for i := range members {
-		members[i] = member(i+1, "Movie")
+		members[i] = member(i+1, "TV")
 	}
 	layout := NewGroupLayout(members)
 	if _, number := layout.Position(members[149], extra("Other", 99)); number > 99999 {
