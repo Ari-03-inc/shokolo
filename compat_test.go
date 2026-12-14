@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -171,7 +172,7 @@ func TestPluginWorksOnBothShokoGenerations(t *testing.T) {
 				t.Fatalf("task output = %#v", values)
 			}
 
-			logical := filepath.Join(outputRoot, "Show Group (2020)", "Season 01", "Show - S01E01 [Shoko Group=5] [Shoko Series=7] [AniDB Anime=70] [Shoko Episode=42] [Shoko File=100].mkv")
+			logical := filepath.Join(outputRoot, "Series", "Show Group (2020)", "Season 01", "Show - S01E01 [Shoko Group=5] [Shoko Series=7] [AniDB Anime=70] [Shoko Episode=42] [Shoko File=100].mkv")
 			resolved, err := filepath.EvalSymlinks(logical)
 			if err != nil {
 				t.Fatal(err)
@@ -349,7 +350,7 @@ func TestReconcileTaskFinishesInBackgroundWithoutAutoscan(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	matches, err := filepath.Glob(filepath.Join(outputRoot, "*", "Season 01", "*.mkv"))
+	matches, err := filepath.Glob(filepath.Join(outputRoot, "Series", "*", "Season 01", "*.mkv"))
 	if err != nil || len(matches) != 1 {
 		t.Fatalf("links = %v, err = %v", matches, err)
 	}
@@ -511,8 +512,8 @@ func TestFirstPollAfterTheInitialCrawlScansTheWholeVFS(t *testing.T) {
 	waitForBackgroundCrawl(t, runtime)
 	first := pollWithin(t, scanner, "", time.Second)
 	// Silo scans each reported path's parent folder, here the library root.
-	if got := first.GetSourcePaths(); len(got) != 1 || filepath.Dir(got[0]) != outputRoot {
-		t.Fatalf("first poll after the crawl = paths %v, want one path directly in %s", got, outputRoot)
+	if got := first.GetSourcePaths(); !slices.Equal(got, rescanPaths(outputRoot)) {
+		t.Fatalf("first poll after the crawl = paths %v, want both library paths under %s", got, outputRoot)
 	}
 	if first.GetNextMarker() == "" || strings.HasSuffix(first.GetNextMarker(), ":0") {
 		t.Fatalf("first poll marker = %q, want the journal tail", first.GetNextMarker())
@@ -572,7 +573,7 @@ func TestPollHandsAPendingCrawlToTheBackground(t *testing.T) {
 	close(release)
 	waitForBackgroundCrawl(t, runtime)
 	after := pollWithin(t, scanner, start.GetNextMarker(), time.Second)
-	if len(after.GetSourcePaths()) != 1 || filepath.Dir(filepath.Dir(filepath.Dir(after.GetSourcePaths()[0]))) != outputRoot {
+	if len(after.GetSourcePaths()) != 1 || filepath.Dir(filepath.Dir(filepath.Dir(after.GetSourcePaths()[0]))) != filepath.Join(outputRoot, "Series") {
 		t.Fatalf("poll after the crawl = paths %v, want the new link", after.GetSourcePaths())
 	}
 }
@@ -833,7 +834,7 @@ func TestPollRepairsLostJournalBeforeFirstCommit(t *testing.T) {
 		t.Fatal(first)
 	}
 	repair := pollWithin(t, scanner, "06d17ea7-9fe2-4a13-912a-e9bfdeef5cd3:12", time.Second)
-	if paths := repair.GetSourcePaths(); len(paths) != 1 || filepath.Dir(paths[0]) != root || repair.GetNextMarker() != first.GetNextMarker() {
+	if paths := repair.GetSourcePaths(); !slices.Equal(paths, rescanPaths(root)) || repair.GetNextMarker() != first.GetNextMarker() {
 		t.Fatal(repair)
 	}
 	waitForThemeSync(t, runtime)
@@ -873,8 +874,8 @@ func TestPollStartsOverWhenTheMarkerIsNotInTheJournal(t *testing.T) {
 	for _, marker := range []string{"100000", "from-another-version"} {
 		response := pollWithin(t, scanner, marker, time.Second)
 		// The whole VFS is scanned once, through the path that sits in its root.
-		if got := response.GetSourcePaths(); len(got) != 1 || filepath.Dir(got[0]) != outputRoot || response.GetNextMarker() != tail {
-			t.Fatalf("poll with marker %q = paths %v, marker %q; want one path directly in %s and marker %q", marker, got, response.GetNextMarker(), outputRoot, tail)
+		if got := response.GetSourcePaths(); !slices.Equal(got, rescanPaths(outputRoot)) || response.GetNextMarker() != tail {
+			t.Fatalf("poll with marker %q = paths %v, marker %q; want both library paths under %s and marker %q", marker, got, response.GetNextMarker(), outputRoot, tail)
 		}
 	}
 
@@ -902,11 +903,15 @@ func TestPollStartsOverWhenTheMarkerIsNotInTheJournal(t *testing.T) {
 	}
 	reconcileVFS()
 	resynced := pollWithin(t, scanner, stale, time.Second)
-	if got := resynced.GetSourcePaths(); len(got) != 1 || filepath.Dir(got[0]) != outputRoot || resynced.GetNextMarker() == stale || strings.HasSuffix(resynced.GetNextMarker(), ":0") {
+	if got := resynced.GetSourcePaths(); !slices.Equal(got, rescanPaths(outputRoot)) || resynced.GetNextMarker() == stale || strings.HasSuffix(resynced.GetNextMarker(), ":0") {
 		t.Fatalf("poll after a rebuild = paths %v, marker %q; want a whole-VFS scan and the new tail", got, resynced.GetNextMarker())
 	}
 	settled := pollWithin(t, scanner, resynced.GetNextMarker(), time.Second)
 	if len(settled.GetSourcePaths()) != 0 || settled.GetNextMarker() != resynced.GetNextMarker() {
 		t.Fatalf("next poll = paths %v, marker %q", settled.GetSourcePaths(), settled.GetNextMarker())
 	}
+}
+
+func rescanPaths(root string) []string {
+	return []string{filepath.Join(root, "Series", "shokolo-rescan"), filepath.Join(root, "Movies", "shokolo-rescan")}
 }

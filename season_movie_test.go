@@ -15,7 +15,7 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
-func TestMovieGroupGivesEachMovieASeason(t *testing.T) {
+func TestFranchiseSkipsMovieInSeasonAndEpisodeMetadata(t *testing.T) {
 	const (
 		groupPoster = "11111111-1111-4111-8111-111111111111"
 		firstPoster = "22222222-2222-4222-8222-222222222222"
@@ -27,11 +27,11 @@ func TestMovieGroupGivesEachMovieASeason(t *testing.T) {
 		case "/api/v3/Group/5":
 			fmt.Fprintf(w, `{"ids":{"id":5,"mainSeries":10},"name":"Movie Collection","images":{"posters":[{"uid":%q,"available":true,"preferred":true}]}}`, groupPoster)
 		case "/api/v3/Group/5/Series":
-			fmt.Fprintf(w, `[{"ids":{"id":10},"name":"First Movie","aniDB":{"type":"Movie","airDate":"2010-01-01"},"images":{"posters":[{"uid":%q,"available":true,"preferred":true}]}},{"ids":{"id":20},"name":"Second Movie","aniDB":{"type":"Movie","airDate":"2020-01-01"}}]`, firstPoster)
+			fmt.Fprintf(w, `[{"ids":{"id":10},"name":"First Season","aniDB":{"type":"TV","airDate":"2010-01-01"},"images":{"posters":[{"uid":%q,"available":true,"preferred":true}]}},{"ids":{"id":15},"name":"The Film","aniDB":{"type":"Movie"}},{"ids":{"id":20},"name":"Second Season","aniDB":{"type":"TV","airDate":"2020-01-01"}}]`, firstPoster)
 		case "/api/v3/Series/10/Episode":
 			fmt.Fprint(w, `[{"ids":{"id":101,"parentSeries":10},"name":"Part One","aniDB":{"type":"Episode","episodeNumber":1}},{"ids":{"id":102,"parentSeries":10},"name":"Part Two","aniDB":{"type":"Episode","episodeNumber":2}}]`)
 		case "/api/v3/Series/20/Episode":
-			fmt.Fprint(w, `[{"ids":{"id":201,"parentSeries":20},"name":"Second Movie","aniDB":{"type":"Episode","episodeNumber":1}}]`)
+			fmt.Fprint(w, `[{"ids":{"id":201,"parentSeries":20},"name":"Second Season","aniDB":{"type":"Episode","episodeNumber":1}}]`)
 		default:
 			t.Fatalf("unexpected Shoko request path = %q", r.URL.Path)
 		}
@@ -58,14 +58,14 @@ func TestMovieGroupGivesEachMovieASeason(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(seasons.GetSeasons()) != 2 {
-		t.Fatalf("seasons = %#v, want one season per movie", seasons.GetSeasons())
+		t.Fatalf("seasons = %#v, want two TV seasons", seasons.GetSeasons())
 	}
 	first, second := seasons.GetSeasons()[0], seasons.GetSeasons()[1]
-	if first.GetSeasonNumber() != 1 || first.GetTitle() != "First Movie" || first.GetPosterPath() != shokoImageScheme+firstPoster {
+	if first.GetSeasonNumber() != 1 || first.GetTitle() != "First Season" || first.GetPosterPath() != shokoImageScheme+firstPoster {
 		t.Fatalf("first season = %#v", first)
 	}
 	// A series without its own poster falls back to the group's.
-	if second.GetSeasonNumber() != 2 || second.GetTitle() != "Second Movie" || second.GetPosterPath() != shokoImageScheme+groupPoster {
+	if second.GetSeasonNumber() != 2 || second.GetTitle() != "Second Season" || second.GetPosterPath() != shokoImageScheme+groupPoster {
 		t.Fatalf("second season = %#v", second)
 	}
 
@@ -74,13 +74,22 @@ func TestMovieGroupGivesEachMovieASeason(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(episodes.GetEpisodes()) != 2 {
-		t.Fatalf("first movie episodes = %#v, want two parts", episodes.GetEpisodes())
+		t.Fatalf("first season episodes = %#v, want two episodes", episodes.GetEpisodes())
 	}
 	for index, episode := range episodes.GetEpisodes() {
 		if episode.GetSeasonNumber() != 1 || episode.GetEpisodeNumber() != int32(index+1) {
 			t.Fatalf("episode %d = %#v", index, episode)
 		}
 	}
+	sequel, err := metadata.GetEpisodes(t.Context(), &pluginv1.GetEpisodesRequest{ProviderIds: providerIDs, SeasonNumber: 2})
+	if err != nil || len(sequel.GetEpisodes()) != 1 || sequel.Episodes[0].ProviderId != "episode:201" || sequel.Episodes[0].SeasonNumber != 2 {
+		t.Fatal(sequel, err)
+	}
+	search, err := metadata.Search(t.Context(), &pluginv1.SearchMetadataRequest{ProviderIds: providerIDs})
+	if err != nil || len(search.GetResults()) != 1 || search.Results[0].ImageUrl != shokoImageScheme+groupPoster {
+		t.Fatal(search, err)
+	}
+
 }
 
 func TestGroupSeasonsUseEachTVSeriesPoster(t *testing.T) {
@@ -151,10 +160,10 @@ func TestGroupSeasonsFollowShokoOrderAcrossTypes(t *testing.T) {
 		{IDs: shoko.IDs{ID: 20}, Name: "The Movie", AniDB: &shoko.AnimeMetadata{Type: "Movie"}},
 	}
 	seasons := groupSeasons(shoko.Group{IDs: shoko.GroupIDs{ID: 5}, Name: "Group"}, members, nil, "", false).GetSeasons()
-	if len(seasons) != len(members) {
+	if len(seasons) != 2 {
 		t.Fatalf("seasons = %#v", seasons)
 	}
-	for index, series := range members {
+	for index, series := range members[:2] {
 		if seasons[index].GetSeasonNumber() != int32(index+1) || seasons[index].GetTitle() != series.Name {
 			t.Errorf("season %d = %#v, want %q", index+1, seasons[index], series.Name)
 		}
@@ -342,5 +351,38 @@ func TestGroupSeasonsUseTheSeasonPostersSpecialsPoster(t *testing.T) {
 	}
 	if seasons[0].GetPosterPath() == seasons[1].GetPosterPath() {
 		t.Fatalf("season 1 took the specials poster: %#v", seasons[0])
+	}
+}
+
+func TestMovieIDsAndRestrictedFallback(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v3/Series/7":
+			fmt.Fprint(w, `{"IDs":{"ID":7,"TvDB":[10],"IMDB":["tt1234567"],"TMDB":{"Movie":[11,12],"Show":[13]}},"Name":"Film","AniDB":{"Type":"Movie","AirDate":"2018-01-02","Restricted":true}}`)
+		case "/api/v3/Series/7/TMDB/Movie":
+			w.WriteHeader(http.StatusNotFound)
+		case "/api/v3/Series/7/Tags", "/api/v3/Series/7/Cast":
+			fmt.Fprint(w, `[]`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	m := showMetadataServer(t, server)
+	ids := stringStruct(map[string]string{"shoko_series": "7", "shoko_group": "3"})
+	search, err := m.Search(t.Context(), &pluginv1.SearchMetadataRequest{ItemType: "movie", ProviderIds: ids})
+	if err != nil || len(search.GetResults()) != 1 || search.Results[0].ProviderId != "movie:7" {
+		t.Fatal(search, err)
+	}
+	response, err := m.GetMetadata(t.Context(), &pluginv1.GetMetadataRequest{ProviderId: "movie:7"})
+	item := response.GetItem()
+	if err != nil || item.GetContentRating() != "18+" || item.ReleaseDate != "2018-01-02" {
+		t.Fatal(item, err)
+	}
+	for _, values := range []*structpb.Struct{search.Results[0].ProviderIds, item.ProviderIds} {
+		if got := stringMap(values); got["tvdb"] != "" || got["tmdb"] != "" || got["imdb"] != "" {
+			t.Fatal(got)
+		}
 	}
 }

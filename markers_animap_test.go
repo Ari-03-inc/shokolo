@@ -56,8 +56,12 @@ func animapView() *reconcile.View {
 		if b.series == 11 {
 			group = 2
 		}
+		kind := topology.KindEpisode
+		if b.series == 12 {
+			kind = topology.KindMovie
+		}
 		view.Plan.Entries = append(view.Plan.Entries, topology.Entry{
-			Kind: topology.KindEpisode, ShokoFileID: b.file, ShokoGroupID: group, ShokoSeriesID: b.series,
+			Kind: kind, ShokoFileID: b.file, ShokoGroupID: group, ShokoSeriesID: b.series,
 			ShokoEpisodeID: episodeID, SeasonNumber: b.season, EpisodeNumber: b.number,
 		})
 	}
@@ -116,7 +120,7 @@ func TestFetchMarkersPrefersAnimap(t *testing.T) {
 		{"default placement after Shoko", vfsEpisode(1, 5, 1009, "1183965"), "details=true&duration_ms=1420000&episode=27&season=2&tmdb_id=45790", markerAlgorithm, 1},
 		{"default placement when Shoko cannot place it", vfsEpisode(1, 4, 1006, ""), "details=true&duration_ms=1420000&episode=5&season=1&tvdb_id=5000", animapMarkerAlgorithm, 0},
 		{"lands nowhere", vfsEpisode(0, 401, 1005, "1183965"), "", "", 0},
-		{"a movie in a group", vfsEpisode(2, 1, 1007, ""), "details=true&duration_ms=1420000&tmdb_id=777", animapMarkerAlgorithm, 0},
+		{"a movie never matches an episode request", vfsEpisode(2, 1, 1007, ""), "", "", 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newAnimapMarkerFixture(t)
@@ -186,7 +190,7 @@ func TestFetchMarkersMovieFromAnimap(t *testing.T) {
 		t.Fatal(err)
 	}
 	lookups := f.lookups()
-	want := []string{"details=true&tmdb_id=777", "details=true&tvdb_id=1234", "details=true&tvdb_id=5678"}
+	want := []string{"details=true&tmdb_id=777", "details=true&tmdb_id=372058", "details=true&tvdb_id=5678"}
 	if len(lookups) != len(want) {
 		t.Fatalf("lookups = %v", lookups)
 	}

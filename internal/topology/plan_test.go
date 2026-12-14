@@ -31,7 +31,7 @@ func TestBuildCreatesStableLogicalEpisodeEntry(t *testing.T) {
 		t.Fatalf("entries = %#v", plan.Entries)
 	}
 	entry := plan.Entries[0]
-	if !strings.HasPrefix(entry.LogicalPath, filepath.Join("My Show (2014)", "Season 01")+string(filepath.Separator)) ||
+	if !strings.HasPrefix(entry.LogicalPath, filepath.Join("Series", "My Show (2014)", "Season 01")+string(filepath.Separator)) ||
 		!strings.Contains(entry.LogicalPath, "S01E01") || !strings.Contains(entry.LogicalPath, "Shoko Episode=42") {
 		t.Fatalf("logical path = %q", entry.LogicalPath)
 	}
@@ -202,7 +202,7 @@ func TestBuildDoesNotHideDotPrefixedTitles(t *testing.T) {
 			t.Errorf("segment %q would be skipped by Silo's scanner", segment)
 		}
 	}
-	if !strings.HasPrefix(entry.LogicalPath, "hack__Sign") {
+	if !strings.HasPrefix(entry.LogicalPath, "Series/hack__Sign") {
 		t.Errorf("path = %q", entry.LogicalPath)
 	}
 }
@@ -214,7 +214,7 @@ func TestBuildStripsPartTokensFromLinkNames(t *testing.T) {
 		t.Errorf("name = %q", name)
 	}
 	// The folder keeps the real title, since that is what Silo displays.
-	if !strings.HasPrefix(entry.LogicalPath, "Mushoku Tensei Part 2"+string(filepath.Separator)) {
+	if !strings.HasPrefix(entry.LogicalPath, "Series/Mushoku Tensei Part 2"+string(filepath.Separator)) {
 		t.Errorf("path = %q", entry.LogicalPath)
 	}
 }

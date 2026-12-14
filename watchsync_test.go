@@ -37,6 +37,7 @@ type fakeBackends struct {
 	// watched holds the watched-episode list pages by page number.
 	watched      map[string]string
 	watchedQuery []string
+	series       map[string]string
 	// shokoWatched holds the episodes the Shoko user has watched, by ID.
 	shokoWatched map[string]bool
 	episodeReads int
@@ -88,6 +89,14 @@ func (b *fakeBackends) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/api/v3/User/Current" {
 			fmt.Fprint(w, `{"ID":5,"Username":"tan","IsAdmin":false}`)
+			return
+		}
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v3/Series/") {
+			if body, ok := b.series[strings.TrimPrefix(r.URL.Path, "/api/v3/Series/")]; ok {
+				fmt.Fprint(w, body)
+			} else {
+				http.NotFound(w, r)
+			}
 			return
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/api/v3/Episode" {
@@ -544,7 +553,7 @@ func TestExchangeAPIKeyFindsTheProfileByName(t *testing.T) {
 }
 
 func TestShokoEpisodeIDsReadsOnlyTheFileName(t *testing.T) {
-	got := shokoEpisodeIDs([]string{
+	got := (&watchBatch{}).shokoEpisodeIDs([]string{
 		`/vfs/Odd [Shoko Episode=1] dir/Season 01/Show - S01E02 [Shoko Series=7] [Shoko Episode=12] [Shoko File=3].mkv`,
 		`D:\vfs\Show\Show - S01E01 [Shoko Series=7] [Shoko Episode=11] [Shoko File=2].mkv`,
 		`Show - S01E02 [Shoko Series=7] [Shoko Episode=12] [Shoko File=4].mkv`,
@@ -632,7 +641,7 @@ func TestListRemoteStateListsWatchedEpisodes(t *testing.T) {
 	if item.GetWatched().GetPlayCount() != 2 || item.GetWatched().GetLastWatchedAt().AsTime().Format("2006-01-02T15:04:05Z") != "2026-11-01T20:15:00Z" {
 		t.Fatalf("watched = %v", item.GetWatched())
 	}
-	if len(first.GetWarnings()) != 1 || !strings.Contains(first.GetWarnings()[0], "1 watched Shoko episodes with no TVDB") {
+	if len(first.GetWarnings()) != 1 || !strings.Contains(first.GetWarnings()[0], "1 watched Shoko items with no matching external ID") {
 		t.Fatalf("first page warnings = %v", first.GetWarnings())
 	}
 
@@ -648,7 +657,7 @@ func TestListRemoteStateListsWatchedEpisodes(t *testing.T) {
 	if len(second.GetWarnings()) != 1 || !strings.Contains(second.GetWarnings()[0], "no watched date") {
 		t.Fatalf("second page warnings = %v", second.GetWarnings())
 	}
-	if want := []string{"includeWatched=only&page=1&pageSize=2", "includeWatched=only&page=2&pageSize=2"}; !reflect.DeepEqual(backends.watchedQuery, want) {
+	if want := []string{"includeDataFrom=AniDB&includeWatched=only&page=1&pageSize=2", "includeDataFrom=AniDB&includeWatched=only&page=2&pageSize=2"}; !reflect.DeepEqual(backends.watchedQuery, want) {
 		t.Fatalf("Shoko queries = %v, want %v", backends.watchedQuery, want)
 	}
 }
@@ -705,5 +714,89 @@ func TestEpisodeFaultTellsAMissingEpisodeFromAMissingAPI(t *testing.T) {
 	off := episodeFault(42, &shoko.HTTPError{Endpoint: "/Episode/42", StatusCode: http.StatusNotFound}, "read")
 	if off.GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY || !strings.Contains(off.GetSafeMessage(), "APIv3") {
 		t.Fatalf("missing route fault = %v", off)
+	}
+}
+
+func TestMovieWatchImportAndExport(t *testing.T) {
+	const movie = pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE
+	backends, server := newFakeBackends(t)
+	backends.series = map[string]string{"7": `{"IDs":{"ID":7,"TMDB":{"Movie":[372058]},"IMDB":["tt5311514"]},"AniDB":{"Type":"Movie"}}`}
+	backends.watched["1"] = `{"total":5,"list":[
+		{"IDs":{"ID":42,"ParentSeries":7,"TvDB":[99],"TMDB":{"Movie":[123],"Episode":[44]},"IMDB":["tt0000001"]},"AniDB":{"Type":"Episode"},"WatchCount":4,"Watched":"2026-11-01T20:15:00Z"},
+		{"IDs":{"ID":43,"ParentSeries":7},"AniDB":{"Type":"Normal"},"WatchCount":2,"Watched":"2026-11-02T20:15:00Z"},
+		{"IDs":{"ID":45,"ParentSeries":7},"WatchCount":20,"Watched":"2026-12-02T20:15:00Z"},
+		{"IDs":{"ID":46,"ParentSeries":7},"AniDB":{"Type":"Unknown"},"WatchCount":25,"Watched":"2026-12-03T20:15:00Z"},
+		{"IDs":{"ID":44,"ParentSeries":7,"TMDB":{"Movie":[372058]}},"AniDB":{"Type":"Trailer"},"WatchCount":50,"Watched":"2026-12-04T20:16:00Z"}
+	]}`
+	srv := configuredWatchSync(t, server.URL)
+	state, err := srv.ListRemoteState(t.Context(), &pluginv1.WatchSyncListRemoteStateRequest{Context: listContext(server.URL, true)})
+	if err != nil || len(state.GetItems()) != 1 {
+		t.Fatal(state, err)
+	}
+	item := state.Items[0]
+	if item.ProviderItemKey != "movie:7" || item.Watched.PlayCount != 4 || item.Watched.LastWatchedAt.AsTime().Day() != 2 || item.Media.MediaType != movie || !reflect.DeepEqual(item.Media.ExternalIds, map[string]string{"tmdb": "372058", "imdb": "tt5311514"}) {
+		t.Fatal(item)
+	}
+	for i, event := range []*pluginv1.WatchSyncEvent{stopEvent("play", true, 6300, 6360), exportEvent("history", "export")} {
+		event.Media.MediaType = movie
+		id := event.Media.MediaItemId
+		path := fmt.Sprintf("/vfs/Movies/Your Name. (2016)/Your Name. (2016) [Shoko Movie=7] [Shoko Episode=%d] [Shoko File=9].mkv", 42+i)
+		backends.items[id] = strings.Replace(itemJSON(id, true, path), `"type":"episode"`, `"type":"movie"`, 1)
+		if got := applyOne(t, srv, server.URL, event); got.Status != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
+			t.Fatal(got)
+		}
+	}
+	if marked := backends.markedEpisodes(); !reflect.DeepEqual(marked, []string{"42", "43"}) {
+		t.Fatal(marked)
+	}
+}
+
+func TestWatchImportUsesSeriesClassification(t *testing.T) {
+	backends, server := newFakeBackends(t)
+	backends.series = map[string]string{
+		"7": `{"IDs":{"ID":7},"AniDB":{"Type":"OVA"}}`,
+		"8": `{"IDs":{"ID":8,"TMDB":{"Movie":[1,2]},"IMDB":["tt123"]},"AniDB":{"Type":"Movie"}}`,
+	}
+	backends.watched["1"] = `{"total":3,"list":[
+		{"IDs":{"ID":42,"ParentSeries":7,"TMDB":{"Movie":[1],"Episode":[11]}},"AniDB":{"Type":"Normal"},"Watched":"2026-11-01T20:15:00Z"},
+		{"IDs":{"ID":43,"ParentSeries":8,"TMDB":{"Movie":[1]},"IMDB":["tt123"]},"AniDB":{"Type":"Normal"},"Watched":"2026-11-01T20:15:00Z"},
+		{"IDs":{"ID":44,"ParentSeries":9,"TMDB":{"Movie":[2],"Episode":[12]}},"Watched":"2026-11-01T20:15:00Z"}
+	]}`
+	srv := configuredWatchSync(t, server.URL)
+	state, err := srv.ListRemoteState(t.Context(), &pluginv1.WatchSyncListRemoteStateRequest{Context: listContext(server.URL, true)})
+	if err != nil || len(state.GetItems()) != 2 || len(state.Warnings) != 1 || !strings.Contains(state.Warnings[0], "no matching external ID") {
+		t.Fatal(state, err)
+	}
+	for i, item := range state.Items {
+		if item.Media.MediaType != pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE || item.Media.ExternalIds["tmdb"] != []string{"11", "12"}[i] {
+			t.Fatal(item)
+		}
+	}
+}
+
+func TestWatchImportMovieAcrossPages(t *testing.T) {
+	for _, episodeCount := range []int{1, 2} {
+		t.Run(fmt.Sprintf("episodeCount=%d", episodeCount), func(t *testing.T) {
+			backends, server := newFakeBackends(t)
+			const first = `{"IDs":{"ID":42,"ParentSeries":7},"AniDB":{"Type":"Normal"},"WatchCount":8,"Watched":"2026-11-01T20:15:00Z"}`
+			const second = `{"IDs":{"ID":43,"ParentSeries":7},"AniDB":{"Type":"Normal"},"WatchCount":2,"Watched":"2026-11-03T20:15:00Z"}`
+			backends.series = map[string]string{
+				"7":         fmt.Sprintf(`{"IDs":{"ID":7,"TMDB":{"Movie":[12]}},"AniDB":{"Type":"Movie","EpisodeCount":%d}}`, episodeCount),
+				"7/Episode": "[" + second + "," + first + "]",
+			}
+			backends.watched["1"] = `{"total":2,"list":[` + second + `]}`
+			backends.watched["2"] = `{"total":2,"list":[` + first + `]}`
+			srv := configuredWatchSync(t, server.URL)
+			req := &pluginv1.WatchSyncListRemoteStateRequest{Context: listContext(server.URL, true), PageSize: 1}
+			state, err := srv.ListRemoteState(t.Context(), req)
+			if err != nil || state.GetFault() != nil || len(state.GetItems()) != 0 || state.GetNextPageToken() == "" {
+				t.Fatal(state, err)
+			}
+			req.PageToken = state.NextPageToken
+			state, err = srv.ListRemoteState(t.Context(), req)
+			if err != nil || len(state.GetItems()) != 1 || state.Items[0].ProviderItemKey != "movie:7" || state.Items[0].Watched.PlayCount != 8 || state.Items[0].Watched.LastWatchedAt.AsTime().Day() != 3 || state.NextPageToken != "" {
+				t.Fatal(state, err)
+			}
+		})
 	}
 }

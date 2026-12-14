@@ -235,7 +235,7 @@ func showServer(t *testing.T, stable bool, failCast bool) *httptest.Server {
 	}
 	responses := map[string]string{
 		"/Group/5":            `{"IDs":{"ID":5,"MainSeries":7},"Name":"The Group","Description":"[b]Group[/b] overview"}`,
-		"/Group/5/Series":     "[" + series(7, "First", "TV", "2010-01-01", `"2010-03-31"`, 800, false) + "," + series(8, "Second", "Movie", "2012-05-01", "null", 600, false) + "]",
+		"/Group/5/Series":     "[" + series(7, "First", "TV", "2010-01-01", `"2010-03-31"`, 800, false) + "," + series(8, "Second", "OVA", "2012-05-01", `"2012-05-01"`, 600, false) + "]",
 		"/Series/7/Tags":      `[{"ID":1,"Name":"action","Weight":600,"Source":"AniDB"},{"ID":2,"Name":"18 restricted","Source":"AniDB"}]`,
 		"/Series/8/Tags":      `[{"ID":3,"Name":"comedy","Source":"AniDB"}]`,
 		"/Series/7/Cast":      fmt.Sprintf(`[{"Character":{"Name":"Hero"},"Staff":{"ID":1,"Type":"Person","Name":"Lead VA","Image":%s},"RoleName":"Actor","RoleDetails":"Main Character"},{"Staff":{"ID":2,"Type":"Company","Name":"Studio A"},"RoleName":"Studio","RoleDetails":"Animation Work"}]`, poster),

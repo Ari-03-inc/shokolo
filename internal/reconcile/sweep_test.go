@@ -88,9 +88,9 @@ func TestSweepFindsChangesNoEventReported(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
-		"Renamed (2020)/Season 01/Series 6 - S01E01 [Shoko Group=3] [Shoko Series=6] [Shoko Episode=45] [Shoko File=12].mkv",
-		"Renamed (2020)/Season 02/Series 7 - S02E01 [Shoko Group=3] [Shoko Series=7] [Shoko Episode=42] [Shoko File=9].mkv",
-		"Renamed (2020)/Season 02/Series 7 - S02E02 [Shoko Group=3] [Shoko Series=7] [Shoko Episode=44] [Shoko File=11].mkv",
+		"Series/Renamed (2020)/Season 01/Series 6 - S01E01 [Shoko Group=3] [Shoko Series=6] [Shoko Episode=45] [Shoko File=12].mkv",
+		"Series/Renamed (2020)/Season 02/Series 7 - S02E01 [Shoko Group=3] [Shoko Series=7] [Shoko Episode=42] [Shoko File=9].mkv",
+		"Series/Renamed (2020)/Season 02/Series 7 - S02E02 [Shoko Group=3] [Shoko Series=7] [Shoko Episode=44] [Shoko File=11].mkv",
 	}
 	if got := vfsLinks(t, outputRoot); strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("links after sweep =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -103,7 +103,7 @@ func TestSweepFindsChangesNoEventReported(t *testing.T) {
 	}
 	moved := 0
 	for _, link := range vfsLinks(t, outputRoot) {
-		if strings.HasPrefix(link, "Group 4 (2020)/Season 01/") {
+		if strings.HasPrefix(link, "Series/Group 4 (2020)/Season 01/") {
 			moved++
 		}
 	}

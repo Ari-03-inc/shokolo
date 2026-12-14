@@ -120,21 +120,27 @@ func newLiveFixture(t *testing.T) *liveFixture {
 			query := r.URL.Query().Get("q")
 			fixture.lookups = append(fixture.lookups, r.URL.Query().Get("library_id")+" "+query)
 			if query == "[Shoko Group=3]" && !fixture.noRoots {
-				fmt.Fprintf(w, `{"items":[{"root_path":%q,"sample_file_path":"x [Shoko Group=3] [Shoko Series=7].mkv","content_id":"silo-show"}]}`, filepath.Join(fixture.root, "Show (2020)"))
+				fmt.Fprintf(w, `{"items":[{"root_path":%q,"sample_file_path":"x [Shoko Group=3] [Shoko Series=7].mkv","content_id":"silo-show"}]}`, filepath.Join(fixture.root, "Series", "Show (2020)"))
 				return
 			}
 			fmt.Fprint(w, `{"items":[]}`)
 		case r.URL.Path == "/api/v2/catalog":
 			fixture.lookups = append(fixture.lookups, "catalog "+r.URL.Query().Get("q"))
+			if r.URL.Query().Get("q") == "Film" && r.URL.Query().Get("type") == "movie" {
+				fmt.Fprint(w, `{"items":[{"content_id":"silo-film","type":"movie"}]}`)
+				return
+			}
 			if r.URL.Query().Get("q") == "Show" && r.URL.Query().Get("type") == "series" {
 				fmt.Fprint(w, `{"items":[{"content_id":"decoy","type":"series"},{"content_id":"silo-show","type":"series"}]}`)
 				return
 			}
 			fmt.Fprint(w, `{"items":[]}`)
+		case r.URL.Path == "/api/v2/catalog/items/silo-film":
+			fmt.Fprintf(w, `{"folder_paths":[%q]}`, filepath.Join(fixture.root, "Movies", "Film (2021)"))
 		case r.URL.Path == "/api/v2/catalog/items/decoy":
 			fmt.Fprint(w, `{"content_id":"decoy","folder_paths":["/elsewhere/Show (2020)"]}`)
 		case r.URL.Path == "/api/v2/catalog/items/silo-show":
-			fmt.Fprintf(w, `{"content_id":"silo-show","folder_paths":[%q]}`, filepath.Join(fixture.root, "Show (2020)"))
+			fmt.Fprintf(w, `{"content_id":"silo-show","folder_paths":[%q]}`, filepath.Join(fixture.root, "Series", "Show (2020)"))
 		case r.URL.Path == "/api/v2/catalog/series/silo-show/seasons":
 			fmt.Fprint(w, `{"items":[{"season_number":1}]}`)
 		case r.URL.Path == "/api/v2/catalog/series/silo-show/seasons/1/episodes":
@@ -486,5 +492,32 @@ func modifySnapshot(t *testing.T, r *vfs.Reconciler, statement string) {
 	defer db.Close()
 	if _, err := db.Exec(statement); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLiveFranchiseMovieRefresh(t *testing.T) {
+	f := newLiveFixture(t)
+	snapshot := shoko.Snapshot{
+		Groups: map[int]shoko.Group{3: {Name: "Show"}},
+		Series: map[int]shoko.Series{7: {Name: "Show"}, 8: {Name: "Film"}},
+	}
+	tv := topology.Entry{Kind: topology.KindEpisode, ShokoSeriesID: 7, ShokoGroupID: 3, ItemDir: "Series/Show (2020)"}
+	movie := topology.Entry{Kind: topology.KindMovie, ShokoSeriesID: 8, ShokoGroupID: 3, ItemDir: "Movies/Film (2021)"}
+	shows := describeShows(f.root, snapshot, topology.Plan{Entries: []topology.Entry{tv, movie}})
+	const marker = "[Shoko Movie=8]"
+	if shows.byGroup[3] != "[Shoko Group=3]" || shows.bySeries[8] != marker || shows.folders[marker].path != filepath.Join(f.root, movie.ItemDir) || !slices.Equal(shows.folders[marker].titles, []string{"Film"}) {
+		t.Fatal(shows)
+	}
+	f.updates.queueRefreshes(shows, []string{marker})
+	if got := f.waitForRefreshes(t, 1); !slices.Equal(got, []string{"silo-film"}) {
+		t.Fatal(got)
+	}
+	// Reclassification can remove a movie and put its files under a show.
+	// Only series may have episode IDs released via the seasons endpoint.
+	movie.Kind = topology.KindEpisode
+	movie.ItemDir = tv.ItemDir
+	after := describeShows(f.root, snapshot, topology.Plan{Entries: []topology.Entry{tv, movie}})
+	if retired := regroupedShows(shows, after); len(retired) != 0 {
+		t.Fatal(retired)
 	}
 }

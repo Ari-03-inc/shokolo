@@ -528,6 +528,10 @@ func (s *metadataServer) Search(ctx context.Context, req *pluginv1.SearchMetadat
 	}
 
 	itemType := req.GetItemType()
+	movie := token.IsMovie() || itemType == "movie"
+	if movie {
+		itemType = "movie"
+	}
 	if itemType == "episode" && token.EpisodeID > 0 {
 		episode, err := client.Episode(ctx, token.EpisodeID)
 		if err != nil {
@@ -535,7 +539,7 @@ func (s *metadataServer) Search(ctx context.Context, req *pluginv1.SearchMetadat
 		}
 		return &pluginv1.SearchMetadataResponse{Results: []*pluginv1.ProviderSearchResult{episodeSearchResult(episode, itemType)}}, nil
 	}
-	if token.GroupID > 0 {
+	if !movie && token.GroupID > 0 {
 		group, err := client.Group(ctx, token.GroupID)
 		if err != nil {
 			return nil, err
@@ -546,7 +550,7 @@ func (s *metadataServer) Search(ctx context.Context, req *pluginv1.SearchMetadat
 		}
 		return &pluginv1.SearchMetadataResponse{Results: []*pluginv1.ProviderSearchResult{groupSearchResult(group, itemType, year)}}, nil
 	}
-	seriesID := token.SeriesID
+	seriesID := cmp.Or(token.MovieID, token.SeriesID)
 	if seriesID == 0 && token.EpisodeID > 0 {
 		episode, err := client.Episode(ctx, token.EpisodeID)
 		if err != nil {
@@ -571,7 +575,8 @@ func (s *metadataServer) GetMetadata(ctx context.Context, req *pluginv1.GetMetad
 	}
 	providerIDs := stringMap(req.GetProviderIds())
 	token := requestToken(providerIDs, req.GetProviderId(), req.GetFilePath(), providerIDs["_filepath"])
-	if req.GetItemType() == "episode" {
+	movie := token.IsMovie() || req.GetItemType() == "movie"
+	if !movie && req.GetItemType() == "episode" {
 		episodeID := token.EpisodeID
 		if episodeID == 0 {
 			episodeID = positiveID(providerIDs["shoko_episode"])
@@ -585,7 +590,7 @@ func (s *metadataServer) GetMetadata(ctx context.Context, req *pluginv1.GetMetad
 		}
 		return &pluginv1.GetMetadataResponse{Item: episodeMetadata(episode, req.GetItemType())}, nil
 	}
-	if token.GroupID > 0 {
+	if !movie && token.GroupID > 0 {
 		group, err := client.Group(ctx, token.GroupID)
 		if err != nil {
 			return nil, err
@@ -594,6 +599,7 @@ func (s *metadataServer) GetMetadata(ctx context.Context, req *pluginv1.GetMetad
 		if err != nil {
 			return nil, err
 		}
+		members = topology.SeasonSeries(members)
 		year, err := yearFromMembers(ctx, client, group, members, token.SeriesID)
 		if err != nil {
 			return nil, err
@@ -605,13 +611,12 @@ func (s *metadataServer) GetMetadata(ctx context.Context, req *pluginv1.GetMetad
 		if err := addShowDetails(ctx, client, item, members, group.IDs.MainSeries, s.clock()); err != nil {
 			return nil, err
 		}
-		setTitleLanguage(item, req.GetLanguage(), mainSeries(members, group.IDs.MainSeries))
+		if len(members) > 0 {
+			setTitleLanguage(item, req.GetLanguage(), mainSeries(members, group.IDs.MainSeries))
+		}
 		return &pluginv1.GetMetadataResponse{Item: item}, nil
 	}
-	seriesID := token.SeriesID
-	if seriesID == 0 {
-		seriesID = positiveID(providerIDs["shoko_series"])
-	}
+	seriesID := cmp.Or(token.MovieID, token.SeriesID)
 	if seriesID == 0 && token.EpisodeID > 0 {
 		episode, err := client.Episode(ctx, token.EpisodeID)
 		if err != nil {
@@ -625,6 +630,13 @@ func (s *metadataServer) GetMetadata(ctx context.Context, req *pluginv1.GetMetad
 	series, err := client.Series(ctx, seriesID)
 	if err != nil {
 		return nil, err
+	}
+	if movie {
+		item, err := movieMetadata(ctx, client, series, req.GetLanguage())
+		if err != nil {
+			return nil, err
+		}
+		return &pluginv1.GetMetadataResponse{Item: item}, nil
 	}
 	item := seriesMetadata(series, req.GetItemType())
 	if err := addShowDetails(ctx, client, item, []shoko.Series{series}, series.IDs.ID, s.clock()); err != nil {
@@ -641,6 +653,9 @@ func (s *metadataServer) GetSeasons(ctx context.Context, req *pluginv1.GetSeason
 	}
 	providerIDs := stringMap(req.GetProviderIds())
 	token := requestToken(providerIDs, req.GetSeriesProviderId())
+	if token.IsMovie() {
+		return &pluginv1.GetSeasonsResponse{}, nil
+	}
 	if token.GroupID > 0 {
 		group, err := client.Group(ctx, token.GroupID)
 		if err != nil {
@@ -667,6 +682,9 @@ func (s *metadataServer) GetSeasons(ctx context.Context, req *pluginv1.GetSeason
 	if err != nil {
 		return nil, err
 	}
+	if topology.IsMovie(series) {
+		return &pluginv1.GetSeasonsResponse{}, nil
+	}
 	episodes, err := client.Episodes(ctx, seriesID)
 	if err != nil {
 		return nil, err
@@ -683,7 +701,7 @@ func (s *metadataServer) GetSeasons(ctx context.Context, req *pluginv1.GetSeason
 	sort.Ints(numbers)
 	response := &pluginv1.GetSeasonsResponse{Seasons: make([]*pluginv1.SeasonRecord, 0, len(numbers))}
 	for _, number := range numbers {
-		seasonIDs := identity.Token{SeriesID: seriesID, AniDBAnimeID: series.IDs.AniDB}.ProviderIDs()
+		seasonIDs := identity.Token{SeriesID: seriesID, AniDBAnimeID: series.AnimeID()}.ProviderIDs()
 		seasonIDs["shoko_season"] = strconv.Itoa(number)
 		record := &pluginv1.SeasonRecord{
 			SeasonNumber: int32(number),
@@ -709,6 +727,9 @@ func (s *metadataServer) GetEpisodes(ctx context.Context, req *pluginv1.GetEpiso
 	}
 	providerIDs := stringMap(req.GetProviderIds())
 	token := requestToken(providerIDs, req.GetSeriesProviderId())
+	if token.IsMovie() {
+		return &pluginv1.GetEpisodesResponse{}, nil
+	}
 	if token.GroupID > 0 {
 		members, err := s.runtime.seasonMembers(ctx, client, token.GroupID)
 		if err != nil {
@@ -738,6 +759,13 @@ func (s *metadataServer) GetEpisodes(ctx context.Context, req *pluginv1.GetEpiso
 	if seriesID == 0 {
 		return &pluginv1.GetEpisodesResponse{}, nil
 	}
+	series, err := client.Series(ctx, seriesID)
+	if err != nil {
+		return nil, err
+	}
+	if topology.IsMovie(series) {
+		return &pluginv1.GetEpisodesResponse{}, nil
+	}
 	episodes, err := client.MetadataEpisodes(ctx, seriesID)
 	if err != nil {
 		return nil, err
@@ -759,6 +787,18 @@ func (s *metadataServer) GetImages(ctx context.Context, req *pluginv1.GetImagesR
 		return nil, err
 	}
 	providerIDs := stringMap(req.GetProviderIds())
+	token := requestToken(providerIDs, req.GetProviderId(), providerIDs["_filepath"])
+	if token.IsMovie() || req.GetItemType() == "movie" {
+		id := cmp.Or(token.MovieID, token.SeriesID)
+		if id == 0 {
+			return &pluginv1.GetImagesResponse{}, nil
+		}
+		series, err := client.Series(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		return imageRecords(series.Images), nil
+	}
 	groupID := positiveID(providerIDs["shoko_group"])
 	seriesID := positiveID(providerIDs["shoko_series"])
 	owner, season, _ := identity.ParseProviderID(req.GetProviderId())
@@ -1314,8 +1354,8 @@ func (s *runtimeServer) themeSyncDue() bool {
 // The whole VFS is then scanned once; files the host already has are unchanged
 // and cheap to scan.
 //
-// Silo scans the parent of a reported path. This synthetic child targets
-// the entire library without creating a placeholder in the VFS.
+// Silo scans the parent of a reported path. One synthetic child per library
+// triggers both scans without creating placeholders in the VFS.
 func firstPoll(ctx context.Context, reconciler *vfs.Reconciler, repair bool) (*pluginv1.PollChangesResponse, error) {
 	_, tail, err := reconciler.Store().Changes(ctx, "")
 	if err != nil {
@@ -1325,7 +1365,9 @@ func firstPoll(ctx context.Context, reconciler *vfs.Reconciler, repair bool) (*p
 	// A recreated database may have no entries even though the VFS still
 	// contains links from its predecessor.
 	if repair || tail.Sequence > 0 {
-		response.SourcePaths = []string{filepath.Join(reconciler.Root(), "shokolo-rescan")}
+		for _, root := range []string{topology.SeriesRoot, topology.MoviesRoot} {
+			response.SourcePaths = append(response.SourcePaths, filepath.Join(reconciler.Root(), root, "shokolo-rescan"))
+		}
 	}
 	return response, nil
 }
@@ -1483,14 +1525,26 @@ func positiveID(value string) int {
 }
 
 func requestToken(providerIDs map[string]string, paths ...string) identity.Token {
+	var first identity.Token
 	for _, path := range paths {
-		if typed, _, ok := identity.ParseProviderID(path); ok {
-			return typed
+		t, _, ok := identity.ParseProviderID(path)
+		if !ok {
+			t = identity.Parse(path)
 		}
-		token := identity.Parse(path)
-		if token.Valid() {
-			return token
+		if t.IsMovie() {
+			return t
 		}
+		if !first.Valid() {
+			first = t
+		}
+		if first.SeriesID == 0 {
+			first.SeriesID = t.SeriesID
+		}
+	}
+	if first.Valid() {
+		first.MovieID = positiveID(providerIDs["shoko_movie"])
+		first.SeriesID = cmp.Or(first.SeriesID, positiveID(providerIDs["shoko_series"]))
+		return first
 	}
 	return identity.Token{
 		GroupID:      positiveID(providerIDs["shoko_group"]),
@@ -1515,7 +1569,7 @@ func groupYear(ctx context.Context, client *shoko.Client, group shoko.Group, cur
 	if err != nil {
 		return 0, err
 	}
-	return yearFromMembers(ctx, client, group, members, currentSeriesID)
+	return yearFromMembers(ctx, client, group, topology.SeasonSeries(members), currentSeriesID)
 }
 
 // yearFromMembers returns the main series' year, else the earliest member's,
@@ -1562,14 +1616,12 @@ func (s *runtimeServer) seasonMembers(ctx context.Context, client *shoko.Client,
 	s.mu.RLock()
 	engine, current := s.engine, s.client == client
 	s.mu.RUnlock()
-	if engine == nil || !current {
-		return members, nil
+	if engine != nil && current {
+		if built, ok := engine.GroupMembers(groupID); ok {
+			members = inBuiltOrder(members, built)
+		}
 	}
-	built, ok := engine.GroupMembers(groupID)
-	if !ok {
-		return members, nil
-	}
-	return inBuiltOrder(members, built), nil
+	return topology.SeasonSeries(members), nil
 }
 
 // inBuiltOrder returns the series of built, in that order, each with its data
@@ -1582,7 +1634,7 @@ func inBuiltOrder(current, built []shoko.Series) []shoko.Series {
 	}
 	ordered := make([]shoko.Series, 0, len(built))
 	for _, series := range built {
-		if fresh, ok := byID[series.IDs.ID]; ok {
+		if fresh, ok := byID[series.IDs.ID]; ok && topology.IsMovie(fresh) == topology.IsMovie(series) {
 			series = fresh
 		}
 		ordered = append(ordered, series)
@@ -1624,7 +1676,7 @@ func groupSeasons(group shoko.Group, members []shoko.Series, episodesBySeries ma
 	groupPoster := selectedPosterPath(group.Images)
 	for _, series := range layout.OrderedMembers {
 		season := layout.SeasonNumber(series.IDs.ID)
-		ids := identity.Token{GroupID: group.IDs.ID, SeriesID: series.IDs.ID, AniDBAnimeID: series.IDs.AniDB}.ProviderIDs()
+		ids := identity.Token{GroupID: group.IDs.ID, SeriesID: series.IDs.ID, AniDBAnimeID: series.AnimeID()}.ProviderIDs()
 		poster := selectedPosterPath(series.Images)
 		if poster == "" {
 			poster = groupPoster
@@ -1760,22 +1812,17 @@ func resolveShokoImagePath(barePath, baseURL string) string {
 }
 
 func seriesSearchResult(series shoko.Series, itemType string) *pluginv1.ProviderSearchResult {
-	if itemType == "" {
-		itemType = "series"
+	item := seriesMetadata(series, itemType)
+	return &pluginv1.ProviderSearchResult{
+		ProviderId:    item.ProviderId,
+		ProviderIds:   item.ProviderIds,
+		ItemType:      item.ItemType,
+		Title:         item.Title,
+		OriginalTitle: item.OriginalTitle,
+		Year:          item.Year,
+		Overview:      item.Overview,
+		ImageUrl:      item.PosterPath,
 	}
-	result := &pluginv1.ProviderSearchResult{
-		ProviderId:    identity.FormatProviderID("series", series.IDs.ID),
-		ItemType:      itemType,
-		Title:         series.Name,
-		OriginalTitle: series.Name,
-		Year:          int32(series.AniDB.AirYear()),
-		Overview:      sanitizeDescription(series.Description),
-		ProviderIds:   idsStruct(seriesIDs(series)),
-	}
-	if poster := selectImage(series.Images.Posters); poster != nil {
-		result.ImageUrl = imagePath(*poster)
-	}
-	return result
 }
 
 func groupSearchResult(group shoko.Group, itemType string, year int) *pluginv1.ProviderSearchResult {
@@ -1790,6 +1837,7 @@ func groupSearchResult(group shoko.Group, itemType string, year int) *pluginv1.P
 		Year:          int32(year),
 		Overview:      sanitizeDescription(group.Description),
 		ProviderIds:   idsStruct(groupIDs(group)),
+		ImageUrl:      selectedPosterPath(group.Images),
 	}
 }
 
@@ -1812,14 +1860,21 @@ func seriesMetadata(series shoko.Series, itemType string) *pluginv1.MetadataItem
 		itemType = "series"
 	}
 	item := &pluginv1.MetadataItem{
-		ProviderId:           identity.FormatProviderID("series", series.IDs.ID),
-		ItemType:             itemType,
-		Title:                series.Name,
-		OriginalTitle:        series.Name,
-		Year:                 int32(series.AniDB.AirYear()),
-		Overview:             sanitizeDescription(series.Description),
-		ProviderIds:          idsStruct(seriesIDs(series)),
-		TitleAliasesComplete: false,
+		ItemType:      itemType,
+		Title:         series.Name,
+		OriginalTitle: series.Name,
+		Year:          int32(series.AniDB.AirYear()),
+		Overview:      sanitizeDescription(series.Description),
+	}
+	if itemType == "movie" {
+		item.ProviderId = identity.FormatProviderID("movie", series.IDs.ID)
+		item.ProviderIds = idsStruct(movieIDs(series))
+		if series.AniDB != nil {
+			item.OriginalTitle = cmp.Or(series.AniDB.Title, series.Name)
+		}
+	} else {
+		item.ProviderId = identity.FormatProviderID("series", series.IDs.ID)
+		item.ProviderIds = idsStruct(seriesIDs(series))
 	}
 	applyArtwork(item, series.Images)
 	return item
@@ -1862,7 +1917,7 @@ func groupIDs(group shoko.Group) map[string]string {
 }
 
 func seriesIDs(series shoko.Series) map[string]string {
-	ids := identity.Token{SeriesID: series.IDs.ID, AniDBAnimeID: series.IDs.AniDB}.ProviderIDs()
+	ids := identity.Token{SeriesID: series.IDs.ID, AniDBAnimeID: series.AnimeID()}.ProviderIDs()
 	if len(series.IDs.TvDB) > 0 {
 		ids["tvdb"] = strconv.Itoa(series.IDs.TvDB[0])
 	}
@@ -1871,9 +1926,6 @@ func seriesIDs(series shoko.Series) map[string]string {
 	}
 	if len(series.IDs.TMDB.Show) > 0 {
 		ids["tmdb"] = strconv.Itoa(series.IDs.TMDB.Show[0])
-	}
-	if len(series.IDs.TMDB.Movie) > 0 && ids["tmdb"] == "" {
-		ids["tmdb"] = strconv.Itoa(series.IDs.TMDB.Movie[0])
 	}
 	return ids
 }

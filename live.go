@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -80,11 +79,11 @@ type liveUpdates struct {
 	applyFailures int
 }
 
-// showFolder is how a show is found in Silo: the VFS folder Silo has for it,
-// and titles to search the catalog for.
+// showFolder identifies a show or movie by its Silo type, VFS folder and search titles.
 type showFolder struct {
-	path   string
-	titles []string
+	itemType string
+	path     string
+	titles   []string
 }
 
 func logf(format string, args ...any) {
@@ -377,7 +376,7 @@ func regroupedShows(before, after vfsShows) []string {
 			// Another show took over the folder, and Silo keeps its show for it.
 			continue
 		}
-		if moved[marker] {
+		if moved[marker] && folder.itemType != "movie" {
 			retired = append(retired, marker)
 		}
 	}
@@ -491,7 +490,7 @@ func (l *liveUpdates) vfsBuilt(ctx context.Context) bool {
 	return err == nil && tail.Sequence > 0
 }
 
-// refreshChanged queues a Silo refresh of each show in the VFS that holds a
+// refreshChanged queues a Silo refresh of each VFS item that holds a
 // changed group, series or episode. Silo refreshes a show's seasons, episodes
 // and artwork with it.
 func (l *liveUpdates) refreshChanged(ctx context.Context, refresh live.Refresh) {
@@ -531,8 +530,8 @@ func (l *liveUpdates) queueRefreshes(shows vfsShows, markers []string) {
 	}
 }
 
-// vfsShows describes the shows in the VFS: the marker every file of a show
-// carries, by the series and groups in it, and each show's folder.
+// vfsShows maps each Shoko series and TV group to the marker and folder
+// of its Silo item. A franchise film has its own marker.
 type vfsShows struct {
 	bySeries      map[int]string
 	byGroup       map[int]string
@@ -566,18 +565,21 @@ func describeShows(root string, snapshot shoko.Snapshot, plan topology.Plan) vfs
 		}
 	}
 	for _, entry := range plan.Entries {
-		marker := identity.FormatMarkers(identity.Token{SeriesID: entry.ShokoSeriesID})
-		if entry.ShokoGroupID > 0 {
-			marker = identity.FormatMarkers(identity.Token{GroupID: entry.ShokoGroupID})
-			shows.byGroup[entry.ShokoGroupID] = marker
+		owner := entry.ItemToken()
+		marker := identity.FormatMarkers(owner)
+		itemType := "series"
+		if owner.IsMovie() {
+			itemType = "movie"
+		} else if owner.GroupID > 0 {
+			shows.byGroup[owner.GroupID] = marker
 		}
 		shows.bySeries[entry.ShokoSeriesID] = marker
 		if _, ok := shows.folders[marker]; ok {
 			continue
 		}
-		segment := strings.SplitN(filepath.ToSlash(entry.LogicalPath), "/", 2)[0]
+		segment := filepath.Base(entry.ItemDir)
 		titles := make([]string, 0, 3)
-		if group, ok := snapshot.Groups[entry.ShokoGroupID]; ok && group.Name != "" {
+		if group, ok := snapshot.Groups[owner.GroupID]; ok && group.Name != "" {
 			titles = append(titles, group.Name)
 		}
 		if series, ok := snapshot.Series[entry.ShokoSeriesID]; ok && series.Name != "" && !slices.Contains(titles, series.Name) {
@@ -586,7 +588,7 @@ func describeShows(root string, snapshot shoko.Snapshot, plan topology.Plan) vfs
 		if bare := yearSuffix.ReplaceAllString(segment, ""); !slices.Contains(titles, bare) {
 			titles = append(titles, bare)
 		}
-		shows.folders[marker] = showFolder{path: filepath.Join(root, segment), titles: titles}
+		shows.folders[marker] = showFolder{itemType: itemType, path: filepath.Join(root, entry.ItemDir), titles: titles}
 	}
 	return shows
 }
@@ -599,12 +601,12 @@ func (l *liveUpdates) refreshShow(ctx context.Context, marker string) {
 		contentID, err := l.showContentID(ctx, marker)
 		if err != nil {
 			if ctx.Err() == nil {
-				logf("shokolo: could not find the Silo show for %s: %v", marker, err)
+				logf("shokolo: could not find the Silo item for %s: %v", marker, err)
 			}
 			return
 		}
 		if contentID == "" {
-			// Silo has not scanned this show yet; its scan fetches metadata.
+			// Silo has not scanned this item yet, its scan fetches metadata.
 			return
 		}
 		found, err := l.admin.Refresh(ctx, contentID)
@@ -623,10 +625,10 @@ func (l *liveUpdates) refreshShow(ctx context.Context, marker string) {
 			return
 		}
 		if found {
-			logf("shokolo: asked Silo to refresh the show for %s", marker)
+			logf("shokolo: asked Silo to refresh the item for %s", marker)
 			return
 		}
-		// The show was rebuilt under a new ID; look it up again.
+		// The item was rebuilt under a new ID; look it up again.
 		l.mu.Lock()
 		delete(l.shows, marker)
 		l.mu.Unlock()
@@ -654,7 +656,7 @@ func (l *liveUpdates) showContentID(ctx context.Context, marker string) (string,
 		return contentID, nil
 	}
 	for _, libraryID := range libraries {
-		contentID, found, err := l.admin.ShowContentID(ctx, libraryID, marker)
+		contentID, found, err := l.admin.ContentID(ctx, libraryID, marker)
 		if err != nil {
 			return "", err
 		}
@@ -664,8 +666,8 @@ func (l *liveUpdates) showContentID(ctx context.Context, marker string) (string,
 		if folder.path == "" {
 			continue
 		}
-		// Shows an autoscan added are not among the library's roots.
-		contentID, found, err = l.admin.ShowByFolder(ctx, libraryID, folder.path, folder.titles)
+		// Items an autoscan added are not among the library's roots.
+		contentID, found, err = l.admin.ItemByFolder(ctx, libraryID, folder.itemType, folder.path, folder.titles)
 		if err != nil {
 			return "", err
 		}

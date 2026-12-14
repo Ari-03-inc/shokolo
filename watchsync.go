@@ -1,18 +1,21 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
-	"sort"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/Ari-03-inc/shokolo/internal/identity"
 	"github.com/Ari-03-inc/shokolo/internal/shoko"
 	"github.com/Ari-03-inc/shokolo/internal/silocatalog"
+	"github.com/Ari-03-inc/shokolo/internal/topology"
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -36,8 +39,8 @@ const (
 // episodes the Shoko user watched for Silo to import. Each profile connects
 // its own Shoko API key, so both act for that profile's Shoko user. Silo's
 // watch events name only the Silo item, so the plugin asks Silo, as that
-// profile, for the item's files and reads the Shoko episode from the VFS file
-// name.
+// profile, for the item's files and resolves their episodes using the VFS
+// markers and the committed plan.
 type watchSyncServer struct {
 	pluginv1.UnimplementedWatchSyncProviderServer
 
@@ -131,9 +134,9 @@ func (s *watchSyncServer) ApplyEvents(ctx context.Context, req *pluginv1.WatchSy
 	}
 	results := make([]*pluginv1.WatchSyncApplyResult, 0, len(req.GetEvents()))
 	// An exported history often holds several plays of one episode.
-	watched := make(map[int]bool)
+	batch := watchBatch{runtime: s.runtime, watched: make(map[int]bool)}
 	for _, event := range req.GetEvents() {
-		result := applyWatchEvent(ctx, silo, shokoClient, watched, event)
+		result := batch.applyWatchEvent(ctx, silo, shokoClient, event)
 		if fault := result.GetFault(); fault.GetCode() == pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL {
 			// A rejected key fails every event. Reporting it for the whole
 			// batch makes Silo keep the events and ask for a reconnect.
@@ -149,10 +152,8 @@ func (s *watchSyncServer) ApplyEvents(ctx context.Context, req *pluginv1.WatchSy
 // connection, so this one, off by default, keeps the import opt-in.
 const importWatchedSetting = "import_watched"
 
-// ListRemoteState lists the episodes the connection's Shoko user has watched,
-// for Silo to import, when the connection has importing turned on. Silo
-// matches each one to its episode by the TVDB, TMDB or IMDb episode ID the
-// plugin's metadata gave that episode, so episodes without one are skipped.
+// ListRemoteState imports watched movies and episodes when the profile opts in.
+// Silo matches external movie or episode IDs, skipping items without a link.
 // Every sync reads the whole list: Shoko cannot list only recent watches.
 func (s *watchSyncServer) ListRemoteState(ctx context.Context, req *pluginv1.WatchSyncListRemoteStateRequest) (*pluginv1.WatchSyncListRemoteStateResponse, error) {
 	auth := req.GetContext()
@@ -180,28 +181,101 @@ func (s *watchSyncServer) ListRemoteState(ctx context.Context, req *pluginv1.Wat
 		return &pluginv1.WatchSyncListRemoteStateResponse{Fault: shokoFault(err)}, nil
 	}
 	response := &pluginv1.WatchSyncListRemoteStateResponse{}
+	var snapshot shoko.Snapshot
+	if engine, err := s.runtime.engineState(); err == nil {
+		snapshot, _ = engine.SnapshotData(ctx)
+	}
+	// Snapshot maps are shared. Keep profile lookups (including misses)
+	// local so an unavailable series defaults to an episode for this page.
+	fetched := make(map[int]shoko.Series)
+	movies := make(map[string]*watchedMovie)
 	unlinked, undated := 0, 0
 	for _, episode := range episodes {
-		state, reason := remoteWatchedState(episode)
+		id := episode.IDs.ParentSeries
+		series, ok := snapshot.Series[id]
+		if !ok && id > 0 {
+			if series, ok = fetched[id]; !ok {
+				if current, err := client.Series(ctx, id); err == nil {
+					series = current
+				}
+				fetched[id] = series
+			}
+		}
+		state, reason := remoteWatchedState(episode, series)
 		switch reason {
 		case skipUnlinked:
 			unlinked++
 		case skipUndated:
 			undated++
-		default:
-			response.Items = append(response.Items, state)
 		}
+		if reason != notSkipped {
+			continue
+		}
+		if topology.IsMovie(series) {
+			movie := movies[state.ProviderItemKey]
+			if movie == nil {
+				movie = &watchedMovie{}
+				movies[state.ProviderItemKey] = movie
+				if total > size {
+					if err := movie.loadParts(ctx, client, series); err != nil {
+						return &pluginv1.WatchSyncListRemoteStateResponse{Fault: shokoFault(err)}, nil
+					}
+				}
+			}
+			movie.merge(episode.IDs.ID, state.Watched)
+			if movie.emitted || episode.IDs.ID != movie.firstID {
+				continue
+			}
+			movie.emitted = true
+			state.Watched = movie.watched
+		}
+		response.Items = append(response.Items, state)
 	}
 	if unlinked > 0 {
-		response.Warnings = append(response.Warnings, fmt.Sprintf("skipped %d watched Shoko episodes with no TVDB, TMDB or IMDb episode link, which Silo cannot match", unlinked))
+		response.Warnings = append(response.Warnings, fmt.Sprintf("skipped %d watched Shoko items with no matching external ID", unlinked))
 	}
 	if undated > 0 {
-		response.Warnings = append(response.Warnings, fmt.Sprintf("skipped %d watched Shoko episodes with no watched date", undated))
+		response.Warnings = append(response.Warnings, fmt.Sprintf("skipped %d watched Shoko items with no watched date", undated))
 	}
 	if len(episodes) > 0 && page*size < total {
 		response.NextPageToken = strconv.Itoa(page + 1)
 	}
 	return response, nil
+}
+
+// Only the page containing the lowest watched regular episode ID emits
+// the film. Its most recent play and highest count can come from different parts.
+type watchedMovie struct {
+	firstID int
+	watched *pluginv1.WatchSyncRemoteWatchedState
+	emitted bool
+}
+
+// Shoko can paginate a film's parts separately. Read all parts with the
+// connected profile's key because the crawl account has its own watch history.
+func (m *watchedMovie) loadParts(ctx context.Context, client *shoko.Client, series shoko.Series) error {
+	parts, err := client.Episodes(ctx, series.IDs.ID)
+	if err != nil {
+		return err
+	}
+	for _, part := range parts {
+		if row, reason := remoteWatchedState(part, series); reason == notSkipped {
+			m.merge(part.IDs.ID, row.Watched)
+		}
+	}
+	return nil
+}
+
+func (m *watchedMovie) merge(id int, next *pluginv1.WatchSyncRemoteWatchedState) {
+	if m.watched == nil {
+		m.firstID, m.watched = id, next
+		return
+	}
+	m.firstID = min(m.firstID, id)
+	m.watched.PlayCount = max(m.watched.PlayCount, next.PlayCount)
+	if next.LastWatchedAt.AsTime().After(m.watched.LastWatchedAt.AsTime()) {
+		m.watched.LastWatchedAt = next.LastWatchedAt
+	}
 }
 
 func requestsWatchedState(kinds []pluginv1.WatchSyncRemoteStateKind) bool {
@@ -222,18 +296,31 @@ const (
 	notSkipped skipReason = iota
 	skipUnlinked
 	skipUndated
+	skipMovieExtra
 )
 
-// remoteWatchedState describes a watched Shoko episode for Silo's import. Its
-// external IDs are the ones episodeIDs gives the episode's Silo item, so the
-// two match. The season and episode numbers are left out on purpose: Silo
-// would read them as numbers in the TVDB or TMDB show, which Shoko's are not.
-func remoteWatchedState(episode shoko.Episode) (*pluginv1.WatchSyncRemoteState, skipReason) {
-	ids := episodeIDs(episode)
+// Match only on external IDs. VFS episode numbers are local to Shoko groups.
+func remoteWatchedState(episode shoko.Episode, series shoko.Series) (*pluginv1.WatchSyncRemoteState, skipReason) {
+	mediaType := pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE
+	title := episodeTitle(episode)
+	key := identity.FormatProviderID("episode", episode.IDs.ID)
+	var ids map[string]string
+	if topology.IsMovie(series) {
+		// Watching an extra must never mark the feature watched.
+		if !topology.IsRegularEpisode(episode) {
+			return nil, skipMovieExtra
+		}
+		mediaType = pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE
+		key = identity.FormatProviderID("movie", cmp.Or(series.IDs.ID, episode.IDs.ParentSeries))
+		title = cmp.Or(series.Name, title)
+		ids = movieIDs(series)
+	} else {
+		ids = episodeIDs(episode)
+	}
 	external := map[string]string{}
-	for _, namespace := range []string{"tvdb", "tmdb", "imdb"} {
-		if id := ids[namespace]; id != "" {
-			external[namespace] = id
+	for _, ns := range []string{"tvdb", "tmdb", "imdb"} {
+		if ids[ns] != "" {
+			external[ns] = ids[ns]
 		}
 	}
 	if len(external) == 0 || episode.IDs.ID < 1 {
@@ -244,10 +331,10 @@ func remoteWatchedState(episode shoko.Episode) (*pluginv1.WatchSyncRemoteState, 
 		return nil, skipUndated
 	}
 	return &pluginv1.WatchSyncRemoteState{
-		ProviderItemKey: identity.FormatProviderID("episode", episode.IDs.ID),
+		ProviderItemKey: key,
 		Media: &pluginv1.WatchSyncMedia{
-			MediaType:   pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE,
-			Title:       episodeTitle(episode),
+			MediaType:   mediaType,
+			Title:       title,
 			ExternalIds: external,
 		},
 		Watched: &pluginv1.WatchSyncRemoteWatchedState{
@@ -257,13 +344,18 @@ func remoteWatchedState(episode shoko.Episode) (*pluginv1.WatchSyncRemoteState, 
 	}, notSkipped
 }
 
+type watchBatch struct {
+	runtime *runtimeServer
+	watched map[int]bool
+	movies  map[string]*topology.Entry
+}
+
 // applyWatchEvent marks the Shoko episodes behind a finished play watched.
 // Every other event is acknowledged without a change.
-func applyWatchEvent(
+func (b *watchBatch) applyWatchEvent(
 	ctx context.Context,
 	silo *silocatalog.Client,
 	shokoClient func() (*shoko.Client, *pluginv1.WatchSyncFault),
-	watched map[int]bool,
 	event *pluginv1.WatchSyncEvent,
 ) *pluginv1.WatchSyncApplyResult {
 	result := &pluginv1.WatchSyncApplyResult{
@@ -277,20 +369,19 @@ func applyWatchEvent(
 	}
 	switch event.GetOperation() {
 	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP:
-		return applyFinishedPlay(ctx, silo, shokoClient, watched, event, result)
+		return b.applyFinishedPlay(ctx, silo, shokoClient, event, result)
 	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_WATCHED:
-		return applyExportedPlay(ctx, silo, shokoClient, watched, event, result)
+		return b.applyExportedPlay(ctx, silo, shokoClient, event, result)
 	}
 	return result
 }
 
 // applyFinishedPlay marks the item's Shoko episodes watched when a play in
 // Silo finishes. Each finished play counts, so a rewatch is recorded too.
-func applyFinishedPlay(
+func (b *watchBatch) applyFinishedPlay(
 	ctx context.Context,
 	silo *silocatalog.Client,
 	shokoClient func() (*shoko.Client, *pluginv1.WatchSyncFault),
-	watched map[int]bool,
 	event *pluginv1.WatchSyncEvent,
 	result *pluginv1.WatchSyncApplyResult,
 ) *pluginv1.WatchSyncApplyResult {
@@ -308,23 +399,22 @@ func applyFinishedPlay(
 	if !found || (!event.GetCompleted() && !item.Played) {
 		return result
 	}
-	episodes := shokoEpisodeIDs(item.Files)
+	episodes := b.shokoEpisodeIDs(item.Files)
 	if len(episodes) == 0 {
 		// Not a Shokolo VFS item, such as a play from another library.
 		return result
 	}
-	return markEpisodes(ctx, shokoClient, watched, episodes, false, result)
+	return markEpisodes(ctx, shokoClient, b.watched, episodes, false, result)
 }
 
 // applyExportedPlay marks the item's Shoko episodes watched for a play in the
 // profile's Silo history, which Silo sends once per play when it exports the
 // history. Shoko cannot take the play's date and would record it as watched
 // now, so an episode Shoko already has watched keeps its own date.
-func applyExportedPlay(
+func (b *watchBatch) applyExportedPlay(
 	ctx context.Context,
 	silo *silocatalog.Client,
 	shokoClient func() (*shoko.Client, *pluginv1.WatchSyncFault),
-	watched map[int]bool,
 	event *pluginv1.WatchSyncEvent,
 	result *pluginv1.WatchSyncApplyResult,
 ) *pluginv1.WatchSyncApplyResult {
@@ -338,7 +428,7 @@ func applyExportedPlay(
 			SafeMessage: "the item is no longer in Silo",
 		})
 	}
-	episodes := shokoEpisodeIDs(item.Files)
+	episodes := b.shokoEpisodeIDs(item.Files)
 	if len(episodes) == 0 {
 		// Reported as not found rather than sent, so the sync's count of
 		// sent plays covers only the plays Shoko knows.
@@ -347,7 +437,7 @@ func applyExportedPlay(
 			SafeMessage: "the item is not from the Shokolo VFS",
 		})
 	}
-	return markEpisodes(ctx, shokoClient, watched, episodes, true, result)
+	return markEpisodes(ctx, shokoClient, b.watched, episodes, true, result)
 }
 
 // markEpisodes marks episodes watched in Shoko. watched remembers, for one
@@ -414,22 +504,54 @@ func episodeFault(episodeID int, err error, action string) *pluginv1.WatchSyncFa
 	return fault
 }
 
-func shokoEpisodeIDs(files []string) []int {
-	seen := map[int]struct{}{}
+// Silo can report just the first part, or only its basename. Index the
+// committed movie paths once per batch, on the first movie encountered.
+func (b *watchBatch) shokoEpisodeIDs(files []string) []int {
 	var ids []int
 	for _, file := range files {
 		name := file[strings.LastIndexAny(file, `/\`)+1:]
-		id := identity.Parse(name).EpisodeID
-		if id < 1 {
-			continue
+		token := identity.Parse(name)
+		if token.IsMovie() {
+			if b.movies == nil {
+				b.movies = moviePaths(b.runtime)
+			}
+			if entry, ok := b.movies[name]; ok && matchesVFSPath(file, entry.LogicalPath) {
+				ids = append(ids, entry.EpisodeIDs()...)
+				continue
+			}
 		}
-		if _, dup := seen[id]; !dup {
-			seen[id] = struct{}{}
-			ids = append(ids, id)
+		if token.EpisodeID > 0 {
+			ids = append(ids, token.EpisodeID)
 		}
 	}
-	sort.Ints(ids)
-	return ids
+	slices.Sort(ids)
+	return slices.Compact(ids)
+}
+
+func moviePaths(runtime *runtimeServer) map[string]*topology.Entry {
+	paths := make(map[string]*topology.Entry)
+	engine, err := runtime.engineState()
+	if err != nil {
+		return paths
+	}
+	view, err := engine.View()
+	if err != nil {
+		return paths
+	}
+	for i := range view.Plan.Entries {
+		entry := &view.Plan.Entries[i]
+		if entry.Kind == topology.KindMovie {
+			paths[filepath.Base(entry.LogicalPath)] = entry
+		}
+	}
+	return paths
+}
+
+// Silo may mount the VFS at a different root from the plugin.
+func matchesVFSPath(file, logical string) bool {
+	file = strings.ReplaceAll(file, `\`, "/")
+	logical = filepath.ToSlash(logical)
+	return file == filepath.Base(logical) || file == logical || strings.HasSuffix(file, "/"+logical)
 }
 
 // shokoClient returns a client for the plugin's Shoko server that acts as the

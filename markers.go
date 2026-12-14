@@ -142,10 +142,10 @@ func (s *markerServer) target(ctx context.Context, client *shoko.Client, req *pl
 				}
 			}
 		}
-		// TheIntroDB keys titles by TVDB and converts the other IDs itself.
+		// Movie metadata verifies TMDB movie IDs. A TVDB ID may refer to the show.
 		for _, candidate := range []struct{ param, id string }{
-			{"tvdb_id", numericID(series.GetTvdbId())},
 			{"tmdb_id", numericID(series.GetTmdbId())},
+			{"tvdb_id", numericID(series.GetTvdbId())},
 			{"imdb_id", imdbID(series.GetImdbId())},
 		} {
 			if candidate.id != "" {

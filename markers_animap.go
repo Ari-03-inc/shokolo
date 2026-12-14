@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"strconv"
 	"strings"
 	"time"
@@ -43,7 +44,8 @@ func (s *runtimeServer) animapReport() map[string]any {
 
 // findAniDBEpisodes finds the AniDB episodes of the file a request is for, in
 // the last committed VFS plan and the Shoko data behind it. The file is the
-// one whose size Silo sends; an episode is also matched on the season and
+// one whose size Silo sends, or a movie path when supplied in metadata.
+// Each part identifies its whole stack. A TV episode also matches the season and
 // number the VFS gives it, which is how Silo numbers a Shokolo VFS episode, and
 // a movie on its series being an AniDB movie. Without a size, an episode is
 // matched on its number and the TMDB or TVDB episode Shoko links it to, which
@@ -73,11 +75,16 @@ func aniDBEpisodesIn(view *reconcile.View, req *pluginv1.FetchMarkersRequest, mo
 	season, number := int(req.GetSeasonNumber()), int(req.GetEpisodeNumber())
 	tmdbEpisode := positiveID(numericID(req.GetEpisodeExternalIds().GetTmdbId()))
 	tvdbEpisode := positiveID(numericID(req.GetEpisodeExternalIds().GetTvdbId()))
-	if size <= 0 && (movie || (tmdbEpisode == 0 && tvdbEpisode == 0)) {
+	var path string
+	if movie {
+		metadata := stringMap(req.GetMetadata())
+		path = cmp.Or(metadata["_filepath"], metadata["file_path"])
+	}
+	if path == "" && size <= 0 && (movie || (tmdbEpisode == 0 && tvdbEpisode == 0)) {
 		return nil
 	}
 	var sized map[int]bool
-	if size > 0 {
+	if path == "" && size > 0 {
 		sized = make(map[int]bool)
 		for _, file := range view.Snapshot.Files {
 			if file.Size == size {
@@ -88,9 +95,13 @@ func aniDBEpisodesIn(view *reconcile.View, req *pluginv1.FetchMarkersRequest, mo
 			return nil
 		}
 	}
+	kind := topology.KindEpisode
+	if movie {
+		kind = topology.KindMovie
+	}
 	var found []anidbEpisode
 	for _, entry := range view.Plan.Entries {
-		if entry.Kind != topology.KindEpisode {
+		if entry.Kind != kind {
 			continue
 		}
 		if !movie && (entry.SeasonNumber != season || entry.EpisodeNumber != number) {
@@ -99,23 +110,25 @@ func aniDBEpisodesIn(view *reconcile.View, req *pluginv1.FetchMarkersRequest, mo
 		if sized != nil && !sized[entry.ShokoFileID] {
 			continue
 		}
+		if path != "" && !matchesVFSPath(path, entry.LogicalPath) {
+			continue
+		}
 		series, seriesKnown := view.Snapshot.Series[entry.ShokoSeriesID]
-		episode, episodeKnown := view.Snapshot.Episodes[entry.ShokoEpisodeID]
-		if sized == nil && (!episodeKnown || !linksEpisode(episode, tmdbEpisode, tvdbEpisode)) {
-			continue
-		}
-		if movie && (!seriesKnown || series.AniDB == nil || !strings.EqualFold(series.AniDB.Type, "movie")) {
-			continue
-		}
-		if !seriesKnown || !episodeKnown {
-			return nil
-		}
-		ref, ok := anidbEpisodeOf(series, episode)
-		if !ok {
-			return nil
-		}
-		if !containsEpisode(found, ref) {
-			found = append(found, ref)
+		for _, id := range entry.EpisodeIDs() {
+			episode, episodeKnown := view.Snapshot.Episodes[id]
+			if !movie && sized == nil && (!episodeKnown || !linksEpisode(episode, tmdbEpisode, tvdbEpisode)) {
+				continue
+			}
+			if !seriesKnown || !episodeKnown {
+				return nil
+			}
+			ref, ok := anidbEpisodeOf(series, episode)
+			if !ok {
+				return nil
+			}
+			if !containsEpisode(found, ref) {
+				found = append(found, ref)
+			}
 		}
 	}
 	return found
@@ -153,7 +166,7 @@ func anidbEpisodeOf(series shoko.Series, episode shoko.Episode) (anidbEpisode, b
 	if episode.AniDB == nil || episode.AniDB.EpisodeNumber < 1 {
 		return anidbEpisode{}, false
 	}
-	anime := series.IDs.AniDB
+	anime := series.AnimeID()
 	if anime < 1 {
 		anime = episode.AniDB.AnimeID
 	}
@@ -167,7 +180,7 @@ func anidbEpisodeOf(series shoko.Series, episode shoko.Episode) (anidbEpisode, b
 // animapKind reads Shoko's name for an AniDB episode type.
 func animapKind(value string) (animap.Kind, bool) {
 	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "episode", "normal":
+	case "episode", "normal", "regular":
 		return animap.Regular, true
 	case "special":
 		return animap.Special, true

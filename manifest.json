@@ -20,8 +20,8 @@
   "presentation": {
     "display_name": "Shokolo",
     "summary": "Builds a Shoko-backed virtual filesystem for Silo libraries.",
-    "description_markdown": "Works with Shoko Server 5.x and 6.x, stable or daily. Reads Shoko Server API v3, reconciles deterministic plugin-owned leaf symlinks, and publishes successful VFS changes for targeted Silo scans. It listens to Shoko's events, so new, moved and deleted files reach the VFS within seconds, and can ask Silo to refresh a show when its metadata or artwork changes in Shoko. It also provides a TheIntroDB marker provider that looks Shoko episodes up where animap places their AniDB episode on TheTVDB, or else by their linked TMDB episode, so online intro and credits markers match the episode instead of its place in the Shoko group. animap's mapping (ODbL 1.0) is downloaded from GitHub once a day. It deliberately does not expose remote streams. It changes Shoko data only for profiles that connect the Shokolo watch provider, which marks an episode watched in Shoko when the profile finishes playing it, and can export the profile's Silo watch history to Shoko. That provider can also import Shoko's watched episodes into Silo, which is off until a profile turns it on.",
-    "setup_markdown": "Configure a Shoko Server URL, API key, a fresh Silo-visible output root, and managed-folder path mappings, then use the connection test: it checks the URL, the API key, and every mapped folder. The plugin and Silo must share the same filesystem namespace. Use a dedicated local state directory and enable Shokolo metadata for the anime library. Run the Reconcile Shokolo VFS task to build the library: a crawl that outlasts the task keeps running in the background, and the task output reports its progress. Enable the Shokolo VFS autoscan source and set Silo's default autoscan poll interval to 30 to 60 seconds, which also bounds this source, so Silo scans changed paths soon after Shoko changes; the reconcile task then only needs to run every few hours or daily as a repair. To have Silo refresh shows whose metadata or artwork changes in Shoko, set the Silo server URL and a Silo administrator's API key for refreshes. To mark finished episodes watched in Shoko, each profile connects the Shokolo watch provider with its own Shoko API key (Shoko Web UI: Settings > API Keys) and a Silo API key for the same profile.",
+    "description_markdown": "Works with Shoko Server 5.x and 6.x, stable or daily. Reads Shoko Server API v3, reconciles deterministic plugin-owned leaf symlinks, and publishes successful VFS changes for targeted Silo scans. It listens to Shoko's events, so new, moved and deleted files reach the VFS within seconds, and can ask Silo to refresh a show or movie when its metadata or artwork changes in Shoko. It also provides a TheIntroDB marker provider that looks Shoko episodes up where animap places their AniDB episode on TheTVDB, or else by their linked TMDB episode, so online intro and credits markers match the episode instead of its place in the Shoko group. animap's mapping (ODbL 1.0) is downloaded from GitHub once a day. It deliberately does not expose remote streams. It changes Shoko data only for profiles that connect the Shokolo watch provider, which marks a movie or episode watched in Shoko when the profile finishes playing it, and can export the profile's Silo watch history to Shoko. That provider can also import Shoko's watched movies and episodes into Silo, which is off until a profile turns it on.",
+    "setup_markdown": "Configure a Shoko Server URL, API key, a fresh Silo-visible output root, and managed-folder path mappings, then use the connection test: it checks the URL, the API key, and every mapped folder. The plugin and Silo must share the same filesystem namespace. Use a dedicated local state directory. Set up a TV library under `Series/` and a Movies library under `Movies/` in the output root. Enable Shokolo metadata for both libraries. Run the Reconcile Shokolo VFS task to build the library: a crawl that outlasts the task keeps running in the background, and the task output reports its progress. Enable the Shokolo VFS autoscan source and set Silo's default autoscan poll interval to 30 to 60 seconds, which also bounds this source, so Silo scans changed paths soon after Shoko changes; the reconcile task then only needs to run every few hours or daily as a repair. To have Silo refresh shows and movies whose metadata or artwork changes in Shoko, set the Silo server URL and a Silo administrator's API key for refreshes. To mark finished movies and episodes watched in Shoko, each profile connects the Shokolo watch provider with its own Shoko API key (Shoko Web UI: Settings > API Keys) and a Silo API key for the same profile.",
     "homepage_url": "https://github.com/Ari-03-inc/shokolo",
     "source_url": "https://github.com/Ari-03-inc/shokolo",
     "support_url": "https://github.com/Ari-03-inc/shokolo/issues",
@@ -35,7 +35,7 @@
       "type": "metadata_provider.v1",
       "id": "shokolo",
       "display_name": "Shokolo",
-      "description": "Exact Shoko series and episode metadata for VFS paths.",
+      "description": "Exact Shoko movie, series and episode metadata for VFS paths.",
       "metadata": {
         "default_priority": {
           "movie": 1,
@@ -101,7 +101,7 @@
       "type": "watch_sync_provider.v1",
       "id": "shokolo",
       "display_name": "Shokolo",
-      "description": "Marks an episode watched in Shoko when you finish playing it in Silo, can export the episodes you watched in Silo to Shoko, and can import your Shoko watched episodes into Silo. Connect with your Shoko API key, from Settings > API Keys in Shoko's Web UI, and a Silo API key and profile: the plugin reads each finished item from Silo to find its Shoko episode.",
+      "description": "Marks movies and episodes watched in Shoko when you finish playing them in Silo. Supports watch history export and import. Connect with your Shoko API key, from Settings > API Keys in Shoko's Web UI, and a Silo API key and profile: the plugin reads each finished item from Silo to find its Shoko episode.",
       "watch_sync_provider": {
         "auth_methods": [
           "WATCH_SYNC_AUTH_METHOD_API_KEY"
@@ -122,8 +122,8 @@
         "connection_settings": [
           {
             "key": "import_watched",
-            "label": "Import watched episodes from Shoko",
-            "description": "Mark episodes watched in this profile that your Shoko user has watched. Silo matches them by the episode's TVDB, TMDB or IMDb link in Shoko, so episodes without one are skipped. Silo's own import switch must also be on.",
+            "label": "Import watched movies and episodes from Shoko",
+            "description": "Import your Shoko watch history into this profile. Silo matches movies by TMDB or IMDb, and episodes by TVDB, TMDB or IMDb. Items without a link are skipped. Silo's own import switch must also be on.",
             "type": "WATCH_SYNC_CONNECTION_SETTING_TYPE_BOOLEAN",
             "default_value": false
           }
@@ -352,7 +352,7 @@
           {
             "key": "silo_base_url",
             "label": "Silo server URL (for refreshes)",
-            "description": "Optional. With a Silo admin API key, the plugin asks Silo to refresh a show when its metadata or artwork changes in Shoko. Use the URL the plugin reaches Silo at, such as http://localhost:8080.",
+            "description": "Optional. With a Silo admin API key, the plugin asks Silo to refresh a show or movie when its metadata or artwork changes in Shoko. Use the URL the plugin reaches Silo at, such as http://localhost:8080.",
             "control": "ADMIN_FORM_CONTROL_TEXT",
             "placeholder": "http://localhost:8080"
           },

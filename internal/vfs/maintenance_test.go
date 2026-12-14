@@ -220,7 +220,7 @@ func TestStateCommitRollbackAndLinkRecovery(t *testing.T) {
 	if paths, _, err := r.PollChanges(ctx, initial); err != nil || len(paths) != 1 || len(manifestEntries(t, r)) != 1 {
 		t.Fatal(paths, err)
 	}
-	if files, err := os.ReadDir(root); err != nil || len(files) != 1 || files[0].Name() != "Show" {
+	if files, err := os.ReadDir(root); err != nil || len(files) != 3 || files[0].Name() != "Movies" || files[1].Name() != "Series" || files[2].Name() != "Show" {
 		t.Fatal(files, err)
 	}
 	for _, name := range []string{"state.db", "reconcile.lock"} {
@@ -244,5 +244,25 @@ func TestSeparateReconcilersLockBeforeCreatingVFS(t *testing.T) {
 	}
 	if _, err := os.Stat(root); !os.IsNotExist(err) {
 		t.Fatal(err)
+	}
+}
+
+func TestFullReconcileKeepsBothLibraryRootsAndPrunesNestedFolders(t *testing.T) {
+	r, root, _ := newMaintenanceReconciler(t)
+	if err := r.EnsureRoot(); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"Series/Old/Season 01/theme-music", "Movies/Old/trailers", "Movies/Old/featurettes", "Movies/Old/extras"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := r.Reconcile(t.Context(), topology.Plan{}, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, lib := range []string{"Series", "Movies"} {
+		if entries, err := os.ReadDir(filepath.Join(root, lib)); err != nil || len(entries) != 0 {
+			t.Fatal(lib, entries, err)
+		}
 	}
 }
