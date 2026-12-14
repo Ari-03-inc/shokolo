@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Ari-03-inc/shokolo/internal/reconcile"
@@ -122,6 +123,19 @@ func TestTranslate(t *testing.T) {
 	}
 	if _, ok := Translate("release:saved", nil); ok {
 		t.Fatal("Translate without arguments reported work")
+	}
+}
+
+func TestRefreshRetryDistinguishesNewImageEvents(t *testing.T) {
+	w := New(Config{}, nil)
+	w.requeue(Batch{Refresh: Refresh{Series: []int{7}}})
+	w.add(Batch{VFS: reconcile.Changes{Files: []int{9}}})
+	if !w.pending.RefreshRetried {
+		t.Fatal("unrelated file event revived artwork work")
+	}
+	w.add(Batch{Refresh: Refresh{Series: []int{7}}})
+	if w.pending.RefreshRetried {
+		t.Fatal("new image event treated as a retry")
 	}
 }
 
@@ -383,4 +397,89 @@ func (h *blockingHandler) Connected(ctx context.Context, _ bool) {
 func (h *blockingHandler) Apply(_ context.Context, batch Batch) Batch {
 	h.applied <- batch
 	return Batch{}
+}
+
+type shutdownHandler struct {
+	recordingHandler
+	started, exiting, release chan struct{}
+}
+
+func (h *shutdownHandler) Connected(ctx context.Context, reconnect bool) {
+	h.recordingHandler.Connected(ctx, reconnect)
+	if reconnect {
+		return
+	}
+	close(h.started)
+	<-ctx.Done()
+	close(h.exiting)
+	<-h.release
+}
+
+func TestWatcherJoinsCatchUpOnShutdown(t *testing.T) {
+	h := &shutdownHandler{started: make(chan struct{}), exiting: make(chan struct{}), release: make(chan struct{})}
+	stream := newFakeStream()
+	w := New(Config{Dial: func(context.Context, signalr.Config) (Stream, error) { return stream, nil }}, h)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { w.Run(ctx); close(done) }()
+	<-h.started
+	cancel()
+	<-h.exiting
+	select {
+	case <-done:
+		t.Fatal("watcher returned before callback")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(h.release)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("watcher did not exit")
+	}
+}
+
+type catchUpHandler struct {
+	recordingHandler
+	release chan struct{}
+}
+
+func (h *catchUpHandler) Connected(ctx context.Context, reconnect bool) {
+	h.recordingHandler.Connected(ctx, reconnect)
+	if !reconnect {
+		select {
+		case <-ctx.Done():
+		case <-h.release:
+		}
+	}
+}
+
+func TestWatcherCoalescesReconnectsDuringCatchUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		h := &catchUpHandler{release: make(chan struct{})}
+		var stream *fakeStream
+		attempts := 0
+		watcher := New(Config{Dial: func(context.Context, signalr.Config) (Stream, error) {
+			attempts++
+			stream = newFakeStream()
+			return stream, nil
+		}}, h)
+		go watcher.Run(ctx)
+		synctest.Wait()
+		for i := range 3 {
+			stream.fail <- errors.New("lost stream")
+			synctest.Wait()
+			time.Sleep(minBackoff << i)
+			synctest.Wait()
+		}
+		if attempts != 4 || !reflect.DeepEqual(h.connected, []bool{false}) {
+			t.Fatal(attempts, h.connected)
+		}
+		close(h.release)
+		synctest.Wait()
+		if !reflect.DeepEqual(h.connected, []bool{false, true}) {
+			t.Fatal(h.connected)
+		}
+	})
 }

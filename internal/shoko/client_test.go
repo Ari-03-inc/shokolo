@@ -623,3 +623,62 @@ func TestMissingAndHiddenSeriesLayoutMetadata(t *testing.T) {
 		})
 	}
 }
+
+func TestRejectEmptyResponsesAndProxyDenials(t *testing.T) {
+	for _, body := range []string{"", " \n", "null"} {
+		if _, _, err := decodePage[File]([]byte(body)); err == nil {
+			t.Errorf("accepted %q", body)
+		}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, body) }))
+		c, _ := NewClient(Config{BaseURL: server.URL, APIKey: "key"})
+		if _, err := c.Series(t.Context(), 1); err == nil {
+			t.Errorf("accepted series %q", body)
+		}
+		server.Close()
+	}
+	for _, detail := range []string{"<html>Forbidden</html>", "", "  <!DOCTYPE html>"} {
+		if IsHidden(&HTTPError{StatusCode: 403, Detail: detail}) {
+			t.Errorf("hidden: %q", detail)
+		}
+	}
+	if IsHidden(&HTTPError{StatusCode: 403, ContentType: "text/html; charset=utf-8", Detail: "Forbidden"}) {
+		t.Fatal("HTML denial")
+	}
+	if !IsHidden(&HTTPError{StatusCode: 403, ContentType: "application/problem+json", Detail: "restricted"}) {
+		t.Fatal("API denial")
+	}
+}
+
+func TestCappedEpisodePages(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"total":3,"list":[{"ids":{"id":%s}}]}`, r.URL.Query().Get("page"))
+	}))
+	defer server.Close()
+	c, _ := NewClient(Config{BaseURL: server.URL, APIKey: "key"})
+	for _, list := range []func(context.Context, int) ([]Episode, error){c.Episodes, c.MetadataEpisodes} {
+		eps, err := list(t.Context(), 7)
+		if err != nil || len(eps) != 3 || eps[2].IDs.ID != 3 {
+			t.Fatal(eps, err)
+		}
+	}
+}
+
+func TestRemoteImageOnlyAcceptsPublicHTTPS(t *testing.T) {
+	for _, url := range []string{"http://images.example.org/a", "https://localhost/a", "https://192.168.1.3/a", "https://[::1]/a", "https://u:p@images.example.org/a", "https://images.example.org/a"} {
+		data, err := json.Marshal(map[string]string{"RemoteURL": " " + url + " "})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var img Image
+		if err := json.Unmarshal(data, &img); err != nil {
+			t.Fatal(err)
+		}
+		want := ""
+		if url == "https://images.example.org/a" {
+			want = url
+		}
+		if img.RemoteURL != want {
+			t.Fatal(url, img.RemoteURL)
+		}
+	}
+}

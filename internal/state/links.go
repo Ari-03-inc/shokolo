@@ -139,3 +139,50 @@ func (tx *Tx) AppendChanges(paths []string, now time.Time, trimAbove int, keep t
 	}
 	return err
 }
+
+// ObserveCursor advances monotonically even when polls overlap.
+func (s *Store) ObserveCursor(ctx context.Context, sequence int64) error {
+	return s.Update(ctx, func(tx *Tx) error {
+		var prior int64
+		if found, err := tx.Get("autoscan_cursor", &prior); err != nil || found && prior >= sequence {
+			return err
+		}
+		return tx.Put("autoscan_cursor", sequence)
+	})
+}
+
+// DeferPruning records the tail of the removal batch in the same transaction
+// as its links. On a full reconcile it adds unacknowledged folders to keep.
+func (tx *Tx) DeferPruning(keep map[string]struct{}, full bool) error {
+	if len(keep) == 0 && !full {
+		return nil
+	}
+	var ack int64
+	established, err := tx.Get("autoscan_cursor", &ack)
+	if err != nil || !established {
+		return err
+	}
+	pending := make(map[string]int64)
+	if _, err := tx.Get("pending_prune", &pending); err != nil {
+		return err
+	}
+	if len(keep) > 0 {
+		var tail int64
+		if err := tx.sql.QueryRow("SELECT last_sequence FROM journal_meta WHERE id=1").Scan(&tail); err != nil {
+			return err
+		}
+		for dir := range keep {
+			pending[dir] = tail
+		}
+	}
+	if full {
+		for dir, seq := range pending {
+			if seq <= ack {
+				delete(pending, dir)
+			} else {
+				keep[dir] = struct{}{}
+			}
+		}
+	}
+	return tx.Put("pending_prune", pending)
+}

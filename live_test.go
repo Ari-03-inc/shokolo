@@ -37,10 +37,11 @@ type liveFixture struct {
 	runtime *runtimeServer
 	root    string
 
-	mu        sync.Mutex
-	refreshed []string
-	lookups   []string
-	posters   string
+	mu          sync.Mutex
+	refreshed   []string
+	failRefresh bool
+	lookups     []string
+	posters     string
 	// noRoots makes Silo list no roots, as for a show an autoscan added.
 	noRoots bool
 	// group is the Shoko group that holds series 7. Changing it regroups the
@@ -152,6 +153,10 @@ func newLiveFixture(t *testing.T) *liveFixture {
 			fmt.Fprint(w, `{}`)
 		case strings.HasSuffix(r.URL.Path, "/refresh-metadata"):
 			fixture.refreshed = append(fixture.refreshed, strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v2/admin/items/"), "/refresh-metadata"))
+			if fixture.failRefresh {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			w.WriteHeader(http.StatusAccepted)
 		default:
 			http.NotFound(w, r)
@@ -182,7 +187,7 @@ func newLiveFixture(t *testing.T) *liveFixture {
 		shows:      make(map[string]string),
 		folders:    make(map[string]showFolder),
 	}
-	fixture.updates.queue = newRefreshQueue(fixture.updates.refreshShow)
+	fixture.updates.queue = newRefreshQueue(reconciler.Store(), fixture.updates.refreshShow)
 	fixture.updates.queue.settle, fixture.updates.queue.maxWait = 0, 0
 	fixture.updates.queue.minInterval, fixture.updates.queue.spacing = 0, 0
 	ctx, cancel := context.WithCancel(context.Background())
@@ -522,4 +527,75 @@ func TestLiveFranchiseMovieRefresh(t *testing.T) {
 	if retired := regroupedShows(shows, after); len(retired) != 0 {
 		t.Fatal(retired)
 	}
+}
+
+func TestFailedApplyCarriesRefresh(t *testing.T) {
+	f := newLiveFixture(t)
+	f.updates.localArtwork = true
+	f.updates.status = &liveStatus{}
+	if _, err := f.updates.engine.Step(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	before, err := f.updates.reconciler.Store().Revision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	modifySnapshot(t, f.updates.reconciler, "UPDATE snapshot SET data='{'")
+	batch := live.Batch{VFS: reconcile.Changes{Series: []int{7}}, Refresh: live.Refresh{Series: []int{7}}}
+	for attempt := 1; attempt < maxApplyFailures; attempt++ {
+		if retry := f.updates.Apply(t.Context(), batch); !reflect.DeepEqual(retry, batch) || f.updates.queue.Pending() != 0 {
+			t.Fatal(attempt, retry)
+		}
+	}
+	retry := f.updates.Apply(t.Context(), batch)
+	waitForBackgroundCrawl(t, f.runtime)
+	if !reflect.DeepEqual(retry, live.Batch{Refresh: batch.Refresh}) {
+		t.Fatalf("expected only the refresh after giving up, got %+v", retry)
+	}
+	if after, err := f.updates.reconciler.Store().Revision(); err != nil || after == before {
+		t.Fatal("background crawl did not replace the snapshot", err)
+	}
+	retry.RefreshRetried = true // set by the watcher when requeuing
+	if next := f.updates.Apply(t.Context(), retry); !next.Empty() || f.updates.status.applies != maxApplyFailures {
+		t.Fatal("refresh retried VFS changes", next)
+	}
+	f.waitForRefreshes(t, 1)
+}
+
+func TestSiloRefreshRetries503(t *testing.T) {
+	f := newLiveFixture(t)
+	if _, err := f.updates.engine.Step(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.failRefresh = true
+	f.mu.Unlock()
+	f.updates.Apply(t.Context(), live.Batch{Refresh: live.Refresh{Series: []int{7}}})
+	f.waitForRefreshes(t, 1)
+	store := f.updates.reconciler.Store()
+	for deadline := time.Now().Add(2 * time.Second); ; {
+		rows, err := store.DueRefreshes(t.Context(), time.Now().Add(time.Hour), 1)
+		if err != nil || len(rows) != 1 {
+			t.Fatal(rows, err)
+		}
+		if rows[0].Attempts == 1 {
+			if rows[0].LastError == "" || time.Until(rows[0].NextAttempt) < 10*time.Second {
+				t.Fatal(rows)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("failure not recorded")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	f.mu.Lock()
+	f.failRefresh = false
+	f.mu.Unlock()
+	modifySnapshot(t, f.updates.reconciler, "UPDATE refresh_queue SET next_attempt=0")
+	select {
+	case f.updates.queue.wake <- struct{}{}:
+	default:
+	}
+	f.waitForRefreshes(t, 2)
 }

@@ -69,6 +69,8 @@ type runtimeServer struct {
 
 	crawlMu       sync.Mutex
 	crawlCancel   context.CancelFunc
+	crawlDone     chan struct{}
+	crawlForce    bool
 	crawlErr      error
 	verifiedUntil time.Time
 	// images holds the S3 copies of Shoko images in the S3 image mode.
@@ -227,7 +229,7 @@ func newConfiguredState(entries []*pluginv1.ConfigEntry) (configuredState, error
 		sourceRoots = append(sourceRoots, root)
 	}
 	sort.Strings(sourceRoots)
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: cfg.VFSRoot, StateDir: cfg.StateDir, AllowedSourceRoots: sourceRoots})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: cfg.VFSRoot, StateDir: cfg.StateDir, AllowedSourceRoots: sourceRoots, ThemeSync: cfg.ThemeSync, ThemeWriteBack: cfg.ThemeWriteBack})
 	if err != nil {
 		return configuredState{}, err
 	}
@@ -235,6 +237,8 @@ func newConfiguredState(entries []*pluginv1.ConfigEntry) (configuredState, error
 		Client:           client,
 		Reconciler:       reconciler,
 		ManagedFolderMap: cfg.ManagedFolderMap,
+		LocalArtwork:     cfg.ImageMode == config.ImageLocal,
+		RefreshMetadata:  cfg.SiloAPIKey != "",
 		IncludeTags:      cfg.IncludeTags,
 		ExcludeTags:      cfg.ExcludeTags,
 	})
@@ -272,36 +276,55 @@ const (
 // It does nothing if a crawl is already running, or if engine belongs to
 // settings that have since been replaced.
 func (s *runtimeServer) startBackgroundCrawl(engine *reconcile.Engine) {
+	s.continueCrawl(engine, false)
+}
+
+func (s *runtimeServer) continueCrawl(engine *reconcile.Engine, force bool) {
 	s.crawlMu.Lock()
 	defer s.crawlMu.Unlock()
-	if s.crawlCancel != nil {
-		return
-	}
 	s.mu.RLock()
 	current := s.engine == engine
 	s.mu.RUnlock()
 	if !current {
 		return
 	}
+	previous := s.crawlDone
+	if s.crawlCancel != nil {
+		if !force || s.crawlForce {
+			return
+		}
+		s.crawlCancel()
+	}
 	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
 	s.crawlCancel = cancel
+	s.crawlDone = done
+	s.crawlForce = force
 	s.crawlErr = nil
 	go func() {
-		err := runCrawlToCompletion(ctx, engine)
+		defer close(done)
+		// Let the canceled crawl finish checkpointing without holding up
+		// the scheduled task or the mutex used by its completion handler.
+		if previous != nil {
+			<-previous
+		}
+		err := runCrawlToCompletion(ctx, engine, force)
 		s.crawlMu.Lock()
 		defer s.crawlMu.Unlock()
-		// A canceled context means a reconfigure, and a newer engine owns the VFS.
+		// Reconfiguration or a forced replacement supersedes this worker.
 		if ctx.Err() == nil {
 			s.crawlCancel = nil
+			s.crawlDone = nil
+			s.crawlForce = false
 			s.crawlErr = err
 		}
 		cancel()
 	}()
 }
 
-func runCrawlToCompletion(ctx context.Context, engine *reconcile.Engine) error {
+func runCrawlToCompletion(ctx context.Context, engine *reconcile.Engine, force bool) error {
 	for {
-		outcome, err := engine.Step(ctx, backgroundStepBudget)
+		outcome, err := engine.StepWith(ctx, backgroundStepBudget, force)
 		if err != nil {
 			if ctx.Err() == nil {
 				fmt.Fprintf(os.Stderr, "shokolo: background crawl failed: %v\n", err)
@@ -322,7 +345,7 @@ func runCrawlToCompletion(ctx context.Context, engine *reconcile.Engine) error {
 
 func logReconcileFailures(result vfs.Result) {
 	for _, failure := range result.Failures {
-		fmt.Fprintf(os.Stderr, "shokolo: could not link %q: %s\n", failure.LogicalPath, failure.Reason)
+		fmt.Fprintf(os.Stderr, "shokolo: could not reconcile %q: %s\n", failure.LogicalPath, failure.Reason)
 	}
 	if result.Themes != nil {
 		logThemeFailures(*result.Themes)
@@ -341,6 +364,8 @@ func (s *runtimeServer) cancelBackgroundCrawl() {
 	if s.crawlCancel != nil {
 		s.crawlCancel()
 		s.crawlCancel = nil
+		s.crawlDone = nil
+		s.crawlForce = false
 	}
 	s.crawlErr = nil
 }
@@ -887,6 +912,19 @@ func (s *runtimeServer) imageURL(ctx context.Context, cfg config.Connection, bar
 	if !ok {
 		return ""
 	}
+	if cfg.ImageMode == config.ImageLocal {
+		// Never send a private Shoko URL to Silo in local mode. Silo applies
+		// its own network policy to optional public fallbacks.
+		engine, err := s.engineState()
+		if err != nil {
+			return ""
+		}
+		view, err := engine.View()
+		if err != nil {
+			return ""
+		}
+		return view.RemoteImageURL(imageID)
+	}
 	if cfg.ImageMode == config.ImageS3 {
 		s.mu.RLock()
 		images := s.images
@@ -990,14 +1028,11 @@ func (s *scheduledTaskServer) Run(ctx context.Context, req *pluginv1.RunSchedule
 		}
 		return &pluginv1.RunScheduledTaskResponse{Output: output}, nil
 	}
-	dryRun := false
-	if req.GetInput() != nil {
-		if value, ok := req.GetInput().AsMap()["dry_run"].(bool); ok {
-			dryRun = value
-		}
-	}
+	input := req.GetInput().AsMap()
+	dryRun, _ := input["dry_run"].(bool)
+	force, _ := input["force_mass_delete"].(bool)
 	if !dryRun {
-		if err := s.runtime.takeBackgroundCrawlError(); err != nil {
+		if err := s.runtime.takeBackgroundCrawlError(); err != nil && !(force && errors.Is(err, vfs.ErrMassDeletionBlocked)) {
 			return nil, err
 		}
 	}
@@ -1030,7 +1065,7 @@ func (s *scheduledTaskServer) Run(ctx context.Context, req *pluginv1.RunSchedule
 			if budget == 0 {
 				budget = scheduledStepBudget
 			}
-			outcome, err = engine.Step(ctx, budget)
+			outcome, err = engine.StepWith(ctx, budget, force)
 			if err != nil {
 				return nil, err
 			}
@@ -1042,7 +1077,7 @@ func (s *scheduledTaskServer) Run(ctx context.Context, req *pluginv1.RunSchedule
 		if complete {
 			logReconcileFailures(result)
 		} else {
-			s.runtime.startBackgroundCrawl(engine)
+			s.runtime.continueCrawl(engine, force)
 		}
 	}
 	output, err := taskOutput(dryRun, complete, phase, filesFetched, seriesFetched, episodesFetched, plan, result)
@@ -1229,7 +1264,7 @@ func (s *scanSourceServer) PollChanges(ctx context.Context, req *pluginv1.PollCh
 	// the media folders without waiting for the next reconcile. It runs after
 	// the poll answers, and checks only VFS folders that changed; the paths it
 	// changes are reported by a later poll.
-	if s.runtime.themeSyncDue() {
+	if reconciler.ThemeSyncEnabled() && s.runtime.themeSyncDue() {
 		s.runtime.startThemeSync(reconciler)
 	}
 	if marker == "" {
@@ -1297,6 +1332,9 @@ func (s *runtimeServer) themeSyncDue() bool {
 func firstPoll(ctx context.Context, reconciler *vfs.Reconciler, repair bool) (*pluginv1.PollChangesResponse, error) {
 	_, tail, err := reconciler.Store().Changes(ctx, "")
 	if err != nil {
+		return nil, err
+	}
+	if err := reconciler.Store().ObserveCursor(ctx, tail.Sequence); err != nil {
 		return nil, err
 	}
 	response := &pluginv1.PollChangesResponse{NextMarker: tail.String()}
@@ -1394,7 +1432,7 @@ func runBootstrap(args []string) error {
 		sourceRoots = append(sourceRoots, root)
 	}
 	sort.Strings(sourceRoots)
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: cfg.VFSRoot, StateDir: cfg.StateDir, AllowedSourceRoots: sourceRoots})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: cfg.VFSRoot, StateDir: cfg.StateDir, AllowedSourceRoots: sourceRoots, ThemeSync: cfg.ThemeSync, ThemeWriteBack: cfg.ThemeWriteBack})
 	if err != nil {
 		return err
 	}
@@ -1403,6 +1441,8 @@ func runBootstrap(args []string) error {
 		Client:           client,
 		Reconciler:       reconciler,
 		ManagedFolderMap: cfg.ManagedFolderMap,
+		LocalArtwork:     cfg.ImageMode == config.ImageLocal,
+		RefreshMetadata:  cfg.SiloAPIKey != "",
 		IncludeTags:      cfg.IncludeTags,
 		ExcludeTags:      cfg.ExcludeTags,
 	})

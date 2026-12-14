@@ -10,6 +10,10 @@ package shoko
 
 import (
 	"encoding/json"
+	"fmt"
+	"net"
+	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -242,6 +246,7 @@ func (m *AnimeMetadata) AirYear() int {
 }
 
 type Image struct {
+	RemoteURL    string  `json:"remoteURL,omitempty"`
 	ID           int     `json:"id"`
 	UID          string  `json:"uid"`
 	Type         string  `json:"type"`
@@ -276,7 +281,35 @@ func (i *Image) UnmarshalJSON(data []byte) error {
 	} else {
 		i.Available = decoded.RelativeFilepath != nil
 	}
+	if i.RemoteURL != "" {
+		u, err := url.Parse(strings.TrimSpace(i.RemoteURL))
+		if err != nil || u.Scheme != "https" || u.User != nil || u.Hostname() == "" || strings.EqualFold(u.Hostname(), "localhost") {
+			i.RemoteURL = ""
+		} else if ip := net.ParseIP(u.Hostname()); ip != nil && (!ip.IsGlobalUnicast() || ip.IsPrivate()) {
+			i.RemoteURL = ""
+		} else {
+			i.RemoteURL = u.String()
+		}
+	}
 	return nil
+}
+
+var stableImageID = regexp.MustCompile("^[A-Za-z]+/[A-Za-z]+/[1-9][0-9]*$")
+var opaqueImageID = regexp.MustCompile("^[A-Za-z0-9_-]+$")
+
+// ImageID accepts v6 opaque identifiers and the v5 Source/Type/ID route.
+func (i Image) ImageID() string {
+	if i.UID != "" {
+		if opaqueImageID.MatchString(i.UID) {
+			return i.UID
+		}
+		return ""
+	}
+	path := fmt.Sprintf("%s/%s/%d", i.Source, i.Type, i.ID)
+	if stableImageID.MatchString(path) {
+		return path
+	}
+	return ""
 }
 
 type Images struct {

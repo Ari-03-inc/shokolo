@@ -3,6 +3,7 @@ package vfs
 import (
 	"context"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,12 +26,21 @@ func (r *Reconciler) PollChanges(ctx context.Context, marker string) ([]string, 
 			return nil, "", ErrOutsideRoot
 		}
 	}
+	// Only the incoming cursor acknowledges a previously delivered batch.
+	ack := tail.Sequence
+	if marker = strings.TrimSpace(marker); marker != "" {
+		_, seq, _ := strings.Cut(marker, ":")
+		ack, _ = strconv.ParseInt(seq, 10, 64) // validated by Changes
+	}
+	if err := r.store.ObserveCursor(ctx, ack); err != nil {
+		return nil, "", err
+	}
 	return uniquePaths(paths), tail.String(), nil
 }
 
 func (r *Reconciler) CurrentMarker(ctx context.Context) (string, error) {
-	_, marker, err := r.PollChanges(ctx, "")
-	return marker, err
+	_, marker, err := r.store.Changes(ctx, "")
+	return marker.String(), err
 }
 
 func appendJournal(tx *state.Tx, paths []string) error {

@@ -29,6 +29,9 @@ type Batch struct {
 	Recrawl bool
 	// Refresh is what Silo should refresh the metadata or artwork of.
 	Refresh Refresh
+	// RefreshRetried means all refreshes came back from Apply without VFS
+	// work. Retrying them must not recreate the VFS work it already handled.
+	RefreshRetried bool
 }
 
 // Refresh names the Shoko entries whose Silo shows need refreshing.
@@ -52,6 +55,9 @@ func (b Batch) Empty() bool {
 func (b *Batch) Merge(other Batch) {
 	b.VFS.Merge(other.VFS)
 	b.Recrawl = b.Recrawl || other.Recrawl
+	if !other.Refresh.Empty() {
+		b.RefreshRetried = other.RefreshRetried && (b.Refresh.Empty() || b.RefreshRetried)
+	}
 	b.Refresh.Series = appendAll(b.Refresh.Series, other.Refresh.Series...)
 	b.Refresh.Episodes = appendAll(b.Refresh.Episodes, other.Refresh.Episodes...)
 	b.Refresh.Groups = appendAll(b.Refresh.Groups, other.Refresh.Groups...)

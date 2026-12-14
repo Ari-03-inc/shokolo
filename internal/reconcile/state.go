@@ -17,6 +17,7 @@ const (
 	maxStateBytes = 256 << 20
 )
 
+var errInvalidCheckpoint = errors.New("reconcile: invalid crawl checkpoint")
 var errStaleState = errors.New("reconcile: stale crawl state")
 
 type phase string
@@ -24,6 +25,7 @@ type phase string
 const (
 	phaseFolders  phase = "folders"
 	phaseFiles    phase = "files"
+	phaseConfirm  phase = "confirm"
 	phaseSeries   phase = "series"
 	phaseGroups   phase = "groups"
 	phaseEpisodes phase = "episodes"
@@ -35,19 +37,22 @@ const (
 // stopped between any two API calls, the next invocation can resume without
 // asking Shoko to repeat pages that were already committed here.
 type crawlState struct {
-	revision        string
-	SeriesOrderings map[int]shoko.SeriesOrdering `json:"series_orderings"`
-	SeriesTags      map[int][]shoko.Tag          `json:"series_tags"`
-	LayoutIndex     int                          `json:"layout_index"`
-	LayoutIDs       []int                        `json:"layout_ids"`
-	hashes          map[state.Record][32]byte
-	Version         int                         `json:"version"`
-	Fingerprint     string                      `json:"fingerprint"`
-	Phase           phase                       `json:"phase"`
-	FolderIDs       []int                       `json:"folder_ids"`
-	FolderIndex     int                         `json:"folder_index"`
-	ManagedFolders  map[int]shoko.ManagedFolder `json:"managed_folders"`
-	NextFilePage    map[int]int                 `json:"next_file_page"`
+	revision          string
+	ConsecutiveErrors int
+	Unlisted          []int
+	fileIndex         map[int]int
+	SeriesOrderings   map[int]shoko.SeriesOrdering `json:"series_orderings"`
+	SeriesTags        map[int][]shoko.Tag          `json:"series_tags"`
+	LayoutIndex       int                          `json:"layout_index"`
+	LayoutIDs         []int                        `json:"layout_ids"`
+	hashes            map[state.Record][32]byte
+	Version           int                         `json:"version"`
+	Fingerprint       string                      `json:"fingerprint"`
+	Phase             phase                       `json:"phase"`
+	FolderIDs         []int                       `json:"folder_ids"`
+	FolderIndex       int                         `json:"folder_index"`
+	ManagedFolders    map[int]shoko.ManagedFolder `json:"managed_folders"`
+	NextFilePage      map[int]int                 `json:"next_file_page"`
 	// FolderFiles counts the files read from each folder so far.
 	FolderFiles map[int]int           `json:"folder_files,omitempty"`
 	Files       []shoko.File          `json:"files"`
@@ -72,7 +77,7 @@ func loadState(store *state.Store) (*crawlState, error) {
 	}
 	var c crawlState
 	if err := json.Unmarshal(data, &c); err != nil {
-		return nil, fmt.Errorf("reconcile: decode checkpoint: %w", err)
+		return nil, fmt.Errorf("%w: %v", errInvalidCheckpoint, err)
 	}
 	if c.Version != stateVersion {
 		return nil, errStaleState
@@ -81,7 +86,7 @@ func loadState(store *state.Store) (*crawlState, error) {
 		c.SeriesDone == nil || c.Series == nil || c.GroupDone == nil || c.Groups == nil || c.GroupSeries == nil ||
 		c.EpisodeDone == nil || c.Episodes == nil || c.SeriesOrderings == nil || c.SeriesTags == nil ||
 		c.LayoutIndex < 0 || c.LayoutIndex > len(c.LayoutIDs) {
-		return nil, errors.New("reconcile: incomplete crawl checkpoint")
+		return nil, errInvalidCheckpoint
 	}
 	return &c, nil
 }

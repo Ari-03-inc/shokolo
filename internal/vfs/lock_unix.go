@@ -11,11 +11,11 @@ import (
 	"time"
 )
 
-func (r *Reconciler) acquireLock(ctx context.Context) (func(), error) {
+func acquireLock(ctx context.Context, lockPath string) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	file, err := os.OpenFile(r.lockPath, os.O_RDWR|os.O_CREATE, 0o600)
+	file, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("vfs: open lock: %w", err)
 	}

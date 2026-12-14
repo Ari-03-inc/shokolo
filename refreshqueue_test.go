@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"github.com/Ari-03-inc/shokolo/internal/state"
 	"reflect"
 	"sync"
 	"testing"
@@ -15,12 +16,13 @@ type refreshLog struct {
 	done  chan string
 }
 
-func (r *refreshLog) refresh(_ context.Context, key string) {
+func (r *refreshLog) refresh(_ context.Context, key string) error {
 	r.mu.Lock()
 	r.keys = append(r.keys, key)
 	r.times = append(r.times, time.Now())
 	r.mu.Unlock()
 	r.done <- key
+	return nil
 }
 
 func (r *refreshLog) wait(t *testing.T, within time.Duration) string {
@@ -46,7 +48,12 @@ func (r *refreshLog) none(t *testing.T, within time.Duration) {
 func startQueue(t *testing.T, configure func(*refreshQueue)) (*refreshQueue, *refreshLog) {
 	t.Helper()
 	log := &refreshLog{done: make(chan string, 16)}
-	queue := newRefreshQueue(log.refresh)
+	store, err := state.Open(t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	queue := newRefreshQueue(store, log.refresh)
 	queue.spacing = 0
 	configure(queue)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -122,6 +129,10 @@ func TestRefreshQueueDefersAChangeDuringTheCooldown(t *testing.T) {
 	if gap := log.times[1].Sub(log.times[0]); gap < 400*time.Millisecond {
 		t.Fatalf("second refresh came %s after the first, inside the cooldown", gap)
 	}
+	// The callback signals before its acknowledgement commits to SQLite.
+	for deadline := time.Now().Add(time.Second); queue.Pending() != 0 && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
 	if queue.Pending() != 0 {
 		t.Fatalf("pending after both refreshes = %d", queue.Pending())
 	}
@@ -144,5 +155,34 @@ func TestRefreshQueueSpacesRefreshes(t *testing.T) {
 		if gap := log.times[i].Sub(log.times[i-1]); gap < 90*time.Millisecond {
 			t.Fatalf("refreshes %d and %d came %s apart", i-1, i, gap)
 		}
+	}
+}
+
+func TestRefreshSurvivesRestartAndNewerEvent(t *testing.T) {
+	dir, root := t.TempDir(), t.TempDir()
+	db, err := state.Open(dir, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue := newRefreshQueue(db, nil)
+	queue.settle = 0
+	if err := queue.Add("A"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = state.Open(dir, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	queue = newRefreshQueue(db, func(_ context.Context, key string) error { return queue.Add(key) })
+	rows, err := db.DueRefreshes(t.Context(), time.Now(), 1)
+	if err != nil || len(rows) != 1 || rows[0].Key != "A" {
+		t.Fatal(rows, err)
+	}
+	if err := queue.dispatch(t.Context(), rows[0]); err != nil || queue.Pending() != 1 {
+		t.Fatal("lost newer event", err)
 	}
 }

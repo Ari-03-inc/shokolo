@@ -193,3 +193,16 @@ func TestMetadataPreferences(t *testing.T) {
 		t.Fatal("configuration did not round trip", err)
 	}
 }
+
+func TestLocalImagesAndThemeDefaults(t *testing.T) {
+	raw := map[string]any{"base_url": "http://shoko", "api_key": "secret", "managed_folder_map": `{"1":"/media"}`, "vfs_root": "/vfs", "image_mode": "local"}
+	cfg, err := decodeRaw(raw)
+	if err != nil || cfg.ImageMode != ImageLocal || cfg.ThemeSync || cfg.ThemeWriteBack {
+		t.Fatal(err)
+	}
+	raw["theme_sync"], raw["theme_write_back"] = true, true
+	cfg, err = decodeRaw(raw)
+	if err != nil || !cfg.ThemeSync || !cfg.ThemeWriteBack {
+		t.Fatal(err)
+	}
+}

@@ -22,10 +22,11 @@ import (
 )
 
 var (
-	ErrUnsafeRoot   = errors.New("vfs: unsafe output root")
-	ErrOutsideRoot  = errors.New("vfs: path outside configured root")
-	ErrNotOwned     = errors.New("vfs: path is not owned by this manifest")
-	ErrPathConflict = errors.New("vfs: logical path conflicts with an existing entry")
+	ErrMassDeletionBlocked = errors.New("vfs: mass deletion blocked")
+	ErrUnsafeRoot          = errors.New("vfs: unsafe output root")
+	ErrOutsideRoot         = errors.New("vfs: path outside configured root")
+	ErrNotOwned            = errors.New("vfs: path is not owned by this manifest")
+	ErrPathConflict        = errors.New("vfs: logical path conflicts with an existing entry")
 )
 
 // ReasonMoved is the reason on both actions of a link whose path changed: the
@@ -37,9 +38,10 @@ const ReasonMoved = "logical path changed in Shoko snapshot"
 const staleKeyPrefix = "stale:"
 
 type Config struct {
-	Root               string
-	StateDir           string
-	AllowedSourceRoots []string
+	Root                      string
+	StateDir                  string
+	AllowedSourceRoots        []string
+	ThemeSync, ThemeWriteBack bool
 }
 
 type ManifestItem = state.Link
@@ -51,8 +53,7 @@ type Action struct {
 	Reason      string `json:"reason,omitempty"`
 }
 
-// Failure is one link the reconcile could not create or remove. Other links are
-// unaffected, and the link is retried by the next reconcile.
+// Failure reports an individual link, artwork or theme operation to retry.
 type Failure struct {
 	LogicalPath string `json:"logical_path"`
 	TargetPath  string `json:"target_path,omitempty"`
@@ -69,6 +70,7 @@ type Result struct {
 
 type Reconciler struct {
 	exclusive chan struct{}
+	themes    chan struct{}
 	config    Config
 	store     *state.Store
 	lockPath  string
@@ -79,6 +81,8 @@ func (r *Reconciler) Store() *state.Store { return r.store }
 func (r *Reconciler) Close() error {
 	r.exclusive <- struct{}{}
 	defer func() { <-r.exclusive }()
+	r.themes <- struct{}{}
+	defer func() { <-r.themes }()
 	return r.store.Close()
 }
 func (r *Reconciler) EnsureRoot() error { return r.ensureRoot(true) }
@@ -115,10 +119,20 @@ func NewReconciler(cfg Config) (*Reconciler, error) {
 	if err != nil {
 		return nil, fmt.Errorf("vfs: resolve state_dir: %w", err)
 	}
-	for _, media := range append(roots, root) {
+	resolvedRoot, err := resolveExistingParents(root)
+	if err != nil {
+		return nil, fmt.Errorf("vfs: resolve output root: %w", err)
+	}
+	if overlaps(dir, root) || overlaps(resolvedDir, resolvedRoot) {
+		return nil, fmt.Errorf("vfs: state_dir overlaps media or VFS root %q", root)
+	}
+	for _, media := range roots {
 		resolved, err := resolveExistingParents(media)
 		if err != nil {
 			return nil, fmt.Errorf("vfs: resolve root %q: %w", media, err)
+		}
+		if overlaps(resolvedRoot, resolved) {
+			return nil, fmt.Errorf("vfs: output root %q resolves inside or overlaps source root %q", root, media)
 		}
 		if overlaps(dir, media) || overlaps(resolvedDir, resolved) {
 			return nil, fmt.Errorf("vfs: state_dir overlaps media or VFS root %q", media)
@@ -130,7 +144,8 @@ func NewReconciler(cfg Config) (*Reconciler, error) {
 	}
 	return &Reconciler{
 		exclusive: make(chan struct{}, 1),
-		config:    Config{Root: root, StateDir: dir, AllowedSourceRoots: roots},
+		themes:    make(chan struct{}, 1),
+		config:    Config{Root: root, StateDir: dir, AllowedSourceRoots: roots, ThemeSync: cfg.ThemeSync, ThemeWriteBack: cfg.ThemeWriteBack},
 		store:     store,
 		lockPath:  filepath.Join(dir, "reconcile.lock"),
 	}, nil
@@ -159,7 +174,7 @@ func (r *Reconciler) WithExclusive(ctx context.Context, fn func(*Reconciler) err
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	unlock, err := r.acquireLock(ctx)
+	unlock, err := acquireLock(ctx, r.lockPath)
 	if err != nil {
 		return err
 	}
@@ -174,7 +189,9 @@ type ReconcileOptions struct {
 	// links on disk are not read. On a media share where every file lookup
 	// costs milliseconds, checking every link makes a small change take
 	// minutes. A full reconcile, without this option, still checks them all.
-	TrustUnchanged bool
+	TrustUnchanged  bool
+	ForceMassDelete bool
+	Artwork         *Artwork
 	// Commit persists the plan’s snapshot and related state in the same transaction as link ownership and Autoscan changes.
 	Commit func(*state.Tx) error
 }
@@ -204,6 +221,25 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 		return Result{}, err
 	}
 	result := Result{DryRun: dryRun, Actions: make([]Action, 0), Failures: failures}
+	// Retain failed bindings verbatim, without trying to recreate a link to an
+	// unvalidated target or releasing its path to another stable key.
+	retained := make(map[string]bool)
+	if len(failures) > 0 {
+		for _, entry := range plan.Entries {
+			if _, valid := desired[entry.StableKey]; valid {
+				continue
+			}
+			if old, ok := previous[entry.StableKey]; ok {
+				desired[entry.StableKey] = old
+				retained[entry.StableKey] = true
+			}
+		}
+	}
+	if !dryRun && !options.ForceMassDelete {
+		if err := r.checkDeletions(previous, desired); err != nil {
+			return result, err
+		}
+	}
 	for key, old := range previous {
 		item, keep := desired[key]
 		if keep && item.LogicalPath == old.LogicalPath {
@@ -222,7 +258,7 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 	}
 	for key, item := range desired {
 		old, existed := previous[key]
-		if existed && old.LogicalPath == item.LogicalPath && old.TargetPath == item.TargetPath && (options.TrustUnchanged || r.linkMatches(item.LogicalPath, item.TargetPath)) {
+		if retained[key] || existed && old.LogicalPath == item.LogicalPath && old.TargetPath == item.TargetPath && (options.TrustUnchanged || r.linkMatches(item.LogicalPath, item.TargetPath)) {
 			result.Actions = append(result.Actions, Action{Kind: "unchanged", LogicalPath: item.LogicalPath, TargetPath: item.TargetPath})
 			continue
 		}
@@ -245,7 +281,9 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 		return result, nil
 	}
 
-	if len(desired) == 0 && len(failures) > 0 {
+	// Retained keys are not evidence of a healthy source. If every target
+	// failed validation, do not remove the other links in the manifest.
+	if len(desired) == len(retained) && len(failures) > 0 && (len(retained) == 0 || len(retained) < len(previous)) {
 		return result, fmt.Errorf("vfs: no links could be written, first error: %s", failures[0].Reason)
 	}
 
@@ -264,9 +302,6 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 		if keep && item.LogicalPath == old.LogicalPath {
 			continue
 		}
-		if linkPath, err := r.logicalPath(old.LogicalPath); err == nil {
-			emptied[filepath.Dir(linkPath)] = struct{}{}
-		}
 		if err := r.removeOwned(old); err != nil {
 			fail(old, err)
 			if !keep {
@@ -276,6 +311,8 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 				// one is kept under a key of its own.
 				entries[staleKeyPrefix+old.LogicalPath] = old
 			}
+		} else if linkPath, err := r.logicalPath(old.LogicalPath); err == nil {
+			emptied[filepath.Dir(linkPath)] = struct{}{}
 		}
 	}
 	dirs := make(verifiedDirs)
@@ -283,7 +320,7 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 	for key, item := range desired {
 		old, existed := previous[key]
 		sameLogicalPath := existed && old.LogicalPath == item.LogicalPath
-		if sameLogicalPath && old.TargetPath == item.TargetPath && (options.TrustUnchanged || r.linkMatches(item.LogicalPath, item.TargetPath)) {
+		if retained[key] || sameLogicalPath && old.TargetPath == item.TargetPath && (options.TrustUnchanged || r.linkMatches(item.LogicalPath, item.TargetPath)) {
 			entries[key] = item
 			written++
 			continue
@@ -297,9 +334,6 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 		}
 		entries[key] = item
 		written++
-	}
-	if !options.TrustUnchanged {
-		r.pruneEmptyFolders(emptied)
 	}
 	changedPaths := make([]string, 0, len(result.Actions))
 	for i, action := range result.Actions {
@@ -320,13 +354,30 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 	if written == 0 && len(result.Failures) > 0 {
 		return result, fmt.Errorf("vfs: no links could be written, first error: %s", result.Failures[0].Reason)
 	}
+	var artwork map[string]artworkFile
+	if options.Artwork != nil {
+		var paths []string
+		artwork, paths = r.syncArtwork(ctx, options.Artwork, options.TrustUnchanged, &result)
+		changedPaths = append(changedPaths, paths...)
+	}
 	// Finish recording completed filesystem operations even if the caller's
 	// budget expired during link creation.
 	err = r.store.Update(context.WithoutCancel(ctx), func(tx *state.Tx) error {
+		if artwork != nil {
+			if err := tx.Put(artworkKey, artwork); err != nil {
+				return err
+			}
+		}
+		if err := tx.Put("source_roots", r.config.AllowedSourceRoots); err != nil {
+			return err
+		}
 		if err := tx.UpdateManifest(previous, entries); err != nil {
 			return err
 		}
 		if err := appendJournal(tx, changedPaths); err != nil {
+			return err
+		}
+		if err := tx.DeferPruning(emptied, !options.TrustUnchanged); err != nil {
 			return err
 		}
 		if options.Commit != nil {
@@ -334,7 +385,50 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 		}
 		return nil
 	})
+	if err == nil && !options.TrustUnchanged {
+		r.pruneEmptyFolders(emptied)
+	}
 	return result, err
+}
+
+// Attribute a link to its most specific mapped source root.
+func (r *Reconciler) checkDeletions(previous, desired map[string]ManifestItem) error {
+	// The previous roots also cover folders removed from the new settings.
+	var roots []string
+	if found, err := r.store.Get("source_roots", &roots); err != nil {
+		return err
+	} else if !found {
+		roots = r.config.AllowedSourceRoots
+	} else if len(roots) == 0 {
+		return errors.New("vfs: missing prior source roots")
+	}
+	type counts struct{ total, removed int }
+	folders := make(map[string]counts)
+	removed := 0
+	for key, old := range previous {
+		root := ""
+		for _, candidate := range roots {
+			if len(candidate) > len(root) && strictUnder(old.TargetPath, candidate) {
+				root = candidate
+			}
+		}
+		count := folders[root]
+		count.total++
+		if _, ok := desired[key]; !ok {
+			count.removed++
+			removed++
+		}
+		folders[root] = count
+	}
+	if removed > 50 && removed*4 > len(previous) {
+		return fmt.Errorf("%w: would remove %d of %d owned links; verify Shoko and rerun with force_mass_delete=true for an intentional purge", ErrMassDeletionBlocked, removed, len(previous))
+	}
+	for root, count := range folders {
+		if root != "" && count.total >= 5 && count.removed == count.total {
+			return fmt.Errorf("%w: would remove all %d links under %q; verify the folder and rerun with force_mass_delete=true for an intentional purge", ErrMassDeletionBlocked, count.total, root)
+		}
+	}
+	return nil
 }
 
 // validatePlan returns the links to create. An entry whose target falls outside
@@ -367,7 +461,7 @@ func (r *Reconciler) validatePlan(plan topology.Plan, trusted map[string]Manifes
 			failures = append(failures, Failure{
 				LogicalPath: entry.LogicalPath,
 				TargetPath:  entry.TargetPath,
-				Reason:      fmt.Sprintf("target is outside the configured source roots: %v", err),
+				Reason:      fmt.Sprintf("target validation failed for the configured source roots: %v", err),
 			})
 			continue
 		}
@@ -477,7 +571,7 @@ func (v *targetValidator) validate(target string) (string, error) {
 		case mode&os.ModeSymlink != 0:
 			path, err := filepath.EvalSymlinks(target)
 			if err != nil {
-				return target, nil
+				return "", err
 			}
 			resolved = path
 		default:
@@ -511,8 +605,12 @@ func validateTarget(target string, roots []string) (string, error) {
 		// Existing targets are checked after resolving symlinks. Missing media is
 		// still planned, but its existing parent must resolve inside the root.
 		check := target
-		if _, err := os.Lstat(check); err != nil {
+		if info, err := os.Lstat(check); err != nil {
 			check = filepath.Dir(check)
+		} else if info.Mode()&fs.ModeSymlink != 0 {
+			if _, err := filepath.EvalSymlinks(check); err != nil {
+				return "", err
+			}
 		}
 		resolved, err := filepath.EvalSymlinks(check)
 		if err != nil {
@@ -625,8 +723,31 @@ func (r *Reconciler) writeLink(item ManifestItem, previous *ManifestItem, dirs v
 	return nil
 }
 
+// Never create missing item directories or follow a symlinked parent.
+func (r *Reconciler) existingParentPath(logical string) (string, error) {
+	path, err := r.logicalPath(logical)
+	if err != nil {
+		return "", err
+	}
+	if !strictUnder(path, r.Root()) {
+		return "", ErrOutsideRoot
+	}
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		if err := checkDirectory(dir); err != nil {
+			return "", err
+		}
+		if dir == r.Root() {
+			break
+		}
+	}
+	return path, nil
+}
+
 func (r *Reconciler) removeOwned(item ManifestItem) error {
-	linkPath, err := r.logicalPath(item.LogicalPath)
+	linkPath, err := r.existingParentPath(item.LogicalPath)
+	if os.IsNotExist(err) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -651,9 +772,7 @@ const pruneDepth = 4
 
 // pruneEmptyFolders removes the item, season, extra and theme folders that no longer
 // hold anything, such as those a renamed group leaves behind. Only a full
-// reconcile does this, and it leaves the folders in keep, which this reconcile
-// removed links from: Silo scans the folder of each removed link, and that
-// folder should still be there then. A later full reconcile removes them.
+// reconcile does this. Keep folders with removals still awaiting Autoscan.
 func (r *Reconciler) pruneEmptyFolders(keep map[string]struct{}) {
 	pruneEmptyBelow(r.config.Root, pruneDepth, keep)
 }
