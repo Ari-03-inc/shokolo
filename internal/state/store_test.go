@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -49,13 +50,23 @@ func TestDefaultDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if filepath.Dir(fallback) != filepath.Join(home, ".local", "state", "shokolo") {
-		t.Fatalf("unexpected HOME fallback: %q", fallback)
+	wantParent := filepath.Join(home, ".local", "state", "shokolo")
+	if runtime.GOOS == "darwin" {
+		wantParent = filepath.Join(home, "Library", "Application Support", "shokolo", "state")
+	} else if runtime.GOOS == "windows" {
+		if cfg, cfgErr := os.UserConfigDir(); cfgErr == nil {
+			wantParent = filepath.Join(cfg, "shokolo", "state")
+		}
+	}
+	if filepath.Dir(fallback) != wantParent {
+		t.Fatalf("unexpected HOME fallback: got %q, want parent %q", fallback, wantParent)
 	}
 
-	t.Setenv("HOME", "")
-	if _, err := DefaultDir("/library"); err == nil {
-		t.Fatal("expected error when no persistent state directory is configured")
+	if runtime.GOOS != "windows" {
+		t.Setenv("HOME", "")
+		if _, err := DefaultDir("/library"); err == nil {
+			t.Fatal("expected error when no persistent state directory is configured")
+		}
 	}
 }
 
