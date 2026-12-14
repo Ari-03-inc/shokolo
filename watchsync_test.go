@@ -775,24 +775,28 @@ func TestWatchImportUsesSeriesClassification(t *testing.T) {
 }
 
 func TestWatchImportMovieAcrossPages(t *testing.T) {
-	backends, server := newFakeBackends(t)
-	const first = `{"IDs":{"ID":42,"ParentSeries":7},"AniDB":{"Type":"Normal"},"WatchCount":8,"Watched":"2026-11-01T20:15:00Z"}`
-	const second = `{"IDs":{"ID":43,"ParentSeries":7},"AniDB":{"Type":"Normal"},"WatchCount":2,"Watched":"2026-11-03T20:15:00Z"}`
-	backends.series = map[string]string{
-		"7":         `{"IDs":{"ID":7,"TMDB":{"Movie":[12]}},"AniDB":{"Type":"Movie","EpisodeCount":2}}`,
-		"7/Episode": "[" + second + "," + first + "]",
-	}
-	backends.watched["1"] = `{"total":2,"list":[` + second + `]}`
-	backends.watched["2"] = `{"total":2,"list":[` + first + `]}`
-	srv := configuredWatchSync(t, server.URL)
-	req := &pluginv1.WatchSyncListRemoteStateRequest{Context: listContext(server.URL, true), PageSize: 1}
-	state, err := srv.ListRemoteState(t.Context(), req)
-	if err != nil || state.GetFault() != nil || len(state.GetItems()) != 0 || state.GetNextPageToken() == "" {
-		t.Fatal(state, err)
-	}
-	req.PageToken = state.NextPageToken
-	state, err = srv.ListRemoteState(t.Context(), req)
-	if err != nil || len(state.GetItems()) != 1 || state.Items[0].ProviderItemKey != "movie:7" || state.Items[0].Watched.PlayCount != 8 || state.Items[0].Watched.LastWatchedAt.AsTime().Day() != 3 || state.NextPageToken != "" {
-		t.Fatal(state, err)
+	for _, episodeCount := range []int{1, 2} {
+		t.Run(fmt.Sprintf("episodeCount=%d", episodeCount), func(t *testing.T) {
+			backends, server := newFakeBackends(t)
+			const first = `{"IDs":{"ID":42,"ParentSeries":7},"AniDB":{"Type":"Normal"},"WatchCount":8,"Watched":"2026-11-01T20:15:00Z"}`
+			const second = `{"IDs":{"ID":43,"ParentSeries":7},"AniDB":{"Type":"Normal"},"WatchCount":2,"Watched":"2026-11-03T20:15:00Z"}`
+			backends.series = map[string]string{
+				"7":         fmt.Sprintf(`{"IDs":{"ID":7,"TMDB":{"Movie":[12]}},"AniDB":{"Type":"Movie","EpisodeCount":%d}}`, episodeCount),
+				"7/Episode": "[" + second + "," + first + "]",
+			}
+			backends.watched["1"] = `{"total":2,"list":[` + second + `]}`
+			backends.watched["2"] = `{"total":2,"list":[` + first + `]}`
+			srv := configuredWatchSync(t, server.URL)
+			req := &pluginv1.WatchSyncListRemoteStateRequest{Context: listContext(server.URL, true), PageSize: 1}
+			state, err := srv.ListRemoteState(t.Context(), req)
+			if err != nil || state.GetFault() != nil || len(state.GetItems()) != 0 || state.GetNextPageToken() == "" {
+				t.Fatal(state, err)
+			}
+			req.PageToken = state.NextPageToken
+			state, err = srv.ListRemoteState(t.Context(), req)
+			if err != nil || len(state.GetItems()) != 1 || state.Items[0].ProviderItemKey != "movie:7" || state.Items[0].Watched.PlayCount != 8 || state.Items[0].Watched.LastWatchedAt.AsTime().Day() != 3 || state.NextPageToken != "" {
+				t.Fatal(state, err)
+			}
+		})
 	}
 }

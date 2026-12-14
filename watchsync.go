@@ -216,7 +216,7 @@ func (s *watchSyncServer) ListRemoteState(ctx context.Context, req *pluginv1.Wat
 			if movie == nil {
 				movie = &watchedMovie{}
 				movies[state.ProviderItemKey] = movie
-				if total > size && series.AniDB.EpisodeCount != 1 {
+				if total > size {
 					if err := movie.loadParts(ctx, client, series); err != nil {
 						return &pluginv1.WatchSyncListRemoteStateResponse{Fault: shokoFault(err)}, nil
 					}
