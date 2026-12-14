@@ -54,6 +54,9 @@ func PlanArtwork(client *shoko.Client, snapshot shoko.Snapshot, plan topology.Pl
 		override := overrides[owner.GroupID]
 		if entry.ItemDir != "" && !seen[entry.ItemDir] {
 			seen[entry.ItemDir] = true
+			if owner.TMDBShowID > 0 {
+				folder(entry.ItemDir, plan.Layouts[topology.Scope(owner)].MainSeries().Images, "", true)
+			}
 			if owner.GroupID > 0 {
 				folder(entry.ItemDir, group.Images, override.Show, true)
 				mainID := group.IDs.MainSeries
@@ -68,6 +71,16 @@ func PlanArtwork(client *shoko.Client, snapshot shoko.Snapshot, plan topology.Pl
 			seen[entry.SeasonDir] = true
 			if entry.SeasonNumber == 0 {
 				folder(entry.SeasonDir, group.Images, override.Specials, false)
+			}
+			layout := plan.Layouts[topology.Scope(owner)]
+			if owner.TMDBShowID > 0 && entry.SeasonNumber == 0 {
+				series = layout.MainSeries()
+			}
+			for _, slot := range layout.Seasons {
+				if slot.Number == entry.SeasonNumber {
+					series = snapshot.Series[slot.SeriesID]
+					break
+				}
 			}
 			folder(entry.SeasonDir, series.Images, "", false)
 		}

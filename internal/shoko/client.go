@@ -63,8 +63,7 @@ func (e *HTTPError) RouteMissing() bool {
 
 // Config configures a Shoko v3 client. The API key is only used for the
 // request header and is never included in returned errors. The VFS and
-// metadata paths only read from Shoko; MarkEpisodeWatched is the client's only
-// write, used by the watch-sync capability with a profile's own API key.
+// metadata paths only read from Shoko. Watch-sync writes always use a profile's own key.
 type Config struct {
 	BaseURL    string
 	APIKey     string
@@ -132,16 +131,19 @@ func (c *Client) get(ctx context.Context, endpoint string, query url.Values, dst
 // fetch sends an authenticated GET to target and decodes the JSON response.
 // endpoint names the request in errors.
 func (c *Client) fetch(ctx context.Context, target, endpoint string, dst any) error {
-	return c.do(ctx, http.MethodGet, target, endpoint, dst)
+	return c.do(ctx, http.MethodGet, target, endpoint, nil, dst)
 }
 
-// do sends an authenticated request with no body to target and decodes the
+// do sends an authenticated request to target and decodes the
 // JSON response into dst, if dst is not nil. endpoint names the request in
 // errors.
-func (c *Client) do(ctx context.Context, method, target, endpoint string, dst any) error {
-	request, err := http.NewRequestWithContext(ctx, method, target, nil)
+func (c *Client) do(ctx context.Context, method, target, endpoint string, payload io.Reader, dst any) error {
+	request, err := http.NewRequestWithContext(ctx, method, target, payload)
 	if err != nil {
 		return fmt.Errorf("shoko: create request: %w", err)
+	}
+	if payload != nil {
+		request.Header.Set("Content-Type", "application/json")
 	}
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("apikey", c.apiKey)
@@ -233,11 +235,47 @@ func (c *Client) CurrentUser(ctx context.Context) (User, error) {
 // API key belongs to. Shoko also marks the episode's files watched, which is
 // its default for this endpoint.
 func (c *Client) MarkEpisodeWatched(ctx context.Context, episodeID int) error {
+	return c.SetEpisodeWatched(ctx, episodeID, true)
+}
+
+func (c *Client) SetEpisodeWatched(ctx context.Context, episodeID int, watched bool) error {
 	if episodeID < 1 {
 		return fmt.Errorf("shoko: invalid episode ID %d", episodeID)
 	}
-	endpoint := "/Episode/" + strconv.Itoa(episodeID) + "/Watched/true"
-	return c.do(ctx, http.MethodPost, c.resolve(endpoint, nil), endpoint, nil)
+	endpoint := "/Episode/" + strconv.Itoa(episodeID) + "/Watched/" + strconv.FormatBool(watched)
+	return c.do(ctx, http.MethodPost, c.resolve(endpoint, nil), endpoint, nil, nil)
+}
+
+// Use progress events even for incomplete stops. Shoko can auto-complete
+// a stop at its own threshold, overriding Silo's completion decision.
+func (c *Client) Resume(ctx context.Context, fileID int, ticks int64, pause bool) error {
+	if fileID < 1 || ticks < 0 {
+		return errors.New("shoko: invalid file or resume position")
+	}
+	endpoint := fmt.Sprintf("/File/%d/Scrobble", fileID)
+	event := "scrobble"
+	if pause {
+		event = "pause"
+	}
+	query := url.Values{"event": {event}, "resumePosition": {strconv.FormatInt(ticks, 10)}}
+	return c.do(ctx, http.MethodPatch, c.resolve(endpoint, query), endpoint, nil, nil)
+}
+
+// Shoko uses -1 to revoke a vote. Movies are rated as series.
+func (c *Client) Vote(ctx context.Context, id int, movie bool, rating int32) error {
+	if id < 1 || (rating != -1 && (rating < 1 || rating > 10)) {
+		return errors.New("shoko: invalid vote")
+	}
+	kind := "Episode"
+	if movie {
+		kind = "Series"
+	}
+	endpoint := fmt.Sprintf("/%s/%d/Vote", kind, id)
+	body, err := json.Marshal(struct{ Value, MaxValue int32 }{rating, 10})
+	if err != nil {
+		return err
+	}
+	return c.do(ctx, http.MethodPost, c.resolve(endpoint, nil), endpoint, bytes.NewReader(body), nil)
 }
 
 // EpisodeWatched reports whether the API key's user has watched an episode.
@@ -307,6 +345,15 @@ func (v Version) major() int {
 func (c *Client) SupportsOrderings(ctx context.Context) (bool, error) {
 	v, err := c.Version(ctx)
 	return v.Server.major() >= 6, err
+}
+
+func (c *Client) SeriesRelations(ctx context.Context, id int) ([]SeriesRelation, error) {
+	var relations []SeriesRelation
+	err := c.get(ctx, fmt.Sprintf("/Series/%d/Relations", id), nil, &relations)
+	if IsRouteMissing(err) || IsNotFound(err) || IsHidden(err) {
+		return nil, nil
+	}
+	return relations, err
 }
 
 func (c *Client) SeriesPreferredOrdering(ctx context.Context, seriesID int) (SeriesOrdering, error) {

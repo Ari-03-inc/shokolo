@@ -74,6 +74,9 @@ func (s *Store) ReadSnapshot(visit func(Record, []byte) error) (string, error) {
 // SaveSnapshot publishes the changed records and retires the checkpoint.
 // A full crawl replaces the previous snapshot, including any stale rows.
 func (tx *Tx) SaveSnapshot(revision string, full bool, changed map[Record][]byte, removed []Record) error {
+	if _, err := tx.sql.Exec("DELETE FROM kv_state WHERE key=?", pendingSlots); err != nil {
+		return err
+	}
 	if full {
 		if _, err := tx.sql.Exec("DELETE FROM snapshot"); err != nil {
 			return err

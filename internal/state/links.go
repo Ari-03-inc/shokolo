@@ -10,7 +10,10 @@ import (
 	"time"
 )
 
-type Link struct{ LogicalPath, TargetPath string }
+type Link struct {
+	LogicalPath string `json:"logical_path"`
+	TargetPath  string `json:"target_path"`
+}
 
 func (s *Store) Manifest(ctx context.Context) (map[string]Link, error) {
 	rows, err := s.db.QueryContext(ctx, "SELECT stable_key,logical_path,target_path FROM manifest_entries")

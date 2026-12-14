@@ -67,7 +67,7 @@ func (p *planBuilder) mergeMovieFiles() {
 		}
 		if e.Kind == KindMovieExtra && !primary[e.ShokoSeriesID] {
 			if _, warned := primary[e.ShokoSeriesID]; !warned {
-				p.Diagnostics = append(p.Diagnostics, Diagnostic{FileID: e.ShokoFileID, Severity: "warning",
+				p.Diagnostics = append(p.Diagnostics, Diagnostic{Code: "orphan_movie_extra", SeriesID: e.ShokoSeriesID, FileID: e.ShokoFileID, Severity: "warning",
 					Message: fmt.Sprintf("omitted movie extras for series %d: no primary feature file is present", e.ShokoSeriesID)})
 				primary[e.ShokoSeriesID] = false
 			}

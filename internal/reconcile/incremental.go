@@ -92,11 +92,11 @@ func (e *Engine) View() (*View, error) {
 	// The snapshot and ledger are separate WAL reads. A concurrent
 	// publisher can land between them, so validate the revision before use.
 	for range 3 {
-		c, err := e.loadSnapshot()
+		c, err := e.loadSnapshot(false)
 		if err != nil {
 			return nil, err
 		}
-		slots, err := e.reconciler.Store().Slots()
+		slots, err := e.reconciler.Store().PublishedSlots()
 		if err != nil {
 			return nil, err
 		}
@@ -264,7 +264,7 @@ func (e *Engine) takeApplicable(ctx context.Context, locked *vfs.Reconciler) (*c
 			return state, nil
 		}
 	}
-	return e.loadSnapshot()
+	return e.loadSnapshot(false)
 }
 
 // refresh re-reads the changed files and series, then what they depend on.
@@ -743,6 +743,7 @@ func (e *Engine) Plan(snapshot shoko.Snapshot) (topology.Plan, error) {
 
 func (e *Engine) plan(snapshot shoko.Snapshot, prior topology.SlotLedger) (topology.Plan, error) {
 	return topology.Build(snapshot, topology.Policy{
+		StructureMode: e.structureMode, SeasonOrdering: e.seasonOrdering, MergeSeasons: e.mergeSeasons,
 		PriorSlots: prior, IncludeTags: e.includeTags, ExcludeTags: e.excludeTags,
 		Mode:             topology.ModeAniDB,
 		VFSRoot:          e.reconciler.Root(),

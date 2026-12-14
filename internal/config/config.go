@@ -4,6 +4,7 @@
 package config
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Ari-03-inc/shokolo/internal/topology"
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 )
 
@@ -20,7 +22,9 @@ const connectionKey = "connection"
 // Connection is the runtime configuration for one Shokolo VFS installation.
 // APIKey is never included in diagnostics or serialized back to the host.
 type Connection struct {
-	BaseURL string
+	StructureMode, SeasonOrdering string
+	MergeSeasons, SyncSidecars    bool
+	BaseURL                       string
 	// ImageMode decides where Silo downloads Shoko images from. Silo only
 	// downloads artwork from public addresses, so a Shoko server on a private
 	// network can use ImageLocal, ImagePublicURL or ImageS3.
@@ -104,9 +108,13 @@ func decodeRaw(raw map[string]any) (Connection, error) {
 		return Connection{}, ErrNotConfigured
 	}
 	cfg := Connection{
-		BaseURL:      stringValue(raw, "base_url"),
-		ImageMode:    ImageMode(stringValue(raw, "image_mode")),
-		ImageBaseURL: stringValue(raw, "image_base_url"),
+		StructureMode:  cmp.Or(stringValue(raw, "structure_mode"), "shoko_groups"),
+		SeasonOrdering: cmp.Or(stringValue(raw, "season_ordering"), "pinned_preferred"),
+		MergeSeasons:   boolValue(raw, "merge_seasons", false),
+		SyncSidecars:   boolValue(raw, "sync_sidecars", true),
+		BaseURL:        stringValue(raw, "base_url"),
+		ImageMode:      ImageMode(stringValue(raw, "image_mode")),
+		ImageBaseURL:   stringValue(raw, "image_base_url"),
 		ImageS3: S3{
 			Endpoint:        stringValue(raw, "s3_endpoint"),
 			Region:          stringValue(raw, "s3_region"),
@@ -258,6 +266,9 @@ func validateServerURL(key, value string) error {
 // The output root must not overlap a read-only source root; otherwise a stale
 // plugin manifest could accidentally remove source media.
 func (c Connection) Validate() error {
+	if err := topology.ValidateStructure(c.StructureMode, c.SeasonOrdering); err != nil {
+		return err
+	}
 	if c.BaseURL == "" {
 		return errors.New("shokolo: base_url is required")
 	}

@@ -429,16 +429,22 @@ func (e Episode) RuntimeMinutes() int32 {
 	return int32(t.Hour()*60 + t.Minute())
 }
 
+type SeriesRelation struct {
+	Type       string
+	RelatedIDs struct{ Shoko int }
+}
+
 type Series struct {
-	SortName    string         `json:"sortName"`
-	Overviews   []Overview     `json:"overviews,omitempty"`
-	IDs         IDs            `json:"ids"`
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	Created     time.Time      `json:"created"`
-	Updated     time.Time      `json:"updated"`
-	AniDB       *AnimeMetadata `json:"aniDB"`
-	Images      Images         `json:"images"`
+	Relations   []SeriesRelation `json:"relations,omitempty"`
+	SortName    string           `json:"sortName"`
+	Overviews   []Overview       `json:"overviews,omitempty"`
+	IDs         IDs              `json:"ids"`
+	Name        string           `json:"name"`
+	Description string           `json:"description"`
+	Created     time.Time        `json:"created"`
+	Updated     time.Time        `json:"updated"`
+	AniDB       *AnimeMetadata   `json:"aniDB"`
+	Images      Images           `json:"images"`
 }
 
 // AnimeID also works when Shoko supplies the ID only in the included anime.

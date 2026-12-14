@@ -220,6 +220,10 @@ func newConfiguredState(entries []*pluginv1.ConfigEntry) (configuredState, error
 	if err != nil {
 		return configuredState{}, err
 	}
+	return openConfiguredState(cfg, false)
+}
+
+func openConfiguredState(cfg config.Connection, preview bool) (configuredState, error) {
 	client, err := shoko.NewClient(shoko.Config{BaseURL: cfg.BaseURL, APIKey: cfg.APIKey})
 	if err != nil {
 		return configuredState{}, err
@@ -229,11 +233,16 @@ func newConfiguredState(entries []*pluginv1.ConfigEntry) (configuredState, error
 		sourceRoots = append(sourceRoots, root)
 	}
 	sort.Strings(sourceRoots)
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: cfg.VFSRoot, StateDir: cfg.StateDir, AllowedSourceRoots: sourceRoots, ThemeSync: cfg.ThemeSync, ThemeWriteBack: cfg.ThemeWriteBack})
+	reconciler, err := vfs.NewReconciler(vfs.Config{
+		Root: cfg.VFSRoot, StateDir: cfg.StateDir, AllowedSourceRoots: sourceRoots,
+		Preview: preview, SyncSidecars: cfg.SyncSidecars,
+		ThemeSync: cfg.ThemeSync, ThemeWriteBack: cfg.ThemeWriteBack,
+	})
 	if err != nil {
 		return configuredState{}, err
 	}
 	engine, err := reconcile.New(reconcile.Config{
+		StructureMode: cfg.StructureMode, SeasonOrdering: cfg.SeasonOrdering, MergeSeasons: cfg.MergeSeasons,
 		Client:           client,
 		Reconciler:       reconciler,
 		ManagedFolderMap: cfg.ManagedFolderMap,
@@ -247,7 +256,7 @@ func newConfiguredState(entries []*pluginv1.ConfigEntry) (configuredState, error
 		return configuredState{}, err
 	}
 	var images *imagestore.Store
-	if cfg.ImageMode == config.ImageS3 {
+	if !preview && cfg.ImageMode == config.ImageS3 {
 		images, err = imagestore.New(imagestore.Config{
 			Endpoint:        cfg.ImageS3.Endpoint,
 			Region:          cfg.ImageS3.Region,
@@ -521,6 +530,51 @@ func (s *metadataServer) clock() time.Time {
 	return time.Now()
 }
 
+// The committed layout is the authority for cross-group membership. A
+// TMDB scope can span several unrelated Shoko groups.
+func (s *runtimeServer) showMembers(ctx context.Context, client *shoko.Client, token identity.Token) ([]shoko.Series, error) {
+	var members []shoko.Series
+	if token.GroupID > 0 {
+		var err error
+		members, err = client.GroupSeries(ctx, token.GroupID)
+		if err != nil {
+			return nil, err
+		}
+		members = topology.SeasonSeries(members)
+	}
+	engine, err := s.engineState()
+	if err == nil {
+		view, err := engine.View()
+		if err == nil {
+			layout := view.Plan.Layouts[topology.Scope(token)]
+			return inBuiltOrder(members, layout.OrderedMembers), nil
+		}
+		if !errors.Is(err, reconcile.ErrNoSnapshot) {
+			return nil, err
+		}
+	}
+	return members, nil
+}
+
+func (s *metadataServer) tmdbMetadata(ctx context.Context, client *shoko.Client, cfg config.Connection, token identity.Token, language string, details bool) (*pluginv1.MetadataItem, error) {
+	members, err := s.runtime.showMembers(ctx, client, token)
+	if err != nil || len(members) == 0 {
+		return nil, err
+	}
+	main := (topology.GroupLayout{OrderedMembers: members}).MainSeries()
+	item := seriesMetadata(main, "series")
+	item.ProviderId = topology.Scope(token)
+	item.ProviderIds = idsStruct(map[string]string{"tmdb": strconv.Itoa(token.TMDBShowID), "shoko_tmdb": strconv.Itoa(token.TMDBShowID)})
+	if details {
+		if err := addShowDetails(ctx, client, item, members, main.IDs.ID, s.clock(), cfg); err != nil {
+			return nil, err
+		}
+		setTitleLanguage(item, language, main)
+	}
+	localizeSeries(item, main, cfg)
+	return item, nil
+}
+
 func (s *metadataServer) Search(ctx context.Context, req *pluginv1.SearchMetadataRequest) (*pluginv1.SearchMetadataResponse, error) {
 	providerIDs := stringMap(req.GetProviderIds())
 	token := requestToken(providerIDs, providerIDs["_filepath"], req.GetQuery())
@@ -554,16 +608,25 @@ func (s *metadataServer) Search(ctx context.Context, req *pluginv1.SearchMetadat
 		item := s.episodeMetadata(ctx, client, episode, token.FileID, cfg)
 		return searchResponse(item), nil
 	}
+	if !movie && token.TMDBShowID > 0 {
+		item, err := s.tmdbMetadata(ctx, client, cfg, token, "", false)
+		if err != nil {
+			return nil, err
+		}
+		if item == nil {
+			return &pluginv1.SearchMetadataResponse{}, nil
+		}
+		return searchResponse(item), nil
+	}
 	if !movie && token.GroupID > 0 {
 		group, err := client.Group(ctx, token.GroupID)
 		if err != nil {
 			return nil, err
 		}
-		members, err := client.GroupSeries(ctx, token.GroupID)
+		members, err := s.runtime.showMembers(ctx, client, token)
 		if err != nil {
 			return nil, err
 		}
-		members = topology.SeasonSeries(members)
 		year, err := yearFromMembers(ctx, client, group, members, token.SeriesID)
 		if err != nil {
 			return nil, err
@@ -617,16 +680,22 @@ func (s *metadataServer) GetMetadata(ctx context.Context, req *pluginv1.GetMetad
 		}
 		return &pluginv1.GetMetadataResponse{Item: s.episodeMetadata(ctx, client, episode, token.FileID, cfg)}, nil
 	}
+	if !movie && token.TMDBShowID > 0 {
+		item, err := s.tmdbMetadata(ctx, client, cfg, token, req.GetLanguage(), true)
+		if err != nil {
+			return nil, err
+		}
+		return &pluginv1.GetMetadataResponse{Item: item}, nil
+	}
 	if !movie && token.GroupID > 0 {
 		group, err := client.Group(ctx, token.GroupID)
 		if err != nil {
 			return nil, err
 		}
-		members, err := client.GroupSeries(ctx, token.GroupID)
+		members, err := s.runtime.showMembers(ctx, client, token)
 		if err != nil {
 			return nil, err
 		}
-		members = topology.SeasonSeries(members)
 		year, err := yearFromMembers(ctx, client, group, members, token.SeriesID)
 		if err != nil {
 			return nil, err
@@ -700,7 +769,14 @@ func (s *metadataServer) GetSeasons(ctx context.Context, req *pluginv1.GetSeason
 		}
 		poster = s.runtime.specialsPoster(ctx, client, token.GroupID)
 	}
-	return seasonRecords(group, layout, poster, cfg), nil
+	response := seasonRecords(group, layout, poster, cfg)
+	if token.TMDBShowID > 0 {
+		for _, record := range response.Seasons {
+			record.ProviderId = identity.FormatProviderID("tmdb", token.TMDBShowID, int(record.SeasonNumber))
+			record.ProviderIds.Fields["shoko_tmdb"] = structpb.NewStringValue(strconv.Itoa(token.TMDBShowID))
+		}
+	}
+	return response, nil
 }
 
 func (s *metadataServer) GetEpisodes(ctx context.Context, req *pluginv1.GetEpisodesRequest) (*pluginv1.GetEpisodesResponse, error) {
@@ -767,6 +843,35 @@ func (s *metadataServer) GetImages(ctx context.Context, req *pluginv1.GetImagesR
 	groupID := positiveID(providerIDs["shoko_group"])
 	seriesID := positiveID(providerIDs["shoko_series"])
 	owner, season, _ := identity.ParseProviderID(req.GetProviderId())
+	if token.TMDBShowID > 0 {
+		layout, _, err := s.runtime.seasonMembers(ctx, client, token, seasonArtwork)
+		if err != nil {
+			return nil, err
+		}
+		if len(layout.OrderedMembers) == 0 {
+			return &pluginv1.GetImagesResponse{}, nil
+		}
+		if req.SeasonNumber != nil {
+			n := int(*req.SeasonNumber)
+			season = &n
+		}
+		if season == nil {
+			return imageRecords(layout.MainSeries().Images), nil
+		}
+		if *season == 0 {
+			return seasonImageRecords(layout.MainSeries().Images, 0), nil
+		}
+		for _, slot := range layout.Seasons {
+			if slot.Number == *season {
+				for _, m := range layout.OrderedMembers {
+					if m.IDs.ID == slot.SeriesID {
+						return seasonImageRecords(m.Images, *season), nil
+					}
+				}
+			}
+		}
+		return &pluginv1.GetImagesResponse{}, nil
+	}
 	if groupID == 0 && seriesID == 0 {
 		groupID, seriesID = owner.GroupID, owner.SeriesID
 	}
@@ -1373,6 +1478,13 @@ func loadManifest() (*pluginv1.PluginManifest, error) {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "plan" {
+		if err := runPlan(os.Args[2:], os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "shokolo: plan: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "bootstrap" {
 		if err := runBootstrap(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "shokolo: bootstrap: %v\n", err)
@@ -1392,6 +1504,7 @@ func main() {
 	sdkruntime.Serve(sdkruntime.ServeConfig{
 		Servers: sdkruntime.CapabilityServers{
 			Runtime:           rt,
+			HttpRoutes:        &adminServer{runtime: rt},
 			MetadataProvider:  metadata,
 			ImageResolver:     metadata,
 			ScheduledTask:     &scheduledTaskServer{runtime: rt},
@@ -1423,32 +1536,12 @@ func runBootstrap(args []string) error {
 	if err != nil {
 		return err
 	}
-	client, err := shoko.NewClient(shoko.Config{BaseURL: cfg.BaseURL, APIKey: cfg.APIKey})
+	installation, err := openConfiguredState(cfg, false)
 	if err != nil {
 		return err
 	}
-	sourceRoots := make([]string, 0, len(cfg.ManagedFolderMap))
-	for _, root := range cfg.ManagedFolderMap {
-		sourceRoots = append(sourceRoots, root)
-	}
-	sort.Strings(sourceRoots)
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: cfg.VFSRoot, StateDir: cfg.StateDir, AllowedSourceRoots: sourceRoots, ThemeSync: cfg.ThemeSync, ThemeWriteBack: cfg.ThemeWriteBack})
-	if err != nil {
-		return err
-	}
-	defer reconciler.Close()
-	engine, err := reconcile.New(reconcile.Config{
-		Client:           client,
-		Reconciler:       reconciler,
-		ManagedFolderMap: cfg.ManagedFolderMap,
-		LocalArtwork:     cfg.ImageMode == config.ImageLocal,
-		RefreshMetadata:  cfg.SiloAPIKey != "",
-		IncludeTags:      cfg.IncludeTags,
-		ExcludeTags:      cfg.ExcludeTags,
-	})
-	if err != nil {
-		return err
-	}
+	defer installation.reconciler.Close()
+	engine := installation.engine
 	outcome, err := engine.Step(context.Background(), 0)
 	if err != nil {
 		return err
@@ -1531,6 +1624,7 @@ func requestToken(providerIDs map[string]string, paths ...string) identity.Token
 		return first
 	}
 	return identity.Token{
+		TMDBShowID:   positiveID(providerIDs["shoko_tmdb"]),
 		GroupID:      positiveID(providerIDs["shoko_group"]),
 		MovieID:      positiveID(providerIDs["shoko_movie"]),
 		AniDBAnimeID: positiveID(providerIDs["anidb"]),
@@ -1569,6 +1663,7 @@ func (s *runtimeServer) seasonMembers(ctx context.Context, client *shoko.Client,
 	var members []shoko.Series
 	var err error
 	switch {
+	case token.TMDBShowID > 0: // Members come from the published layout below.
 	case token.GroupID > 0:
 		members, err = client.GroupSeries(ctx, token.GroupID)
 	case token.SeriesID > 0:
@@ -1582,9 +1677,9 @@ func (s *runtimeServer) seasonMembers(ctx context.Context, client *shoko.Client,
 		return layout, nil, err
 	}
 	members = topology.SeasonSeries(members)
-	scope := topology.ShowScope(token.GroupID, token.SeriesID)
+	scope := topology.Scope(token)
 	s.mu.RLock()
-	engine, current, reconciler := s.engine, s.client == client, s.reconciler
+	engine, current, reconciler, cfg := s.engine, s.client == client, s.reconciler, s.cfg
 	s.mu.RUnlock()
 	published := false
 	if current && engine != nil {
@@ -1630,7 +1725,8 @@ func (s *runtimeServer) seasonMembers(ctx context.Context, client *shoko.Client,
 		if err != nil {
 			return layout, nil, err
 		}
-		layout, err = topology.CompileLayout(scope, members, episodes, orders, prior)
+		policy := topology.Policy{SeasonOrdering: cfg.SeasonOrdering, MergeSeasons: cfg.MergeSeasons, PriorSlots: prior}
+		layout, err = policy.CompileLayout(scope, members, episodes, orders)
 		if err != nil {
 			return layout, nil, err
 		}
@@ -1707,7 +1803,7 @@ func seasonRecords(group shoko.Group, layout topology.GroupLayout, specialsPoste
 		provider := identity.FormatProviderID("group", group.IDs.ID, 0)
 		ids := groupIDs(group)
 		if group.IDs.ID == 0 {
-			series := layout.OrderedMembers[0]
+			series := layout.MainSeries()
 			images = series.Images
 			provider = identity.FormatProviderID("series", series.IDs.ID, 0)
 			ids = identity.Token{SeriesID: series.IDs.ID, AniDBAnimeID: series.AnimeID()}.ProviderIDs()
