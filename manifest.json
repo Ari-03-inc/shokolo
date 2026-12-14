@@ -137,14 +137,14 @@
           {
             "key": "sync_progress",
             "label": "Sync resume positions",
-            "description": "Send playback progress to Shoko only for an unambiguous single file.",
+            "description": "Send playback progress to Shoko 5.2 or later when a single file can be identified.",
             "type": "WATCH_SYNC_CONNECTION_SETTING_TYPE_BOOLEAN",
             "default_value": false
           },
           {
             "key": "sync_ratings",
             "label": "Sync ratings",
-            "description": "Send your movie and episode ratings and rating removals to Shoko.",
+            "description": "Send your movie and episode ratings to Shoko. Removing a rating requires Shoko 5.3 or later.",
             "type": "WATCH_SYNC_CONNECTION_SETTING_TYPE_BOOLEAN",
             "default_value": false
           }

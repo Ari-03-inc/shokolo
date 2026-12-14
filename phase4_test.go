@@ -24,12 +24,18 @@ import (
 )
 
 type libraryFixture struct {
-	cfg       config.Connection
-	relations atomic.Int32
-	writes    chan string
+	cfg         config.Connection
+	relations   atomic.Int32
+	watchProbes atomic.Int32
+	writes      chan string
 }
 
 func newLibraryFixture(t *testing.T) *libraryFixture {
+	t.Helper()
+	return newLibraryFixtureWithWatchVersion(t, "6.0")
+}
+
+func newLibraryFixtureWithWatchVersion(t *testing.T, version string) *libraryFixture {
 	t.Helper()
 	f := &libraryFixture{writes: make(chan string, 20)}
 	series := func(id int) string {
@@ -52,6 +58,15 @@ func newLibraryFixture(t *testing.T) *libraryFixture {
 		}
 		switch path {
 		case "/Init/Version":
+			if r.Header.Get("apikey") == testShokoUserKey {
+				f.watchProbes.Add(1)
+				if version == "" {
+					http.NotFound(w, r)
+					return
+				}
+				fmt.Fprintf(w, `{"Server":{"Version":%q}}`, version)
+				return
+			}
 			fmt.Fprint(w, `{"Server":{"Version":"6.0"}}`)
 		case "/User/Current":
 			fmt.Fprint(w, `{"Username":"indexer","IsAdmin":true}`)
@@ -372,6 +387,81 @@ func TestPlanPreservesIdleDatabaseAndLinks(t *testing.T) {
 	}
 }
 
+func (f *libraryFixture) recordedWrites() []string {
+	close(f.writes)
+	var writes []string
+	for write := range f.writes {
+		writes = append(writes, write)
+	}
+	return writes
+}
+
+func TestWatchVersionGates(t *testing.T) {
+	const (
+		applied = pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED
+		skip    = pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE
+		retry   = pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY
+	)
+	for _, tc := range []struct {
+		version           string
+		progress, removal pluginv1.WatchSyncApplyStatus
+	}{
+		{"5.1.0", skip, skip},
+		{"5.2.0", applied, skip},
+		{"5.3.0", applied, applied},
+		{"6.0.1", applied, applied},
+		{"v5.10.0", applied, applied},
+		{"5.invalid", retry, retry},
+		{"", retry, retry},
+	} {
+		t.Run("version-"+tc.version, func(t *testing.T) {
+			f := newLibraryFixtureWithWatchVersion(t, tc.version)
+			srv := watchSyncServer{runtime: f.runtime(t)}
+			view, err := srv.runtime.engine.View()
+			if err != nil {
+				t.Fatal(err)
+			}
+			backend, silo := newFakeBackends(t)
+			for _, entry := range view.Plan.Entries {
+				if entry.ShokoFileID == 17 {
+					backend.items["tv"] = itemJSON("tv", false, entry.LogicalPath)
+				}
+			}
+			auth := watchContext(silo.URL)
+			auth.ConnectionSettings = map[string]string{"sync_progress": "true", "sync_ratings": "true"}
+			pause := stopEvent("tv", false, 90.125, 100)
+			pause.Operation = pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_PAUSE
+			remove := stopEvent("tv", false, 0, 0)
+			remove.Operation = pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_REMOVE_RATING
+			resp, err := srv.ApplyEvents(t.Context(), &pluginv1.WatchSyncApplyEventsRequest{
+				Context: auth, Events: []*pluginv1.WatchSyncEvent{pause, remove},
+			})
+			if err != nil || len(resp.GetResults()) != 2 {
+				t.Fatal(resp, err)
+			}
+			for i, want := range []pluginv1.WatchSyncApplyStatus{tc.progress, tc.removal} {
+				got := resp.Results[i]
+				if got.Status != want || (got.Fault != nil) != (want == retry) {
+					t.Errorf("event %d = %v, want %v", i, got, want)
+				}
+			}
+			var want []string
+			if tc.progress == applied {
+				want = append(want, "PATCH /api/v3/File/17/Scrobble?event=pause&resumePosition=901250000")
+			}
+			if tc.removal == applied {
+				want = append(want, `POST /api/v3/Episode/47/Vote {"Value":-1,"MaxValue":10}`)
+			}
+			if got := f.recordedWrites(); !slices.Equal(got, want) {
+				t.Errorf("writes = %v, want %v", got, want)
+			}
+			if tc.progress != retry && f.watchProbes.Load() != 1 {
+				t.Errorf("expected one cached probe per batch, got %d", f.watchProbes.Load())
+			}
+		})
+	}
+}
+
 func TestWatchOptions(t *testing.T) {
 	f := newLibraryFixture(t)
 	rt := f.runtime(t)
@@ -424,11 +514,6 @@ func TestWatchOptions(t *testing.T) {
 		send(id, remove, true)
 	}
 	send("tv", pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP, true)
-	close(f.writes)
-	var got []string
-	for write := range f.writes {
-		got = append(got, write)
-	}
 	want := []string{
 		"POST /api/v3/Episode/47/Watched/false",
 		"PATCH /api/v3/File/17/Scrobble?event=pause&resumePosition=901250000",
@@ -440,7 +525,7 @@ func TestWatchOptions(t *testing.T) {
 		`POST /api/v3/Series/9/Vote {"Value":-1,"MaxValue":10}`,
 		"PATCH /api/v3/File/17/Scrobble?event=scrobble&resumePosition=901250000",
 	}
-	if !slices.Equal(got, want) {
+	if got := f.recordedWrites(); !slices.Equal(got, want) {
 		t.Fatal(got)
 	}
 }

@@ -130,10 +130,7 @@ func imageExtension(data []byte, contentType string) string {
 
 // syncArtwork runs after link validation and the deletion guard. Until a
 // replacement is safely installed, retain the prior image and its ownership.
-func (r *Reconciler) syncArtwork(ctx context.Context, a *Artwork, trustUnchanged bool, result *Result) (map[string]artworkFile, []string) {
-	// A retained link can still need its old folder's artwork. Wait for a
-	// successful link pass before retiring any images in that case.
-	allowRemoval := len(result.Failures) == 0
+func (r *Reconciler) syncArtwork(ctx context.Context, a *Artwork, trustUnchanged, allowRemoval bool, result *Result) (map[string]artworkFile, []string) {
 	owned := make(map[string]artworkFile)
 	var changed []string
 	fail := func(path string, err error) {

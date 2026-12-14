@@ -115,6 +115,8 @@ Leave Silo’s **Episode order** at its default. A group may combine several TVD
 
 With `sync_sidecars` on (the default), Shokolo links adjacent tracks beside each episode, movie and movie extra. For `Ep01.mkv`, both `Ep01.en.forced.srt` and `Ep01.mka` take the VFS video’s basename. Language, forced, SDH and default tags stay intact.
 
+The longest matching video name wins. If a folder contains both `Movie.mkv` and `Movie.Extended.mkv`, only the extended version gets `Movie.Extended.en.srt`. If the source video disappears from the directory while its Shoko entry stays unchanged, Shokolo keeps its existing track links until the video is visible again.
+
 - Subtitle extensions include `.ass`, `.ssa`, `.srt`, `.vtt`, `.sup`, `.sub`, `.idx` and `.mks`.
 - Audio extensions include `.mka`, `.flac`, `.ac3`, `.eac3`, `.dts`, `.aac`, `.opus`, `.ogg` and `.wav`.
 
@@ -265,8 +267,8 @@ A play counts as finished when Silo reports it completed. Some players stop at p
 Each connection has three independent switches, all off by default. They send changes from Silo to the connected Shoko user.
 
 - `sync_unwatch` clears watched status for every resolved Shoko episode when you explicitly mark an episode or movie unwatched.
-- `sync_progress` sends positive resume positions on playback starts, pauses and incomplete stops. Shokolo converts seconds to .NET ticks and calls Shoko’s file scrobble endpoint. Silo SDK v0.40.0 supplies no selected file ID. Shokolo skips ambiguous versions, unresolved paths and stacked movies.
-- `sync_ratings` sends 1–10 ratings and rating removals to the episode vote endpoint for TV or the series vote endpoint for a movie.
+- `sync_progress` requires Shoko 5.2 or later. It sends positive resume positions on playback starts, pauses and incomplete stops. Shokolo converts seconds to .NET ticks and calls Shoko’s file scrobble endpoint. Silo SDK v0.40.0 supplies no selected file ID. Shokolo skips ambiguous versions, unresolved paths and stacked movies.
+- `sync_ratings` sends 1–10 ratings to the episode vote endpoint for TV or the series vote endpoint for a movie. Rating removals require Shoko 5.3 or later.
 
 ### Exporting to Shoko
 

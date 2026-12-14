@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -26,14 +26,53 @@ func IsSidecar(path string) bool {
 
 func stem(path string) string { return strings.TrimSuffix(path, filepath.Ext(path)) }
 
+// Index each directory once. Include videos Shoko hasn't indexed yet, and
+// strip track tags from right to left so the longest video stem wins.
+func tracksByStem(entries map[string]os.FileMode, planned []string) map[string][]string {
+	index := make(map[string][]string, len(planned))
+	for _, base := range planned {
+		index[base] = nil
+	}
+	var tracks []string
+	for name, mode := range entries {
+		if !mode.IsRegular() && mode&os.ModeSymlink == 0 {
+			continue
+		}
+		if IsSidecar(name) {
+			tracks = append(tracks, name)
+			continue
+		}
+		switch strings.ToLower(filepath.Ext(name)) {
+		case ".mkv", ".mp4", ".m4v", ".avi", ".mov", ".webm", ".wmv", ".mpg", ".mpeg", ".ts", ".m2ts", ".ogm", ".flv":
+			index[stem(name)] = nil
+		}
+	}
+	slices.Sort(tracks)
+	for _, name := range tracks {
+		base := name
+		for strings.Contains(base, ".") {
+			base = stem(base)
+			if _, found := index[base]; found {
+				index[base] = append(index[base], name)
+				break
+			}
+		}
+	}
+	return index
+}
+
 // Keep sidecars out of the topology. The manifest key follows the video's
 // stable identity through a rename, while its suffix identifies the track.
 func (v *targetValidator) sidecars(plan topology.Plan, desired, previous map[string]ManifestItem, retained map[string]bool) []Failure {
 	var failures []Failure
 	paths := make(map[string]bool)
+	videos := make(map[string][]string)
 	for _, link := range desired {
 		paths[link.LogicalPath] = true
+		dir := filepath.Dir(link.TargetPath)
+		videos[dir] = append(videos[dir], stem(filepath.Base(link.TargetPath)))
 	}
+	tracks := make(map[string]map[string][]string)
 	unavailable := make(map[string]bool)
 	for _, entry := range plan.Entries {
 		switch entry.Kind {
@@ -51,20 +90,23 @@ func (v *targetValidator) sidecars(plan topology.Plan, desired, previous map[str
 			continue
 		}
 		v.list(dir)
-		if _, ok := v.evalSymlinks(dir); !ok || v.listed[dir] == nil {
+		filename := filepath.Base(video.TargetPath)
+		_, present := v.listed[dir][filename]
+		if _, ok := v.evalSymlinks(dir); !ok || !present {
 			if previous[entry.StableKey] == video {
 				unavailable[entry.StableKey] = true
 			}
 			continue
 		}
-		prefix := stem(filepath.Base(video.TargetPath)) + "."
-		names := v.tracks[dir]
-		for i := sort.SearchStrings(names, prefix); i < len(names) && strings.HasPrefix(names[i], prefix); i++ {
-			name := names[i]
-			if name == filepath.Base(video.TargetPath) {
+		if tracks[dir] == nil {
+			tracks[dir] = tracksByStem(v.listed[dir], videos[dir])
+		}
+		base := stem(filename)
+		for _, name := range tracks[dir][base] {
+			if name == filename {
 				continue
 			}
-			suffix := name[len(prefix)-1:]
+			suffix := name[len(base):]
 			logical := stem(video.LogicalPath) + suffix
 			target := filepath.Join(dir, name)
 			fail := func(err error) {
@@ -92,7 +134,7 @@ func (v *targetValidator) sidecars(plan topology.Plan, desired, previous map[str
 			desired[sidecarPrefix+entry.StableKey+"|"+suffix] = ManifestItem{LogicalPath: logical, TargetPath: target}
 		}
 	}
-	// A temporarily unreadable share isn't evidence that its tracks vanished.
+	// An unmounted share can leave a readable but empty directory.
 	for key, item := range previous {
 		if !IsSidecarKey(key) {
 			continue

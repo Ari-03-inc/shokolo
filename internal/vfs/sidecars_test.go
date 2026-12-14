@@ -1,12 +1,16 @@
 package vfs
 
 import (
+	"context"
+	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/Ari-03-inc/shokolo/internal/state"
 	"github.com/Ari-03-inc/shokolo/internal/topology"
 )
 
@@ -93,7 +97,7 @@ func TestSidecarConfinementLengthAndOwnership(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, base+".srt"), []byte("mine"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(stem(media)+".mka", filepath.Join(root, base+".mka")); err != nil {
+	if err := os.Symlink(other, filepath.Join(root, base+".mka")); err != nil {
 		t.Fatal(err)
 	}
 	plan := entryAt("video", base+".mkv", media)
@@ -102,11 +106,18 @@ func TestSidecarConfinementLengthAndOwnership(t *testing.T) {
 	if err != nil || len(result.Failures) != 4 || len(manifestEntries(t, r)) != 2 {
 		t.Fatal(result, err)
 	}
+	for _, path := range []string{base + ".srt", base + ".mka"} {
+		if !slices.ContainsFunc(result.Failures, func(f Failure) bool {
+			return f.LogicalPath == path && strings.Contains(f.Reason, ErrNotOwned.Error())
+		}) {
+			t.Fatalf("missing ownership failure for %s: %v", path, result.Failures)
+		}
+	}
 	r.config.SyncSidecars = false
 	if _, err := r.Reconcile(t.Context(), plan, false); err != nil {
 		t.Fatal(err)
 	}
-	if len(manifestEntries(t, r)) != 1 || !r.linkMatches(base+".mka", stem(media)+".mka") {
+	if len(manifestEntries(t, r)) != 1 || !r.linkMatches(base+".mka", other) {
 		t.Fatal("adopted an unowned symlink")
 	}
 	if data, err := os.ReadFile(filepath.Join(root, base+".srt")); err != nil || string(data) != "mine" {
@@ -114,5 +125,134 @@ func TestSidecarConfinementLengthAndOwnership(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(root, base+".ass")); !os.IsNotExist(err) {
 		t.Fatal(err)
+	}
+}
+
+func TestSidecarAdoptedAfterFailedCommit(t *testing.T) {
+	r, root, media := newMaintenanceReconciler(t)
+	r.config.SyncSidecars = true
+	track := stem(media) + ".en.srt"
+	write(t, track, "subtitle")
+	plan := topology.Plan{Entries: []topology.Entry{link("video", "Show/E.mkv", media)}}
+	ctx := t.Context()
+	rollback := errors.New("commit failed")
+	err := r.WithExclusive(ctx, func(r *Reconciler) error {
+		_, err := r.ReconcileLockedWith(ctx, plan, false, ReconcileOptions{
+			Commit: func(*state.Tx) error { return rollback },
+		})
+		return err
+	})
+	if !errors.Is(err, rollback) || len(manifestEntries(t, r)) != 0 || !r.linkMatches("Show/E.en.srt", track) {
+		t.Fatalf("expected uncommitted track on disk: %v", err)
+	}
+	if result, err := r.Reconcile(ctx, plan, false); err != nil || len(result.Failures) != 0 || len(manifestEntries(t, r)) != 2 {
+		t.Fatal(result, err)
+	}
+	if result, err := r.Reconcile(ctx, topology.Plan{}, false); err != nil || len(result.Failures) != 0 || len(manifestEntries(t, r)) != 0 {
+		t.Fatal(result, err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "Show/E.en.srt")); !os.IsNotExist(err) || read(t, track) != "subtitle" {
+		t.Fatalf("expected only the source subtitle to remain: %v", err)
+	}
+}
+
+func TestSidecarsPreferLongestVideoStem(t *testing.T) {
+	for _, tc := range []struct{ short, long, suffix string }{
+		{"Show - 13", "Show - 13.5", ".ass"},
+		{"Movie", "Movie.Extended", ".en.srt"},
+	} {
+		t.Run(tc.long, func(t *testing.T) {
+			r, _, media := newMaintenanceReconciler(t)
+			r.config.SyncSidecars = true
+			short := filepath.Join(filepath.Dir(media), tc.short)
+			long := filepath.Join(filepath.Dir(media), tc.long)
+			touch(t, short+".mkv")
+			touch(t, long+".mkv")
+			touch(t, long+tc.suffix)
+			plan := topology.Plan{Entries: []topology.Entry{link("short", "A.mkv", short+".mkv")}}
+			// The other video might not have reached the Shoko snapshot yet.
+			if result, err := r.Reconcile(t.Context(), plan, false); err != nil || len(result.Failures) != 0 || len(manifestEntries(t, r)) != 1 {
+				t.Fatal(result, err)
+			}
+			plan.Entries = append(plan.Entries, link("long", "B.mkv", long+".mkv"))
+			result, err := r.Reconcile(t.Context(), plan, false)
+			if err != nil || len(result.Failures) != 0 || len(manifestEntries(t, r)) != 3 || !r.linkMatches("B"+tc.suffix, long+tc.suffix) {
+				t.Fatal(result, err)
+			}
+		})
+	}
+}
+
+func TestSidecarsSurviveEmptySourceDirectory(t *testing.T) {
+	r, _, media := newMaintenanceReconciler(t)
+	r.config.SyncSidecars = true
+	track := stem(media) + ".en.srt"
+	touch(t, track)
+	plan := topology.Plan{Entries: []topology.Entry{link("video", "E.mkv", media)}}
+	apply := func() {
+		t.Helper()
+		result, err := r.Reconcile(t.Context(), plan, false)
+		if err != nil || len(result.Failures) != 0 {
+			t.Fatal(result, err)
+		}
+	}
+	apply()
+	before := manifestEntries(t, r)
+	for _, path := range []string{media, track} {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply()
+	if !maps.Equal(before, manifestEntries(t, r)) || !r.linkMatches("E.mkv", media) || !r.linkMatches("E.en.srt", track) {
+		t.Fatal("lost links or ownership while the source was unavailable")
+	}
+	// Once the video is visible again, a missing subtitle is a real removal.
+	touch(t, media)
+	apply()
+	if len(manifestEntries(t, r)) != 1 || r.linkMatches("E.en.srt", track) {
+		t.Fatal("stale track after the source returned")
+	}
+}
+
+func TestSidecarFailuresAllowArtworkCleanup(t *testing.T) {
+	r, root, media := newMaintenanceReconciler(t)
+	r.config.SyncSidecars = true
+	plan := topology.Plan{Entries: []topology.Entry{link("video", "Show/Episode.mkv", media)}}
+	touch(t, stem(media)+".srt")
+	write(t, filepath.Join(root, "Show/Episode.srt"), "mine")
+	art := &Artwork{
+		Images: map[string]string{"Show/poster": "jpeg"},
+		Download: func(_ context.Context, id string) ([]byte, string, error) {
+			return []byte(id), "image/" + id, nil
+		},
+	}
+	apply := func() {
+		t.Helper()
+		err := r.WithExclusive(t.Context(), func(r *Reconciler) error {
+			result, err := r.ReconcileLockedWith(t.Context(), plan, false, ReconcileOptions{Artwork: art})
+			if len(result.Failures) != 1 || result.Failures[0].LogicalPath != "Show/Episode.srt" {
+				t.Fatalf("unexpected failures: %v", result.Failures)
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	poster := filepath.Join(root, "Show/poster")
+	apply()
+	if read(t, poster+".jpg") != "jpeg" {
+		t.Fatal("missing original poster")
+	}
+	art.Images["Show/poster"] = "png"
+	apply()
+	if _, err := os.Lstat(poster + ".jpg"); !os.IsNotExist(err) || read(t, poster+".png") != "png" {
+		t.Fatalf("poster replacement failed: %v", err)
+	}
+	clear(art.Images)
+	apply()
+	if _, err := os.Lstat(poster + ".png"); !os.IsNotExist(err) || read(t, filepath.Join(root, "Show/Episode.srt")) != "mine" {
+		t.Fatalf("poster cleanup failed: %v", err)
 	}
 }

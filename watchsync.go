@@ -463,6 +463,15 @@ func (b *watchBatch) applyWatchEvent(
 		if len(ids) != 1 {
 			return result
 		}
+		if rating == -1 {
+			supported, err := client.SupportsVoteRemoval(ctx)
+			if err != nil {
+				return faultResult(result, versionFault(err))
+			}
+			if !supported {
+				return result
+			}
+		}
 		err = client.Vote(ctx, ids[0], movie, rating)
 	default:
 		if item.MissingVersionPath {
@@ -470,6 +479,13 @@ func (b *watchBatch) applyWatchEvent(
 		}
 		fileID := b.resumeFile(item.Files, movie)
 		if fileID == 0 {
+			return result
+		}
+		supported, probeErr := client.SupportsTickResume(ctx)
+		if probeErr != nil {
+			return faultResult(result, versionFault(probeErr))
+		}
+		if !supported {
 			return result
 		}
 		ticks := int64(math.Round(event.GetPositionSeconds() * 1e7))
@@ -695,6 +711,16 @@ func shokoAccount(user shoko.User) *pluginv1.WatchSyncAccount {
 		Username:        user.Username,
 		DisplayName:     user.Username,
 	}
+}
+
+// A failed version probe says nothing about the validity of the pending write.
+func versionFault(err error) *pluginv1.WatchSyncFault {
+	fault := shokoFault(err)
+	if fault.Code == pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_PERMANENT {
+		fault.Code = pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY
+		fault.SafeMessage = "could not determine the Shoko version; try again"
+	}
+	return fault
 }
 
 // shokoFault maps a Shoko client error to a fault with a fixed message:

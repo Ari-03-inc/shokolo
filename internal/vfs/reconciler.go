@@ -254,6 +254,9 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 		}
 	}
 	noValidMedia := len(desired) == len(retained) && len(failures) > 0 && (len(retained) == 0 || len(retained) < mediaCount)
+	// A failed media link can still need its old folder's artwork. Track
+	// failures do not affect which folders need artwork.
+	allowArtworkRemoval := len(result.Failures) == 0
 	if r.config.SyncSidecars {
 		result.Failures = append(result.Failures, validator.sidecars(plan, desired, previous, retained)...)
 	}
@@ -314,7 +317,10 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 	// on disk, so the next reconcile retries exactly what is left.
 	entries := make(map[string]ManifestItem, len(desired))
 	failed := make(map[string]string)
-	fail := func(item ManifestItem, err error) {
+	fail := func(key string, item ManifestItem, err error) {
+		if !IsSidecarKey(key) {
+			allowArtworkRemoval = false
+		}
 		failed[item.LogicalPath] = err.Error()
 		result.Failures = append(result.Failures, Failure{LogicalPath: item.LogicalPath, TargetPath: item.TargetPath, Reason: err.Error()})
 	}
@@ -325,7 +331,7 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 			continue
 		}
 		if err := r.removeOwned(old); err != nil {
-			fail(old, err)
+			fail(key, old, err)
 			if !keep {
 				entries[key] = old
 			} else {
@@ -351,7 +357,7 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 			if tracks {
 				parent, _, _ := strings.Cut(strings.TrimPrefix(key, sidecarPrefix), "|")
 				if entries[parent] != desired[parent] {
-					fail(item, errors.New("sidecar: media link failed"))
+					fail(key, item, errors.New("sidecar: media link failed"))
 					if old, ok := previous[key]; ok && old.LogicalPath == item.LogicalPath {
 						entries[key] = old
 					}
@@ -365,8 +371,8 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 				written++
 				continue
 			}
-			if err := r.writeLink(item, previousItem(old, sameLogicalPath), dirs, !tracks); err != nil {
-				fail(item, err)
+			if err := r.writeLink(item, previousItem(old, sameLogicalPath), dirs); err != nil {
+				fail(key, item, err)
 				if sameLogicalPath {
 					entries[key] = old
 				}
@@ -398,7 +404,7 @@ func (r *Reconciler) ReconcileLockedWith(ctx context.Context, plan topology.Plan
 	var artwork map[string]artworkFile
 	if options.Artwork != nil {
 		var paths []string
-		artwork, paths = r.syncArtwork(ctx, options.Artwork, options.TrustUnchanged, &result)
+		artwork, paths = r.syncArtwork(ctx, options.Artwork, options.TrustUnchanged, allowArtworkRemoval, &result)
 		changedPaths = append(changedPaths, paths...)
 	}
 	// Finish recording completed filesystem operations even if the caller's
@@ -552,7 +558,6 @@ type targetValidator struct {
 	// listed holds each folder's entries by name with their type bits, or
 	// nil for a folder that could not be read.
 	listed map[string]map[string]fs.FileMode
-	tracks map[string][]string
 }
 
 type resolution struct {
@@ -561,7 +566,7 @@ type resolution struct {
 }
 
 func newTargetValidator(roots []string) *targetValidator {
-	return &targetValidator{roots: roots, resolved: make(map[string]resolution), listed: make(map[string]map[string]fs.FileMode), tracks: make(map[string][]string)}
+	return &targetValidator{roots: roots, resolved: make(map[string]resolution), listed: make(map[string]map[string]fs.FileMode)}
 }
 
 func (v *targetValidator) list(dir string) {
@@ -572,9 +577,6 @@ func (v *targetValidator) list(dir string) {
 			entries = make(map[string]fs.FileMode, len(list))
 			for _, entry := range list {
 				entries[entry.Name()] = entry.Type()
-				if (entry.Type().IsRegular() || entry.Type()&os.ModeSymlink != 0) && IsSidecar(entry.Name()) {
-					v.tracks[dir] = append(v.tracks[dir], entry.Name())
-				}
 			}
 		}
 		v.listed[dir] = entries
@@ -737,7 +739,7 @@ func previousItem(item ManifestItem, owned bool) *ManifestItem {
 // checked, so the links of a season do not each check the same folders again.
 type verifiedDirs map[string]struct{}
 
-func (r *Reconciler) writeLink(item ManifestItem, previous *ManifestItem, dirs verifiedDirs, allowAdopt bool) error {
+func (r *Reconciler) writeLink(item ManifestItem, previous *ManifestItem, dirs verifiedDirs) error {
 	linkPath, err := r.logicalPath(item.LogicalPath)
 	if err != nil {
 		return err
@@ -764,11 +766,11 @@ func (r *Reconciler) writeLink(item ManifestItem, previous *ManifestItem, dirs v
 	}
 	if info, err := os.Lstat(linkPath); err == nil {
 		if info.Mode()&fs.ModeSymlink == 0 {
-			return fmt.Errorf("%w: %s is not a symlink", ErrPathConflict, item.LogicalPath)
+			return fmt.Errorf("%w: %s is not a symlink", ErrNotOwned, item.LogicalPath)
 		}
 		// An interrupted run can leave a correct link that the manifest does not
 		// record yet. It already matches, so adopt it.
-		if (allowAdopt || previous != nil) && r.linkMatches(item.LogicalPath, item.TargetPath) {
+		if r.linkMatches(item.LogicalPath, item.TargetPath) {
 			return nil
 		}
 		if previous == nil {

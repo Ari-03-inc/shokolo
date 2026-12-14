@@ -325,26 +325,47 @@ func (c *Client) Version(ctx context.Context) (VersionSet, error) {
 	if err := c.get(ctx, "/Init/Version", nil, &result); err != nil {
 		return VersionSet{}, err
 	}
-	if result.Server.major() < 1 {
+	if major, _ := result.Server.majorMinor(); major < 1 {
 		return VersionSet{}, fmt.Errorf("shoko: invalid server version %q", result.Server.Version)
 	}
 	c.version = &result
 	return result, nil
 }
 
-func (v Version) major() int {
-	major, _, _ := strings.Cut(strings.TrimPrefix(v.Version, "v"), ".")
-	n, err := strconv.Atoi(major)
-	if err != nil {
-		return 0
+func (v Version) majorMinor() (int, int) {
+	first, rest, _ := strings.Cut(strings.TrimPrefix(v.Version, "v"), ".")
+	second, _, _ := strings.Cut(rest, ".")
+	major, majorErr := strconv.Atoi(first)
+	minor, minorErr := strconv.Atoi(second)
+	if majorErr != nil || minorErr != nil || minor < 0 {
+		return 0, 0
 	}
-	return n
+	return major, minor
+}
+
+func (c *Client) atLeast(ctx context.Context, major, minor int) (bool, error) {
+	v, err := c.Version(ctx)
+	if err != nil {
+		return false, err
+	}
+	maj, min := v.Server.majorMinor()
+	return maj > major || maj == major && min >= minor, nil
+}
+
+// Older servers compare the raw resume position to milliseconds, so sending
+// ticks can mark even a short pause as a completed play.
+func (c *Client) SupportsTickResume(ctx context.Context) (bool, error) {
+	return c.atLeast(ctx, 5, 2)
+}
+
+// Shoko rejected negative votes before 5.3.
+func (c *Client) SupportsVoteRemoval(ctx context.Context) (bool, error) {
+	return c.atLeast(ctx, 5, 3)
 }
 
 // SupportsOrderings only selects AniDB fallback after a successful version probe.
 func (c *Client) SupportsOrderings(ctx context.Context) (bool, error) {
-	v, err := c.Version(ctx)
-	return v.Server.major() >= 6, err
+	return c.atLeast(ctx, 6, 0)
 }
 
 func (c *Client) SeriesRelations(ctx context.Context, id int) ([]SeriesRelation, error) {
