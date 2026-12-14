@@ -684,7 +684,7 @@ func TestCommitSyncsThemesAfterTheStepBudget(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(fake.handler))
 	defer server.Close()
 	client, _ := shoko.NewClient(shoko.Config{BaseURL: server.URL, APIKey: "key"})
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: outputRoot, StateDir: t.TempDir(), AllowedSourceRoots: []string{media}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: outputRoot, StateDir: t.TempDir(), AllowedSourceRoots: []string{media}, ThemeSync: true})
 	if err != nil {
 		t.Fatal(err)
 	}

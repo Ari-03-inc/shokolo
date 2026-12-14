@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"github.com/Ari-03-inc/shokolo/internal/vfs"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -179,7 +181,10 @@ func TestPreferredOrderingFromCrawlToMetadata(t *testing.T) {
 		t.Fatal(versionReads.Load(), orderReads.Load())
 	}
 	excluded.Store(true)
-	out, err = rt.engine.Apply(ctx, reconcile.Changes{Series: []int{7}})
+	if _, err = rt.engine.Apply(ctx, reconcile.Changes{Series: []int{7}}); !errors.Is(err, vfs.ErrMassDeletionBlocked) {
+		t.Fatal(err)
+	}
+	out, err = rt.engine.StepWith(ctx, 0, true)
 	if err != nil || len(out.Plan.Entries) != 0 || len(out.Plan.Diagnostics) != 1 || !strings.Contains(out.Plan.Diagnostics[0].Message, "exclude_tags") {
 		t.Fatal(out, err)
 	}

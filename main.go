@@ -227,7 +227,7 @@ func newConfiguredState(entries []*pluginv1.ConfigEntry) (configuredState, error
 		sourceRoots = append(sourceRoots, root)
 	}
 	sort.Strings(sourceRoots)
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: cfg.VFSRoot, StateDir: cfg.StateDir, AllowedSourceRoots: sourceRoots})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: cfg.VFSRoot, StateDir: cfg.StateDir, AllowedSourceRoots: sourceRoots, ThemeSync: cfg.ThemeSync, ThemeWriteBack: cfg.ThemeWriteBack})
 	if err != nil {
 		return configuredState{}, err
 	}
@@ -272,6 +272,9 @@ const (
 // It does nothing if a crawl is already running, or if engine belongs to
 // settings that have since been replaced.
 func (s *runtimeServer) startBackgroundCrawl(engine *reconcile.Engine) {
+	s.continueCrawl(engine, false)
+}
+func (s *runtimeServer) continueCrawl(engine *reconcile.Engine, force bool) {
 	s.crawlMu.Lock()
 	defer s.crawlMu.Unlock()
 	if s.crawlCancel != nil {
@@ -287,7 +290,7 @@ func (s *runtimeServer) startBackgroundCrawl(engine *reconcile.Engine) {
 	s.crawlCancel = cancel
 	s.crawlErr = nil
 	go func() {
-		err := runCrawlToCompletion(ctx, engine)
+		err := runCrawlToCompletion(ctx, engine, force)
 		s.crawlMu.Lock()
 		defer s.crawlMu.Unlock()
 		// A canceled context means a reconfigure, and a newer engine owns the VFS.
@@ -299,9 +302,9 @@ func (s *runtimeServer) startBackgroundCrawl(engine *reconcile.Engine) {
 	}()
 }
 
-func runCrawlToCompletion(ctx context.Context, engine *reconcile.Engine) error {
+func runCrawlToCompletion(ctx context.Context, engine *reconcile.Engine, force bool) error {
 	for {
-		outcome, err := engine.Step(ctx, backgroundStepBudget)
+		outcome, err := engine.StepWith(ctx, backgroundStepBudget, force)
 		if err != nil {
 			if ctx.Err() == nil {
 				fmt.Fprintf(os.Stderr, "shokolo: background crawl failed: %v\n", err)
@@ -990,11 +993,12 @@ func (s *scheduledTaskServer) Run(ctx context.Context, req *pluginv1.RunSchedule
 		}
 		return &pluginv1.RunScheduledTaskResponse{Output: output}, nil
 	}
-	dryRun := false
+	dryRun, force := false, false
 	if req.GetInput() != nil {
 		if value, ok := req.GetInput().AsMap()["dry_run"].(bool); ok {
 			dryRun = value
 		}
+		force, _ = req.GetInput().AsMap()["force_mass_delete"].(bool)
 	}
 	if !dryRun {
 		if err := s.runtime.takeBackgroundCrawlError(); err != nil {
@@ -1030,7 +1034,7 @@ func (s *scheduledTaskServer) Run(ctx context.Context, req *pluginv1.RunSchedule
 			if budget == 0 {
 				budget = scheduledStepBudget
 			}
-			outcome, err = engine.Step(ctx, budget)
+			outcome, err = engine.StepWith(ctx, budget, force)
 			if err != nil {
 				return nil, err
 			}
@@ -1042,7 +1046,7 @@ func (s *scheduledTaskServer) Run(ctx context.Context, req *pluginv1.RunSchedule
 		if complete {
 			logReconcileFailures(result)
 		} else {
-			s.runtime.startBackgroundCrawl(engine)
+			s.runtime.continueCrawl(engine, force)
 		}
 	}
 	output, err := taskOutput(dryRun, complete, phase, filesFetched, seriesFetched, episodesFetched, plan, result)
@@ -1229,7 +1233,7 @@ func (s *scanSourceServer) PollChanges(ctx context.Context, req *pluginv1.PollCh
 	// the media folders without waiting for the next reconcile. It runs after
 	// the poll answers, and checks only VFS folders that changed; the paths it
 	// changes are reported by a later poll.
-	if s.runtime.themeSyncDue() {
+	if reconciler.ThemeSyncEnabled() && s.runtime.themeSyncDue() {
 		s.runtime.startThemeSync(reconciler)
 	}
 	if marker == "" {
@@ -1297,6 +1301,9 @@ func (s *runtimeServer) themeSyncDue() bool {
 func firstPoll(ctx context.Context, reconciler *vfs.Reconciler, repair bool) (*pluginv1.PollChangesResponse, error) {
 	_, tail, err := reconciler.Store().Changes(ctx, "")
 	if err != nil {
+		return nil, err
+	}
+	if err := reconciler.Store().ObserveCursor(ctx, tail.Sequence); err != nil {
 		return nil, err
 	}
 	response := &pluginv1.PollChangesResponse{NextMarker: tail.String()}
@@ -1394,7 +1401,7 @@ func runBootstrap(args []string) error {
 		sourceRoots = append(sourceRoots, root)
 	}
 	sort.Strings(sourceRoots)
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: cfg.VFSRoot, StateDir: cfg.StateDir, AllowedSourceRoots: sourceRoots})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: cfg.VFSRoot, StateDir: cfg.StateDir, AllowedSourceRoots: sourceRoots, ThemeSync: cfg.ThemeSync, ThemeWriteBack: cfg.ThemeWriteBack})
 	if err != nil {
 		return err
 	}

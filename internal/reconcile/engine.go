@@ -22,6 +22,7 @@ import (
 
 const (
 	shokoPageSize      = 1000
+	maxCrawlErrors     = 5
 	defaultConcurrency = 8
 )
 
@@ -121,6 +122,11 @@ func (e *Engine) Pending(ctx context.Context) (bool, error) {
 // remains on disk for the next scheduled task or PollChanges call. A zero
 // budget means run until completion (the bootstrap command uses this mode).
 func (e *Engine) Step(ctx context.Context, budget time.Duration) (Outcome, error) {
+	return e.StepWith(ctx, budget, false)
+}
+
+// StepWith scopes the deletion override to this invocation and its explicit continuations.
+func (e *Engine) StepWith(ctx context.Context, budget time.Duration, forceMassDelete bool) (Outcome, error) {
 	if e == nil || e.client == nil || e.reconciler == nil {
 		return Outcome{}, errors.New("reconcile: engine is not configured")
 	}
@@ -181,7 +187,7 @@ func (e *Engine) Step(ctx context.Context, budget time.Duration) (Outcome, error
 				// step's: it can take minutes on a slow share, and work
 				// after the links, such as the theme sync, stops at a
 				// deadline, which would leave it undone every time.
-				plan, result, err := e.commit(ctx, locked, state, false)
+				plan, result, err := e.commit(ctx, locked, state, vfs.ReconcileOptions{ForceMassDelete: forceMassDelete})
 				if err != nil {
 					if isBudgetExpiry(stepCtx, ctx, err) {
 						outcome = e.progress(state)
@@ -206,6 +212,12 @@ func (e *Engine) Step(ctx context.Context, budget time.Duration) (Outcome, error
 			// A failed batch still records the lookups in it that succeeded.
 			dirty = true
 			if err != nil {
+				if ctx.Err() == nil {
+					state.ConsecutiveErrors++
+					if state.ConsecutiveErrors >= maxCrawlErrors {
+						return errors.Join(fmt.Errorf("reconcile: discarded stalled %s checkpoint after %d failures: %v", state.Phase, maxCrawlErrors, err), locked.Store().ClearCrawl())
+					}
+				}
 				saveErr := persist()
 				if isBudgetExpiry(stepCtx, ctx, err) {
 					outcome = e.progress(state)
@@ -213,6 +225,7 @@ func (e *Engine) Step(ctx context.Context, budget time.Duration) (Outcome, error
 				}
 				return errors.Join(err, saveErr)
 			}
+			state.ConsecutiveErrors = 0
 			// Checkpoint each phase transition, including a deferred commit.
 			if state.Phase != before || time.Since(lastSave) >= stateSaveInterval {
 				if err := persist(); err != nil {
@@ -250,6 +263,8 @@ func (e *Engine) fetch(ctx context.Context, c *crawlState) error {
 		return e.fetchFolders(ctx, c)
 	case phaseFiles:
 		return e.fetchFilePage(ctx, c)
+	case phaseConfirm:
+		return e.confirmFiles(ctx, c)
 	case phaseSeries:
 		return e.fetchSeries(ctx, c)
 	case phaseGroups:
@@ -319,8 +334,24 @@ func (e *Engine) fetchFolders(ctx context.Context, state *crawlState) error {
 }
 
 func (e *Engine) fetchFilePage(ctx context.Context, state *crawlState) error {
+	if state.fileIndex == nil {
+		state.fileIndex = make(map[int]int, len(state.Files))
+		for i, file := range state.Files {
+			state.fileIndex[file.ID] = i
+		}
+	}
 	if state.FolderIndex >= len(state.FolderIDs) {
-		e.prepareGraph(state)
+		ids, err := e.reconciler.Store().SnapshotIDs("file")
+		if err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if _, ok := state.fileIndex[id]; !ok {
+				state.Unlisted = append(state.Unlisted, id)
+			}
+		}
+		state.fileIndex = nil
+		state.Phase = phaseConfirm
 		return nil
 	}
 	folderID := state.FolderIDs[state.FolderIndex]
@@ -332,7 +363,17 @@ func (e *Engine) fetchFilePage(ctx context.Context, state *crawlState) error {
 	if err != nil {
 		return err
 	}
-	state.Files = append(state.Files, files...)
+	if len(files) == 0 && state.FolderFiles[folderID] < total {
+		return fmt.Errorf("reconcile: empty page %d in folder %d after %d of %d files", page, folderID, state.FolderFiles[folderID], total)
+	}
+	for _, file := range files {
+		if i, seen := state.fileIndex[file.ID]; seen {
+			state.Files[i] = file
+			continue
+		}
+		state.fileIndex[file.ID] = len(state.Files)
+		state.Files = append(state.Files, file)
+	}
 	if state.FolderFiles == nil {
 		state.FolderFiles = make(map[int]int)
 	}
@@ -352,9 +393,26 @@ func (e *Engine) fetchFilePage(ctx context.Context, state *crawlState) error {
 	} else {
 		state.NextFilePage[folderID] = page + 1
 	}
-	if state.FolderIndex >= len(state.FolderIDs) {
-		e.prepareGraph(state)
+	return nil
+}
+
+// Imports can move files between pages. Confirm omissions in resumable batches.
+func (e *Engine) confirmFiles(ctx context.Context, c *crawlState) error {
+	if len(c.Unlisted) == 0 {
+		e.prepareGraph(c)
+		return nil
 	}
+	ids := c.Unlisted[:min(e.concurrency, len(c.Unlisted))]
+	files, err := fetchAll(ctx, e.concurrency, ids, e.client.File)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if f := files[id]; !f.missing && e.inMappedFolder(f.value) {
+			c.Files = append(c.Files, f.value)
+		}
+	}
+	c.Unlisted = c.Unlisted[len(ids):]
 	return nil
 }
 
@@ -402,8 +460,12 @@ func (e *Engine) fetchSeries(ctx context.Context, state *crawlState) error {
 	results := e.fetchSeriesBatch(ctx, pending)
 	var firstErr error
 	for _, item := range results {
+		if shoko.IsNotFound(item.err) || shoko.IsHidden(item.err) {
+			state.SeriesDone[item.id] = true
+			continue
+		}
 		if item.err != nil {
-			if firstErr == nil && !errors.Is(item.err, context.Canceled) && !errors.Is(item.err, context.DeadlineExceeded) {
+			if firstErr == nil {
 				firstErr = item.err
 			}
 			continue
@@ -477,8 +539,12 @@ func (e *Engine) fetchGroups(ctx context.Context, state *crawlState) error {
 	results := e.fetchGroupBatch(ctx, pending)
 	var firstErr error
 	for _, item := range results {
+		if shoko.IsNotFound(item.err) || shoko.IsHidden(item.err) {
+			state.GroupDone[item.id] = true
+			continue
+		}
 		if item.err != nil {
-			if firstErr == nil && !errors.Is(item.err, context.Canceled) && !errors.Is(item.err, context.DeadlineExceeded) {
+			if firstErr == nil {
 				firstErr = item.err
 			}
 			continue
@@ -592,8 +658,12 @@ func (e *Engine) fetchEpisodes(ctx context.Context, state *crawlState) error {
 	sort.Slice(resultList, func(i, j int) bool { return resultList[i].id < resultList[j].id })
 	var firstErr error
 	for _, item := range resultList {
+		if shoko.IsNotFound(item.err) || shoko.IsHidden(item.err) {
+			state.EpisodeDone[item.id] = true
+			continue
+		}
 		if item.err != nil {
-			if firstErr == nil && !errors.Is(item.err, context.Canceled) && !errors.Is(item.err, context.DeadlineExceeded) {
+			if firstErr == nil {
 				firstErr = item.err
 			}
 			continue
@@ -619,7 +689,8 @@ func (e *Engine) fetchEpisodes(ctx context.Context, state *crawlState) error {
 // every link and syncs every theme folder; an incremental one, for changes
 // Shoko reported, checks only links that change and syncs themes only in the
 // show and season folders they are in.
-func (e *Engine) commit(ctx context.Context, locked *vfs.Reconciler, state *crawlState, incremental bool) (topology.Plan, vfs.Result, error) {
+func (e *Engine) commit(ctx context.Context, locked *vfs.Reconciler, state *crawlState, opts vfs.ReconcileOptions) (topology.Plan, vfs.Result, error) {
+	incremental := opts.TrustUnchanged
 	prior, err := locked.Store().Slots()
 	if err != nil {
 		return topology.Plan{}, vfs.Result{}, err
@@ -632,12 +703,16 @@ func (e *Engine) commit(ctx context.Context, locked *vfs.Reconciler, state *craw
 	if err != nil {
 		return plan, vfs.Result{}, err
 	}
-	result, err := locked.ReconcileLockedWith(ctx, plan, false, vfs.ReconcileOptions{TrustUnchanged: incremental, Commit: publish})
+	opts.Commit = publish
+	result, err := locked.ReconcileLockedWith(ctx, plan, false, opts)
 	if err != nil {
 		return plan, result, err
 	}
 	if afterReconcileHook != nil {
 		afterReconcileHook()
+	}
+	if !locked.ThemeSyncEnabled() {
+		return plan, result, nil
 	}
 	var only map[string]bool
 	if incremental {

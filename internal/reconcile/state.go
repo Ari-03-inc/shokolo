@@ -24,6 +24,7 @@ type phase string
 const (
 	phaseFolders  phase = "folders"
 	phaseFiles    phase = "files"
+	phaseConfirm  phase = "confirm"
 	phaseSeries   phase = "series"
 	phaseGroups   phase = "groups"
 	phaseEpisodes phase = "episodes"
@@ -35,19 +36,22 @@ const (
 // stopped between any two API calls, the next invocation can resume without
 // asking Shoko to repeat pages that were already committed here.
 type crawlState struct {
-	revision        string
-	SeriesOrderings map[int]shoko.SeriesOrdering `json:"series_orderings"`
-	SeriesTags      map[int][]shoko.Tag          `json:"series_tags"`
-	LayoutIndex     int                          `json:"layout_index"`
-	LayoutIDs       []int                        `json:"layout_ids"`
-	hashes          map[state.Record][32]byte
-	Version         int                         `json:"version"`
-	Fingerprint     string                      `json:"fingerprint"`
-	Phase           phase                       `json:"phase"`
-	FolderIDs       []int                       `json:"folder_ids"`
-	FolderIndex     int                         `json:"folder_index"`
-	ManagedFolders  map[int]shoko.ManagedFolder `json:"managed_folders"`
-	NextFilePage    map[int]int                 `json:"next_file_page"`
+	revision          string
+	ConsecutiveErrors int
+	Unlisted          []int
+	fileIndex         map[int]int
+	SeriesOrderings   map[int]shoko.SeriesOrdering `json:"series_orderings"`
+	SeriesTags        map[int][]shoko.Tag          `json:"series_tags"`
+	LayoutIndex       int                          `json:"layout_index"`
+	LayoutIDs         []int                        `json:"layout_ids"`
+	hashes            map[state.Record][32]byte
+	Version           int                         `json:"version"`
+	Fingerprint       string                      `json:"fingerprint"`
+	Phase             phase                       `json:"phase"`
+	FolderIDs         []int                       `json:"folder_ids"`
+	FolderIndex       int                         `json:"folder_index"`
+	ManagedFolders    map[int]shoko.ManagedFolder `json:"managed_folders"`
+	NextFilePage      map[int]int                 `json:"next_file_page"`
 	// FolderFiles counts the files read from each folder so far.
 	FolderFiles map[int]int           `json:"folder_files,omitempty"`
 	Files       []shoko.File          `json:"files"`

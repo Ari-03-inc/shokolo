@@ -100,3 +100,21 @@ func (tx *Tx) SaveSnapshot(revision string, full bool, changed map[Record][]byte
 	_, err = tx.sql.Exec("DELETE FROM crawl_state")
 	return err
 }
+
+// SnapshotIDs reads only positive entity keys, excluding legacy duplicate rows.
+func (s *Store) SnapshotIDs(kind string) ([]int, error) {
+	rows, err := s.db.Query("SELECT id FROM snapshot WHERE kind=? AND id>0 ORDER BY id", kind)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int
+	for rows.Next() {
+		var id int
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}

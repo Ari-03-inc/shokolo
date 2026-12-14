@@ -23,7 +23,7 @@ type Connection struct {
 	BaseURL string
 	// ImageMode decides where Silo downloads Shoko images from. Silo only
 	// downloads artwork from public addresses, so a Shoko server on a private
-	// network needs ImagePublicURL or ImageS3 for Silo to cache its artwork.
+	// network can use ImageLocal, ImagePublicURL or ImageS3.
 	ImageMode        ImageMode
 	ImageBaseURL     string
 	ImageS3          S3
@@ -33,7 +33,8 @@ type Connection struct {
 	ManagedFolderMap map[int]string
 	// LiveUpdates listens to Shoko's events to update the VFS as soon as
 	// Shoko changes, instead of only when the reconcile task runs.
-	LiveUpdates bool
+	LiveUpdates               bool
+	ThemeSync, ThemeWriteBack bool
 	// SiloBaseURL and SiloAPIKey, both optional, let the plugin ask Silo to
 	// refresh a show when its Shoko metadata or artwork changes. The key must
 	// belong to an administrator.
@@ -118,6 +119,8 @@ func decodeRaw(raw map[string]any) (Connection, error) {
 		VFSRoot:                stringValue(raw, "vfs_root"),
 		StateDir:               stringValue(raw, "state_dir"),
 		ManagedFolderMap:       make(map[int]string),
+		ThemeSync:              boolValue(raw, "theme_sync", false),
+		ThemeWriteBack:         boolValue(raw, "theme_write_back", false),
 		LiveUpdates:            boolValue(raw, "live_updates", true),
 		SiloBaseURL:            strings.TrimRight(stringValue(raw, "silo_base_url"), "/"),
 		SiloAPIKey:             stringValue(raw, "silo_api_key"),
@@ -204,7 +207,8 @@ const (
 	ImagePublicURL ImageMode = "public_url"
 	// ImageS3 copies each image into an S3 bucket and gives Silo a presigned
 	// link to the copy.
-	ImageS3 ImageMode = "s3"
+	ImageS3    ImageMode = "s3"
+	ImageLocal ImageMode = "local"
 )
 
 // S3 names the bucket for ImageS3.
@@ -261,7 +265,7 @@ func (c Connection) Validate() error {
 		return err
 	}
 	switch c.ImageMode {
-	case ImageDirect:
+	case ImageDirect, ImageLocal:
 	case ImagePublicURL:
 		if c.ImageBaseURL == "" {
 			return errors.New("shokolo: image_base_url is required for the public image URL mode")

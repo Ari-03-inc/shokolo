@@ -172,7 +172,7 @@
       "key": "connection",
       "title": "Shokolo connection",
       "description": "Shoko connection and VFS path policy. The API key is encrypted by Silo.",
-      "json_schema": "{\"type\":\"object\",\"properties\":{\"base_url\":{\"type\":\"string\",\"format\":\"uri\",\"minLength\":1},\"image_mode\":{\"type\":\"string\",\"enum\":[\"direct\",\"public_url\",\"s3\"]},\"image_base_url\":{\"type\":\"string\"},\"s3_endpoint\":{\"type\":\"string\"},\"s3_region\":{\"type\":\"string\"},\"s3_bucket\":{\"type\":\"string\"},\"s3_prefix\":{\"type\":\"string\"},\"s3_access_key_id\":{\"type\":\"string\"},\"s3_secret_access_key\":{\"type\":\"string\"},\"api_key\":{\"type\":\"string\",\"minLength\":1},\"vfs_root\":{\"type\":\"string\",\"minLength\":1},\"managed_folder_map\":{\"type\":\"string\",\"minLength\":2},\"live_updates\":{\"type\":\"boolean\"},\"emit_external_episode_ids\":{\"type\":\"boolean\",\"default\":true},\"title_language\":{\"type\":\"string\"},\"overview_language\":{\"type\":\"string\"},\"include_tags\":{\"type\":\"string\"},\"exclude_tags\":{\"type\":\"string\"},\"short_season_titles\":{\"type\":\"boolean\"},\"silo_base_url\":{\"type\":\"string\"},\"silo_api_key\":{\"type\":\"string\"},\"introdb_api_key\":{\"type\":\"string\"},\"animap\":{\"type\":\"boolean\"},\"state_dir\":{\"type\":\"string\"}},\"required\":[\"base_url\",\"api_key\",\"vfs_root\",\"managed_folder_map\"],\"additionalProperties\":false}",
+      "json_schema": "{\"type\":\"object\",\"properties\":{\"base_url\":{\"type\":\"string\",\"format\":\"uri\",\"minLength\":1},\"image_mode\":{\"type\":\"string\",\"enum\":[\"direct\",\"public_url\",\"s3\",\"local\"]},\"image_base_url\":{\"type\":\"string\"},\"s3_endpoint\":{\"type\":\"string\"},\"s3_region\":{\"type\":\"string\"},\"s3_bucket\":{\"type\":\"string\"},\"s3_prefix\":{\"type\":\"string\"},\"s3_access_key_id\":{\"type\":\"string\"},\"s3_secret_access_key\":{\"type\":\"string\"},\"api_key\":{\"type\":\"string\",\"minLength\":1},\"vfs_root\":{\"type\":\"string\",\"minLength\":1},\"managed_folder_map\":{\"type\":\"string\",\"minLength\":2},\"live_updates\":{\"type\":\"boolean\"},\"emit_external_episode_ids\":{\"type\":\"boolean\",\"default\":true},\"title_language\":{\"type\":\"string\"},\"overview_language\":{\"type\":\"string\"},\"include_tags\":{\"type\":\"string\"},\"exclude_tags\":{\"type\":\"string\"},\"short_season_titles\":{\"type\":\"boolean\"},\"silo_base_url\":{\"type\":\"string\"},\"silo_api_key\":{\"type\":\"string\"},\"introdb_api_key\":{\"type\":\"string\"},\"animap\":{\"type\":\"boolean\"},\"state_dir\":{\"type\":\"string\"},\"theme_sync\":{\"type\":\"boolean\",\"default\":false},\"theme_write_back\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"base_url\",\"api_key\",\"vfs_root\",\"managed_folder_map\"],\"additionalProperties\":false}",
       "required": true,
       "admin_form": {
         "fields": [
@@ -186,7 +186,7 @@
           {
             "key": "image_mode",
             "label": "Artwork source",
-            "description": "Where Silo downloads Shoko artwork from. Silo only caches artwork from public addresses, so if Shoko is on a private network, use a public image URL or an S3 bucket.",
+            "description": "Choose how Silo reads Shoko artwork. Use local VFS artwork for a private Shoko server.",
             "control": "ADMIN_FORM_CONTROL_SELECT",
             "default_value": "direct",
             "options": [
@@ -204,6 +204,11 @@
                 "value": "s3",
                 "label": "Copy to S3",
                 "description": "Copy each image into an S3 bucket with a public endpoint, and give Silo a signed link to the copy."
+              },
+              {
+                "value": "local",
+                "label": "Local VFS artwork",
+                "description": "Copy artwork into the VFS so Silo can read it on private networks."
               }
             ]
           },
@@ -407,6 +412,20 @@
             "description": "Look a Shoko episode's markers up where animap (github.com/cplieger/animap, ODbL 1.0) places its AniDB episode on TheTVDB, before Shoko's TMDB link. The plugin downloads animap's mapping, about 11 MB, from GitHub when it starts and checks for a new release once a day, keeping a copy in the local state directory.",
             "control": "ADMIN_FORM_CONTROL_SWITCH",
             "default_value": true
+          },
+          {
+            "key": "theme_sync",
+            "label": "Sync theme songs",
+            "description": "Copy themes from media folders to the VFS.",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "default_value": false
+          },
+          {
+            "key": "theme_write_back",
+            "label": "Write new themes to source folders",
+            "description": "When theme sync is enabled, also copy new VFS themes into writable source folders.",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "default_value": false
           }
         ]
       }

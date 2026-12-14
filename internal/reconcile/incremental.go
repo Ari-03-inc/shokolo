@@ -217,7 +217,7 @@ func (e *Engine) update(ctx context.Context, read func(*crawlState) error) (Outc
 				stale = true
 				return nil
 			}
-			plan, result, err := e.commit(ctx, locked, state, true)
+			plan, result, err := e.commit(ctx, locked, state, vfs.ReconcileOptions{TrustUnchanged: true})
 			if err != nil {
 				return err
 			}

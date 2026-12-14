@@ -157,8 +157,14 @@ func (s *Store) Update(ctx context.Context, fn func(*Tx) error) error {
 }
 
 func (s *Store) Get(key string, dest any) (bool, error) {
+	return decodeValue(s.db.QueryRow("SELECT value FROM kv_state WHERE key=?", key), dest)
+}
+func (tx *Tx) Get(key string, dest any) (bool, error) {
+	return decodeValue(tx.sql.QueryRow("SELECT value FROM kv_state WHERE key=?", key), dest)
+}
+func decodeValue(row *sql.Row, dest any) (bool, error) {
 	var data []byte
-	err := s.db.QueryRow("SELECT value FROM kv_state WHERE key=?", key).Scan(&data)
+	err := row.Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

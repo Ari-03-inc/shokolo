@@ -2,7 +2,7 @@ package vfs
 
 import (
 	"context"
-	"errors"
+
 	"os"
 	"path/filepath"
 	"testing"
@@ -27,6 +27,8 @@ func newThemeFixture(t *testing.T) *themeFixture {
 	f.vfsShow = filepath.Join(f.root, "Show (2020)")
 	write(t, filepath.Join(f.show, "01.mkv"), "video")
 	f.reconciler = newReconciler(t, f.root, f.media)
+	f.reconciler.config.ThemeSync = true
+	f.reconciler.config.ThemeWriteBack = true
 	plan := topology.Plan{Entries: []topology.Entry{link("e", "Show (2020)/Season 01/e.mkv", filepath.Join(f.show, "01.mkv"))}}
 	if _, err := f.reconciler.Reconcile(context.Background(), plan, false); err != nil {
 		t.Fatal(err)
@@ -107,8 +109,8 @@ func TestMediaFolderThemesAppearInTheVFS(t *testing.T) {
 	} {
 		vfsInfo := regularFile(t, filepath.Join(f.vfsShow, vfsName))
 		sourceInfo, _ := os.Stat(filepath.Join(f.show, source))
-		if !os.SameFile(vfsInfo, sourceInfo) {
-			t.Errorf("%s is not hardlinked to %s", vfsName, source)
+		if os.SameFile(vfsInfo, sourceInfo) {
+			t.Errorf("%s is hardlinked to %s", vfsName, source)
 		}
 	}
 	if _, err := os.Lstat(filepath.Join(f.vfsShow, "theme-music", "notes.mp3")); !os.IsNotExist(err) {
@@ -247,9 +249,6 @@ func TestRemovedPairCleansUpOnlyItsOwnCopies(t *testing.T) {
 }
 
 func TestThemesAreCopiedAcrossFilesystems(t *testing.T) {
-	previous := linkFile
-	linkFile = func(string, string) error { return errors.New("invalid cross-device link") }
-	defer func() { linkFile = previous }()
 
 	f := newThemeFixture(t)
 	write(t, filepath.Join(f.show, "theme.mp3"), "theme")

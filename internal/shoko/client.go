@@ -30,9 +30,10 @@ const (
 
 // HTTPError reports a non-2xx response from Shoko. Detail is already redacted.
 type HTTPError struct {
-	Endpoint   string
-	StatusCode int
-	Detail     string
+	Endpoint    string
+	StatusCode  int
+	Detail      string
+	ContentType string
 }
 
 func (e *HTTPError) Error() string {
@@ -166,10 +167,13 @@ func (c *Client) do(ctx context.Context, method, target, endpoint string, dst an
 		if len(detail) > 512 {
 			detail = detail[:512]
 		}
-		return &HTTPError{Endpoint: endpoint, StatusCode: response.StatusCode, Detail: detail}
+		return &HTTPError{Endpoint: endpoint, StatusCode: response.StatusCode, Detail: detail, ContentType: response.Header.Get("Content-Type")}
 	}
-	if dst == nil || len(bytes.TrimSpace(body)) == 0 || response.StatusCode == http.StatusNoContent {
+	if dst == nil || response.StatusCode == http.StatusNoContent {
 		return nil
+	}
+	if trimmed := bytes.TrimSpace(body); len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return fmt.Errorf("shoko: empty or null %s response", endpoint)
 	}
 	if err := json.Unmarshal(body, dst); err != nil {
 		return fmt.Errorf("shoko: decode %s response: %w", endpoint, err)
@@ -387,6 +391,9 @@ func (c *Client) FilesForManagedFolder(ctx context.Context, folderID int) ([]Fil
 		if err != nil {
 			return nil, err
 		}
+		if len(pageFiles) == 0 && len(files) < total {
+			return nil, fmt.Errorf("shoko: empty file page %d after %d of %d files", page, len(files), total)
+		}
 		files = append(files, pageFiles...)
 		// A short page only ends the list when Shoko gave no total, since a
 		// server may cap pages below the size asked for.
@@ -458,7 +465,12 @@ func IsRouteMissing(err error) bool {
 // user may not see because of its restricted tags.
 func IsHidden(err error) bool {
 	var httpErr *HTTPError
-	return errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusForbidden
+	if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusForbidden {
+		return false
+	}
+	detail := strings.TrimSpace(httpErr.Detail)
+	kind, _, _ := strings.Cut(strings.ToLower(httpErr.ContentType), ";")
+	return detail != "" && !strings.HasPrefix(detail, "<") && (kind == "" || kind == "text/plain" || strings.HasSuffix(kind, "json"))
 }
 
 func (c *Client) Series(ctx context.Context, seriesID int) (Series, error) {
@@ -515,6 +527,9 @@ func (c *Client) listEpisodes(ctx context.Context, seriesID int, sources ...stri
 		batch, total, err := c.episodesPage(ctx, seriesID, page, sources...)
 		if err != nil {
 			return nil, err
+		}
+		if len(batch) == 0 && len(episodes) < total {
+			return nil, fmt.Errorf("shoko: empty episode page %d after %d of %d episodes", page, len(episodes), total)
 		}
 		episodes = append(episodes, batch...)
 		if len(batch) == 0 || (total > 0 && len(episodes) >= total) || (total <= 0 && len(batch) < pageSize) {
@@ -889,7 +904,7 @@ func sortedIDs(values map[int]struct{}) []int {
 func decodePage[T any](raw json.RawMessage) ([]T, int, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return nil, 0, nil
+		return nil, 0, errors.New("empty or null page")
 	}
 	if trimmed[0] == '[' {
 		var list []T
@@ -901,6 +916,9 @@ func decodePage[T any](raw json.RawMessage) ([]T, int, error) {
 	var page listResult[T]
 	if err := json.Unmarshal(trimmed, &page); err != nil {
 		return nil, 0, err
+	}
+	if page.List == nil {
+		return nil, 0, errors.New("missing or null page list")
 	}
 	return page.List, page.Total, nil
 }
