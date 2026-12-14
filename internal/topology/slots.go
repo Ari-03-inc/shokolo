@@ -41,6 +41,7 @@ func reserve(prior SlotLedger) reservations {
 		priorSeasons: make(map[state.SlotKey][]state.Slot),
 	}
 	for key, slot := range prior {
+		wasTombstone := slot.Tombstone
 		slot.Tombstone = true
 		r.slots[key] = slot
 		if key.Kind == state.Folder {
@@ -51,7 +52,9 @@ func reserve(prior SlotLedger) reservations {
 		if key.Kind == state.Season {
 			pool.next = max(pool.next, slot.Number+1)
 			key.OrderingGroup = ""
-			r.priorSeasons[key] = append(r.priorSeasons[key], slot)
+			priorSlot := slot
+			priorSlot.Tombstone = wasTombstone
+			r.priorSeasons[key] = append(r.priorSeasons[key], priorSlot)
 		}
 	}
 	return r
@@ -127,9 +130,9 @@ func (r reservations) seasons(scope string, id int, groups []shoko.OrderingGroup
 	return seasons
 }
 
-// A replacement ordering inherits the series' published numbers in order.
-// If some keys still match, keep retired groups pinned for their return.
-// A temporary default slot can still transfer back after a multi-season fallback.
+// A replacement ordering inherits the series' live published numbers in order.
+// If no live slots are being replaced, all tombstones transfer when every key
+// is new, or only a temporary "default" slot when some keys already match.
 func (r reservations) inheritSeasons(prior []state.Slot, keys []state.SlotKey) {
 	if len(prior) == 0 {
 		return
@@ -143,15 +146,38 @@ func (r reservations) inheritSeasons(prior []state.Slot, keys []state.SlotKey) {
 	if len(missing) == 0 {
 		return
 	}
-	if len(missing) != len(keys) {
-		prior = slices.DeleteFunc(prior, func(slot state.Slot) bool {
-			return slot.OrderingGroup != "default" || slices.Contains(keys, slot.SlotKey)
-		})
+	var live, retired []state.Slot
+	for _, slot := range prior {
+		if slices.Contains(keys, slot.SlotKey) {
+			continue
+		}
+		if !slot.Tombstone {
+			live = append(live, slot)
+		} else {
+			retired = append(retired, slot)
+		}
 	}
-	slices.SortFunc(prior, func(a, b state.Slot) int { return cmp.Compare(a.Number, b.Number) })
-	for i, slot := range prior[:min(len(prior), len(missing))] {
+	var chosen []state.Slot
+	switch {
+	case len(live) > 0:
+		chosen = live
+	case len(missing) == len(keys):
+		chosen = retired
+	default:
+		for _, slot := range retired {
+			if slot.OrderingGroup == "default" {
+				chosen = append(chosen, slot)
+			}
+		}
+	}
+	if len(chosen) == 0 {
+		return
+	}
+	slices.SortFunc(chosen, func(a, b state.Slot) int { return cmp.Compare(a.Number, b.Number) })
+	for i, slot := range chosen[:min(len(chosen), len(missing))] {
 		delete(r.slots, slot.SlotKey)
 		slot.SlotKey = missing[i]
+		slot.Tombstone = true
 		r.slots[slot.SlotKey] = slot
 	}
 }

@@ -189,6 +189,74 @@ func TestSeasonSlotsFollowReplacementOrderings(t *testing.T) {
 	}
 }
 
+func TestSeasonSlotToggleAndLivePreference(t *testing.T) {
+	// Toggle between two named orderings of different sizes inside a group:
+	// anidb-1 -> tmdb-1..3 -> anidb-1 -> tmdb-1..3 keeps tmdb-1=1, tmdb-2=3, tmdb-3=4.
+	s := singleFileSnapshot("show.mkv", "Show")
+	s.Series[8] = member(8, "TV")
+	s.Groups = map[int]shoko.Group{3: {Name: "Show"}}
+	s.GroupSeries = map[int][]int{3: {7, 8}}
+	s.SeriesOrderings = make(map[int]shoko.SeriesOrdering)
+	policy := Policy{VFSRoot: "/vfs", ManagedFolderMap: map[int]string{1: "/media"}}
+	step := func(groups ...shoko.OrderingGroup) Plan {
+		t.Helper()
+		s.SeriesOrderings[7] = shoko.SeriesOrdering{Groups: groups}
+		p, err := Build(s, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy.PriorSlots = p.Slots
+		return p
+	}
+	anidb1 := shoko.OrderingGroup{ID: "anidb-1", SeasonNumber: 1}
+	tmdb1 := shoko.OrderingGroup{ID: "tmdb-1", SeasonNumber: 1}
+	tmdb2 := shoko.OrderingGroup{ID: "tmdb-2", SeasonNumber: 2}
+	tmdb3 := shoko.OrderingGroup{ID: "tmdb-3", SeasonNumber: 3}
+
+	step(anidb1)
+	step(tmdb1, tmdb2, tmdb3)
+	step(anidb1)
+	final := step(tmdb1, tmdb2, tmdb3)
+	for id, want := range map[string]int{"tmdb-1": 1, "tmdb-2": 3, "tmdb-3": 4} {
+		key := state.SlotKey{Scope: "group:3", Kind: state.Season, ShokoID: 7, OrderingGroup: id}
+		if got := final.Slots[key]; got.Number != want || got.Tombstone {
+			t.Fatalf("group %s: got %+v, want live season %d", id, got, want)
+		}
+	}
+	if len(final.Entries) != 1 || final.Entries[0].SeasonNumber != 1 {
+		t.Fatalf("expected file to stay in Season 01, got %+v", final.Entries)
+	}
+
+	// Replacement ordering must inherit the live season rather than a retired tombstone:
+	// [a-1, a-2] -> [a-2] -> [c-1] keeps c-1 at Season 02.
+	s2 := singleFileSnapshot("show.mkv", "Show")
+	s2.SeriesOrderings = make(map[int]shoko.SeriesOrdering)
+	p2 := Policy{VFSRoot: "/vfs", ManagedFolderMap: map[int]string{1: "/media"}}
+	step2 := func(groups ...shoko.OrderingGroup) Plan {
+		t.Helper()
+		s2.SeriesOrderings[7] = shoko.SeriesOrdering{Groups: groups}
+		p, err := Build(s2, p2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p2.PriorSlots = p.Slots
+		return p
+	}
+	a1 := shoko.OrderingGroup{ID: "a-1", SeasonNumber: 1}
+	a2 := shoko.OrderingGroup{ID: "a-2", SeasonNumber: 2}
+	c1 := shoko.OrderingGroup{ID: "c-1", SeasonNumber: 1}
+	step2(a1, a2)
+	step2(a2)
+	replaced := step2(c1)
+	cKey := state.SlotKey{Scope: "series:7", Kind: state.Season, ShokoID: 7, OrderingGroup: "c-1"}
+	if got := replaced.Slots[cKey]; got.Number != 2 || got.Tombstone {
+		t.Fatalf("expected c-1 to inherit live season 2, got %+v", got)
+	}
+	if len(replaced.Entries) != 1 || replaced.Entries[0].SeasonNumber != 2 {
+		t.Fatalf("expected file to stay in Season 02, got %+v", replaced.Entries)
+	}
+}
+
 func TestRecreatedGroupReleasesFolderAndRevivalKeepsNewOwner(t *testing.T) {
 	s := singleFileSnapshot("show.mkv", "Show")
 	s.Groups = map[int]shoko.Group{3: {Name: "Show"}}
