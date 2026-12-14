@@ -21,7 +21,7 @@ func classify(series shoko.Series) (kind Kind, known bool) {
 		switch strings.ToLower(strings.TrimSpace(series.AniDB.Type)) {
 		case "movie":
 			return KindMovie, true
-		case "tv", "ova", "web", "tvspecial", "musicvideo":
+		case "tv", "ova", "web", "tvspecial", "musicvideo", "other", "tvshort", "tvseries":
 			return KindEpisode, true
 		}
 	}

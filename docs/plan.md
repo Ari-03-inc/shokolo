@@ -55,24 +55,24 @@ Importing v0.9.0 and auditing every package line by line changed the scope of th
 
 1. **Deterministic Movie vs. Series Classification (`internal/topology/classify.go`):**
    - Classify `AniDB.Type == "Movie"` as `KindMovie` (whether standalone like *Your Name.* or part of a franchise group) and exclude films from TV season numbering so franchise sequels never shift.
-   - Keep `TV`, `OVA`, `Web`, `TVSpecial`, and `MusicVideo` under `Series/` (a single-episode OVA stays TV unless explicitly overridden). Flag ambiguous types or movie-to-TV cross-references in structured diagnostics.
+   - Keep `TV`, `TVSeries`, `TVShort`, `OVA`, `Web`, `TVSpecial`, `Other`, and `MusicVideo` under `Series/` (a single-episode OVA stays TV unless explicitly overridden). Flag ambiguous types or movie-to-TV cross-references in structured diagnostics.
    - Route non-regular episodes on a Movie series (`Trailer`, `Credits`, `Special`, `Parody`, `Other`) into Silo-recognized movie extras folders (`trailers/`, `extras/`, `featurettes/`) as `KindMovieExtra`.
-   - Handle multi-part movies (multiple regular episodes or split files with `Percentage` xrefs) with clean Silo part naming (`- pt1`, `- pt2`) without `fileTitle` stripping intentional part suffixes.
+   - Handle multi-part movies (multiple regular episodes or split files with `Percentage` xrefs) with clean Silo part naming (`- pt1`, `- pt2`) by applying `fileTitle` before the suffix and sharing only item markers across the stack.
 2. **Dual-Root VFS Layout (`Movies/` & `Series/`):**
    - Default to `<VFSRoot>/Movies/` and `<VFSRoot>/Series/` sub-roots (with optional separate `movies_vfs_root` / `series_vfs_root` overrides).
-   - Movie path: `Movies/<Movie Title> (<Year>)/<Movie Title> (<Year>) [Shoko Movie=<S>] [AniDB Anime=<A>] [Shoko Episode=<E>] [Shoko File=<F>]<ext>` (retaining franchise `ShokoGroupID` as collection metadata without triggering TV Group resolution).
+   - Single-file movie path: `Movies/<Movie Title> (<Year>)/<Movie Title> (<Year>) [Shoko Movie=<S>] [AniDB Anime=<A>] [Shoko Episode=<E>] [Shoko File=<F>]<ext>` (retaining franchise `ShokoGroupID` as collection metadata without triggering TV Group resolution).
    - Disambiguate colliding `<Title> (<Year>)` folders across distinct groups/series/movies automatically.
    - Add explicit `MediaRoot`, `ItemDir`, and `SeasonDir` fields on `topology.Entry` so no downstream code ever parses path depth via `parts[0]`.
 3. **Full Movie Metadata & Shoko TMDB Movie Client:**
    - Extend `internal/shoko/` with `/Series/{id}/TMDB/Movie` and `/TMDB/Movie/{id}` support.
    - In `Search`, `GetMetadata`, and `GetImages`, prioritize `SeriesID` / `MovieSeriesID` over `GroupID` whenever `itemType == "movie"` or the token is a movie token.
-   - Populate movie-native fields: `release_date`, `runtime`, `tagline`, MPAA `content_rating` from `/TMDB/Movie`, and verified 1:1 `tmdb` movie IDs (strictly preventing TVDB *show* IDs from leaking onto standalone movies).
+   - Populate movie-native fields: `release_date`, `runtime`, MPAA `content_rating` from `/TMDB/Movie`, and verified 1:1 `tmdb` movie IDs (strictly preventing TVDB *show* IDs from leaking onto standalone movies).
 4. **Fix All Single-Root / TV-Only Downstream Consumers:**
    - `vfs.Reconciler`: protect top-level `Movies/` and `Series/` roots from `pruneEmptyFolders`; compute `pruneDepth` from root depth.
    - `main.go:firstPoll`: emit sentinel paths inside *both* `Movies/` and `Series/` roots so Autoscan triggers both Silo libraries.
    - `live.go:describeShows` & `silocatalog/admin.go`: support `type=movie` lookup, paginated catalog search, `Entry.ItemDir` folder matching, and movie metadata refresh/retirement.
    - `markers_animap.go:93` & `markers.go:138`: accept `topology.KindMovie` and prefer verified `tmdb_id` for movie markers.
-   - `watchsync.go:249`: emit `WATCH_SYNC_MEDIA_TYPE_MOVIE` with `TMDB.Movie` on inbound watch import, and ensure outbound movie scrobbling reads `[Shoko Episode=N]` from movie links.
+   - `watchsync.go:249`: emit `WATCH_SYNC_MEDIA_TYPE_MOVIE` with `TMDB.Movie` on inbound watch import, and ensure outbound movie scrobbling resolves all episodes from the committed plan for stacked movie links.
 
 **Phase 1 Gate:** *Your Name.* scans into Silo Movies as a playable movie with Shoko synopsis, release date, runtime, MPAA rating, and poster (no Season 01 page). A franchise fixture `(TV S1, Movie, TV S2)` puts the Movie in Silo Movies and keeps TV S2 at `Season 02` across scan, refresh, and restart.
 

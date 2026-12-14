@@ -586,7 +586,7 @@ func movieIDs(series shoko.Series) map[string]string {
 	if movies := series.IDs.TMDB.Movie; len(movies) == 1 && movies[0] > 0 {
 		ids["tmdb"] = strconv.Itoa(movies[0])
 	}
-	if len(series.IDs.IMDB) == 1 {
+	if len(series.IDs.IMDB) == 1 && len(series.IDs.TMDB.Movie) <= 1 {
 		ids["imdb"] = series.IDs.IMDB[0]
 	}
 	return ids
@@ -622,9 +622,8 @@ func movieMetadata(ctx context.Context, client *shoko.Client, series shoko.Serie
 			continue
 		}
 		item.Title = cmp.Or(item.Title, movie.Title)
-		item.OriginalTitle = cmp.Or(movie.OriginalTitle, item.OriginalTitle, item.Title)
+		item.OriginalTitle = cmp.Or(item.OriginalTitle, item.Title)
 		item.Overview = cmp.Or(item.Overview, sanitizeDescription(movie.Overview))
-		item.Tagline = movie.Tagline
 		item.Runtime = movie.Runtime
 		date, _, _ := strings.Cut(movie.ReleasedAt, "T")
 		item.ReleaseDate = cmp.Or(startDate(date), item.ReleaseDate)

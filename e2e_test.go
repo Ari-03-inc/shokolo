@@ -208,7 +208,7 @@ func TestMovieScanMetadataAndImages(t *testing.T) {
 			fmt.Fprint(w, `{"Total":1,"List":[{"ID":9,"Locations":[{"ManagedFolderID":1,"RelativePath":"Show/ep1.mkv","IsAccessible":true}],"SeriesIDs":[{"SeriesID":{"ID":7},"EpisodeIDs":[{"ID":42}]}]}]}`)
 		case "/api/v3/Series/7":
 			fmt.Fprintf(w, `{"IDs":{"ID":7,"AniDB":11863,"TvDB":[101],"TMDB":{"Show":[202],"Movie":[372058]}},
- "Name":"Your Name.","Description":"[b]Shoko synopsis[/b]","AniDB":{"Type":"Movie","AirDate":"2016-08-26","Rating":{"Value":850,"MaxValue":1000}},
+ "Name":"Your Name.","Description":"[b]Shoko synopsis[/b]","AniDB":{"Type":"Movie","Titles":[{"Name":"君の名は。","Language":"ja","Type":"Main"}],"AirDate":"2016-08-26","Rating":{"Value":850,"MaxValue":1000}},
  "Images":{"Posters":[{"UID":%q,"Available":true}],"Backdrops":[{"UID":"22222222-2222-4222-8222-222222222222","Available":true}],"Logos":[{"UID":"33333333-3333-4333-8333-333333333333","Available":true}]}}`, poster)
 		case "/api/v3/Series/7/Episode":
 			fmt.Fprint(w, `[{"IDs":{"ID":42,"ParentSeries":7},"AniDB":{"Type":"Normal","EpisodeNumber":1}}]`)
@@ -217,9 +217,9 @@ func TestMovieScanMetadataAndImages(t *testing.T) {
 		case "/api/v3/Series/7/Cast":
 			fmt.Fprint(w, `[{"Staff":{"Name":"CoMix Wave Films","Type":"Company"},"RoleName":"Studio","RoleDetails":"Animation Work"},{"Staff":{"Name":"Makoto Shinkai"},"RoleName":"Director"}]`)
 		case "/api/v3/Series/7/TMDB/Movie":
-			fmt.Fprint(w, `[{"ID":372058,"Title":"Your Name.","OriginalTitle":"君の名は。","Overview":"TMDB overview","Tagline":"A story across time","ReleasedAt":"2016-08-26","Runtime":"01:46:00","ContentRatings":[{"Country":"US","Rating":"PG"},{"Country":"US","Rating":"PG-13"},{"Country":"CA","Rating":"R"}],"UserRating":{"Value":8.4,"MaxValue":10,"Votes":123}}]`)
+			fmt.Fprint(w, `[{"ID":372058,"Title":"Your Name.","Overview":"TMDB overview","ReleasedAt":"2016-08-26","Runtime":"01:46:00","ContentRatings":[{"Country":"US","Rating":"PG"},{"Country":"US","Rating":"PG-13"},{"Country":"CA","Rating":"R"}],"UserRating":{"Value":8.4,"MaxValue":10,"Votes":123}}]`)
 		case "/api/v3/Episode":
-			fmt.Fprint(w, `{"Total":1,"List":[{"IDs":{"ID":42,"ParentSeries":7,"TvDB":[101]},"Watched":"2026-11-01T20:15:00Z"}]}`)
+			fmt.Fprint(w, `{"Total":1,"List":[{"IDs":{"ID":42,"ParentSeries":7,"TvDB":[101]},"AniDB":{"Type":"Normal"},"Watched":"2026-11-01T20:15:00Z"}]}`)
 		default:
 			t.Errorf("unexpected movie request %s", r.URL)
 			http.NotFound(w, r)
@@ -258,7 +258,7 @@ func TestMovieScanMetadataAndImages(t *testing.T) {
 	} {
 		response, err := metadata.GetMetadata(ctx, req)
 		item := response.GetItem()
-		if err != nil || item.GetProviderId() != "movie:7" || item.ItemType != "movie" || item.Title != "Your Name." || item.OriginalTitle != "君の名は。" || item.Year != 2016 || item.ReleaseDate != "2016-08-26" || item.Runtime != 106 || item.Tagline != "A story across time" || item.ContentRating != "PG-13" || item.Overview != "Shoko synopsis" {
+		if err != nil || item.GetProviderId() != "movie:7" || item.ItemType != "movie" || item.Title != "Your Name." || item.OriginalTitle != "君の名は。" || item.Year != 2016 || item.ReleaseDate != "2016-08-26" || item.Runtime != 106 || item.OriginalLanguage != "ja" || item.Tagline != "" || item.ContentRating != "PG-13" || item.Overview != "Shoko synopsis" {
 			t.Fatal(item, err)
 		}
 		if item.PosterPath != hit.ImageUrl || item.BackdropPath == "" || item.LogoPath == "" || strings.Join(item.Genres, ",") != "Drama" || strings.Join(item.Studios, ",") != "CoMix Wave Films" || len(item.People) != 1 || item.People[0].Name != "Makoto Shinkai" {
@@ -287,5 +287,73 @@ func TestMovieScanMetadataAndImages(t *testing.T) {
 	state, err := sync.ListRemoteState(ctx, &pluginv1.WatchSyncListRemoteStateRequest{Context: listContext(server.URL, true)})
 	if err != nil || len(state.GetItems()) != 1 || state.Items[0].Media.MediaType != pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE || state.Items[0].Media.ExternalIds["tmdb"] != "372058" {
 		t.Fatal(state, err)
+	}
+}
+
+func TestStackedMoviePlaybackAndMarkers(t *testing.T) {
+	backends, silo := newFakeBackends(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v3/ManagedFolder":
+			fmt.Fprint(w, `[{"ID":1}]`)
+		case "/api/v3/ManagedFolder/1/File":
+			fmt.Fprint(w, `{"Total":3,"List":[
+				{"ID":9,"Size":5,"Locations":[{"ManagedFolderID":1,"RelativePath":"Show/ep1.mkv","IsAccessible":true}],"SeriesIDs":[{"SeriesID":{"ID":7},"EpisodeIDs":[{"ID":42}]}]},
+				{"ID":10,"Size":6,"Locations":[{"ManagedFolderID":1,"RelativePath":"Show/ep2.mkv","IsAccessible":true}],"SeriesIDs":[{"SeriesID":{"ID":7},"EpisodeIDs":[{"ID":43}]}]},
+				{"ID":11,"Size":11,"Locations":[{"ManagedFolderID":1,"RelativePath":"Show/full.mkv","IsAccessible":true}],"SeriesIDs":[{"SeriesID":{"ID":7},"EpisodeIDs":[{"ID":42},{"ID":43}]}]}
+			]}`)
+		case "/api/v3/Series/7":
+			fmt.Fprint(w, `{"IDs":{"ID":7,"AniDB":11863},"Name":"Film","AniDB":{"Type":"Movie"}}`)
+		case "/api/v3/Series/7/Episode":
+			fmt.Fprint(w, `[{"IDs":{"ID":42,"ParentSeries":7},"AniDB":{"Type":"Normal","EpisodeNumber":1}},{"IDs":{"ID":43,"ParentSeries":7},"AniDB":{"Type":"Normal","EpisodeNumber":2}}]`)
+		default:
+			backends.serve(w, r)
+		}
+	}))
+	defer server.Close()
+	source, target := mediaFixture(t)
+	for name, data := range map[string]string{"ep2.mkv": "video2", "full.mkv": "videovideo2"} {
+		if err := os.WriteFile(filepath.Join(filepath.Dir(target), name), []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rt := configuredRuntime(t, server.URL, compatAPIKey, fmt.Sprintf(`{"1":%q}`, source), filepath.Join(t.TempDir(), "vfs"))
+	if _, err := rt.engine.Step(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	view, err := rt.engine.View()
+	if err != nil || len(view.Plan.Entries) != 3 {
+		t.Fatal(view, err)
+	}
+	paths := make(map[int]string)
+	for _, e := range view.Plan.Entries {
+		paths[e.PartNumber] = filepath.Join("/silo", e.LogicalPath)
+	}
+	if !strings.Contains(paths[1], " - pt1 ") || strings.Contains(paths[1], "Shoko Episode") {
+		t.Fatal(paths)
+	}
+	srv := &watchSyncServer{runtime: rt}
+	for i, event := range []*pluginv1.WatchSyncEvent{stopEvent("play", true, 99, 100), exportEvent("history", "export"), stopEvent("full", true, 99, 100)} {
+		event.Media.MediaType = pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE
+		id := event.Media.MediaItemId
+		path := []string{paths[1], filepath.Base(paths[2]), paths[0]}[i]
+		backends.items[id] = strings.Replace(itemJSON(id, true, path), `"type":"episode"`, `"type":"movie"`, 1)
+		if got := applyOne(t, srv, silo.URL, event); got.Status != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
+			t.Fatal(got)
+		}
+	}
+	if got := strings.Join(backends.markedEpisodes(), ","); got != "42,43,42,43,42,43" {
+		t.Fatal(got)
+	}
+	markers := markerServer{runtime: rt}
+	for _, req := range []*pluginv1.FetchMarkersRequest{
+		{ItemType: "movie", Metadata: stringStruct(map[string]string{"_filepath": paths[2]})},
+		{ItemType: "movie", FileSize: 5},
+		{ItemType: "movie", FileSize: 11},
+	} {
+		got := markers.findAniDBEpisodes(req, true)
+		if len(got) != 2 || got[0].anime != 11863 || got[0].number != 1 || got[1].number != 2 {
+			t.Fatal(got)
+		}
 	}
 }

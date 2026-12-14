@@ -412,11 +412,9 @@ type Snapshot struct {
 type TMDBMovie struct {
 	ID             int             `json:"id"`
 	Title          string          `json:"title"`
-	OriginalTitle  string          `json:"originalTitle"`
 	Overview       string          `json:"overview"`
 	ReleasedAt     string          `json:"releasedAt"`
 	Runtime        int32           `json:"runtime"`
-	Tagline        string          `json:"tagline"`
 	ContentRatings []ContentRating `json:"contentRatings"`
 	UserRating     *Rating         `json:"userRating"`
 }

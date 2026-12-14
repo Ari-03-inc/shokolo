@@ -117,7 +117,7 @@ func TestSplitMovieAlongsideCompleteRelease(t *testing.T) {
 	}
 	for _, entry := range plan.Entries {
 		want := map[int]int{9: 0, 3: 1, 8: 2}[entry.ShokoFileID]
-		if entry.PartNumber != want || !strings.HasPrefix(filepath.Base(entry.LogicalPath), "Finale Part 2 (2016)") {
+		if entry.PartNumber != want || entry.ItemDir != "Movies/Finale Part 2 (2016)" || !strings.HasPrefix(filepath.Base(entry.LogicalPath), "Finale (2016)") {
 			t.Fatal(entry)
 		}
 	}
@@ -177,5 +177,157 @@ func TestSeasonTitlesOmitMovie(t *testing.T) {
 	members[0].Name, members[1].Name, members[2].Name = "Show", "Film", "Show: Sequel"
 	if got := SeasonTitles("Show", 1, members); !slices.Equal(got, []string{"Show", "Sequel"}) {
 		t.Fatal(got)
+	}
+}
+
+func TestMoviePresentationGroups(t *testing.T) {
+	s := filmSnapshot()
+	film := s.Series[7]
+	film.Name = "Madoka Magica the Movie Part 2: Eternal"
+	s.Series[7] = film
+	addBinding(&s, 2, 7, 43, "Normal", 2)
+	addBinding(&s, 3, 7, 42, "Normal", 1)
+	addBinding(&s, 4, 7, 43, "Normal", 2)
+	for i := range s.Files {
+		s.Files[i].SeriesIDs[0].EpisodeIDs[0].ReleaseGroup = intPtr(1 + i/2)
+	}
+	p := buildFilms(t, s)
+	keys := map[int]string{}
+	for _, e := range p.Entries {
+		name := filepath.Base(e.LogicalPath)
+		if !strings.Contains(e.ItemDir, "Part 2") || strings.Contains(name, "Part 2") || strings.Contains(name, "Shoko File") || strings.Contains(name, "Shoko Episode") || !strings.Contains(name, "[Shoko Movie=7] [AniDB Anime=11863]") {
+			t.Fatal(e)
+		}
+		part := fmt.Sprintf(" - pt%d", e.PartNumber)
+		if e.PartNumber == 0 || !strings.Contains(name, part) || !slices.Equal(e.EpisodeIDs(), []int{42, 43}) {
+			t.Fatal(e)
+		}
+		keys[e.ShokoFileID] = strings.Replace(name, part, "", 1)
+	}
+	if len(keys) != 4 || keys[9] != keys[2] || keys[3] != keys[4] || keys[9] == keys[3] {
+		t.Fatal(keys)
+	}
+}
+
+func TestMovieFileCoversMultipleEpisodes(t *testing.T) {
+	s := filmSnapshot()
+	addBinding(&s, 2, 7, 43, "Normal", 2)
+	ref := &s.Files[0].SeriesIDs[0]
+	ref.EpisodeIDs = append(ref.EpisodeIDs, s.Files[1].SeriesIDs[0].EpisodeIDs...)
+	s.Files = s.Files[:1]
+	p := buildFilms(t, s)
+	slices.Reverse(ref.EpisodeIDs)
+	if len(p.Entries) != 1 || p.Entries[0].PartNumber != 0 || !slices.Equal(p.Entries[0].ShokoEpisodeIDs, []int{42, 43}) || !reflect.DeepEqual(p, buildFilms(t, s)) {
+		t.Fatal(p)
+	}
+}
+
+func TestMovieCompleteAndPartEpisodes(t *testing.T) {
+	s := filmSnapshot()
+	addBinding(&s, 2, 7, 43, "Normal", 2)
+	addBinding(&s, 3, 7, 44, "Normal", 3)
+	s.Episodes[42].AniDB.Title = "Complete Movie"
+	s.Episodes[43].AniDB.Titles = []shoko.Title{{Name: "Part 1 of 2"}}
+	s.Episodes[44].AniDB.Title = "Part 2 of 2"
+	p := buildFilms(t, s)
+	if len(p.Entries) != 3 {
+		t.Fatal(p)
+	}
+	for _, e := range p.Entries {
+		if e.PartNumber != e.ShokoEpisodeID-42 || (e.PartNumber > 0 && !slices.Equal(e.EpisodeIDs(), []int{43, 44})) {
+			t.Fatal(e)
+		}
+	}
+}
+
+func TestMovieExtrasRequirePrimary(t *testing.T) {
+	s := filmSnapshot()
+	s.Files[0].IsIgnored = true
+	addBinding(&s, 2, 7, 43, "Trailer", 1)
+	addBinding(&s, 3, 7, 44, "Special", 1)
+	p := buildFilms(t, s)
+	if len(p.Entries) != 0 || len(p.ThemePairs) != 0 || len(p.Diagnostics) != 1 || p.Diagnostics[0].Severity != "warning" || !strings.Contains(p.Diagnostics[0].Message, "no primary feature") {
+		t.Fatal(p)
+	}
+}
+
+func TestSeriesClassificationWarnsOnce(t *testing.T) {
+	for _, kind := range []string{"Other", "TVShort", "tvSeries", "unknown", ""} {
+		s := singleFileSnapshot("Show/ep1.mkv", "Show")
+		s.Series[7].AniDB.Type = kind
+		addBinding(&s, 2, 7, 43, "Normal", 2)
+		p := buildFilms(t, s)
+		want := 0
+		if kind == "" || kind == "unknown" {
+			want = 1
+		}
+		if len(p.Diagnostics) != want || len(p.Entries) != 2 || p.Entries[0].Kind != KindEpisode {
+			t.Fatal(kind, p)
+		}
+	}
+}
+
+func TestMoviePercentageReleases(t *testing.T) {
+	s := filmSnapshot()
+	film := s.Series[7]
+	film.Name = strings.Repeat("長", 100)
+	s.Series[7] = film
+	for i := 1; i < 6; i++ {
+		addBinding(&s, 9+i, 7, 42, "Normal", 1)
+	}
+	for i := range s.Files {
+		part := i % 2
+		s.Files[i].SeriesIDs[0].EpisodeIDs[0].Percentage = shoko.CrossReferencePercentage{Group: i/2 + 1, Start: part * 50, End: (part + 1) * 50}
+		if part == 1 {
+			s.Files[i].Locations[0].RelativePath = fmt.Sprintf("Film/%d.webm", i)
+		}
+	}
+	s.Files[4].SeriesIDs[0].EpisodeIDs[0].Percentage.End = 75
+	p := buildFilms(t, s)
+	slices.Reverse(s.Files)
+	if len(p.Entries) != 6 || !reflect.DeepEqual(p, buildFilms(t, s)) {
+		t.Fatal(p)
+	}
+	keys := map[int]string{}
+	for _, e := range p.Entries {
+		name := filepath.Base(e.LogicalPath)
+		if len(name) > maxNameBytes {
+			t.Fatal(name)
+		}
+		if e.ShokoFileID >= 13 {
+			if e.PartNumber != 0 {
+				t.Fatal("overlap", e)
+			}
+			continue
+		}
+		if e.PartNumber == 0 || !slices.Equal(e.EpisodeIDs(), []int{42}) {
+			t.Fatal(e)
+		}
+		keys[e.ShokoFileID] = strings.Replace(strings.TrimSuffix(name, filepath.Ext(name)), fmt.Sprintf(" - pt%d", e.PartNumber), "", 1)
+	}
+	if keys[9] != keys[10] || keys[11] != keys[12] || keys[9] == keys[11] {
+		t.Fatal(keys)
+	}
+}
+
+func TestMovieVariationKeepsAllBindingsWhenOneIsNew(t *testing.T) {
+	s := filmSnapshot()
+	addBinding(&s, 2, 7, 43, "Normal", 2)
+	s.Files[1].IsVariation = true
+	ref := &s.Files[1].SeriesIDs[0]
+	ref.EpisodeIDs = append(ref.EpisodeIDs, s.Files[0].SeriesIDs[0].EpisodeIDs...)
+	p := buildFilms(t, s)
+	if len(p.Entries) != 2 {
+		t.Fatal(p)
+	}
+	for _, e := range p.Entries {
+		if e.PartNumber != 0 || (e.ShokoFileID == 2 && !slices.Equal(e.EpisodeIDs(), []int{42, 43})) {
+			t.Fatal(e)
+		}
+	}
+	addBinding(&s, 3, 7, 43, "Normal", 2)
+	p = buildFilms(t, s)
+	if len(p.Entries) != 2 || p.Entries[0].ShokoFileID == 2 || p.Entries[1].ShokoFileID == 2 {
+		t.Fatal(p)
 	}
 }

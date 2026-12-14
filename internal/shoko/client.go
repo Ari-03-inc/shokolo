@@ -259,9 +259,10 @@ func (c *Client) WatchedEpisodesPage(ctx context.Context, page, size int) ([]Epi
 	size = min(max(size, 1), MaxPageSize)
 	var result listResult[Episode]
 	query := url.Values{
-		"includeWatched": {"only"},
-		"pageSize":       {strconv.Itoa(size)},
-		"page":           {strconv.Itoa(page)},
+		"includeWatched":  {"only"},
+		"includeDataFrom": {"AniDB"},
+		"pageSize":        {strconv.Itoa(size)},
+		"page":            {strconv.Itoa(page)},
 	}
 	if err := c.get(ctx, "/Episode", query, &result); err != nil {
 		return nil, 0, err

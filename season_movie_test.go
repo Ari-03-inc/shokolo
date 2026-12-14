@@ -358,7 +358,7 @@ func TestMovieIDsAndRestrictedFallback(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v3/Series/7":
-			fmt.Fprint(w, `{"IDs":{"ID":7,"TvDB":[10],"TMDB":{"Movie":[11,12],"Show":[13]}},"Name":"Film","AniDB":{"Type":"Movie","AirDate":"2018-01-02","Restricted":true}}`)
+			fmt.Fprint(w, `{"IDs":{"ID":7,"TvDB":[10],"IMDB":["tt1234567"],"TMDB":{"Movie":[11,12],"Show":[13]}},"Name":"Film","AniDB":{"Type":"Movie","AirDate":"2018-01-02","Restricted":true}}`)
 		case "/api/v3/Series/7/TMDB/Movie":
 			w.WriteHeader(http.StatusNotFound)
 		case "/api/v3/Series/7/Tags", "/api/v3/Series/7/Cast":
@@ -381,7 +381,7 @@ func TestMovieIDsAndRestrictedFallback(t *testing.T) {
 		t.Fatal(item, err)
 	}
 	for _, values := range []*structpb.Struct{search.Results[0].ProviderIds, item.ProviderIds} {
-		if got := stringMap(values); got["tvdb"] != "" || got["tmdb"] != "" {
+		if got := stringMap(values); got["tvdb"] != "" || got["tmdb"] != "" || got["imdb"] != "" {
 			t.Fatal(got)
 		}
 	}
