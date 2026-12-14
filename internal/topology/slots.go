@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Ari-03-inc/shokolo/internal/identity"
 	"github.com/Ari-03-inc/shokolo/internal/shoko"
 	"github.com/Ari-03-inc/shokolo/internal/state"
 )
@@ -21,8 +22,9 @@ func ShowScope(groupID, seriesID int) string {
 }
 
 type reservations struct {
-	slots SlotLedger
-	used  map[string]map[state.SlotKind]*numbers
+	slots        SlotLedger
+	used         map[string]map[state.SlotKind]*numbers
+	priorSeasons map[state.SlotKey][]state.Slot
 }
 
 type numbers struct {
@@ -33,12 +35,23 @@ type numbers struct {
 // Start with every prior key retired. Claiming a key revives it, even after
 // multiple absent generations. Never mutate the last committed view.
 func reserve(prior SlotLedger) reservations {
-	r := reservations{make(SlotLedger, len(prior)), make(map[string]map[state.SlotKind]*numbers)}
+	r := reservations{
+		slots:        make(SlotLedger, len(prior)),
+		used:         make(map[string]map[state.SlotKind]*numbers),
+		priorSeasons: make(map[state.SlotKey][]state.Slot),
+	}
 	for key, slot := range prior {
 		slot.Tombstone = true
 		r.slots[key] = slot
-		if key.Kind != state.Folder {
-			r.pool(key).taken[slot.Number] = true
+		if key.Kind == state.Folder {
+			continue
+		}
+		pool := r.pool(key)
+		pool.taken[slot.Number] = true
+		if key.Kind == state.Season {
+			pool.next = max(pool.next, slot.Number+1)
+			key.OrderingGroup = ""
+			r.priorSeasons[key] = append(r.priorSeasons[key], slot)
 		}
 	}
 	return r
@@ -58,31 +71,139 @@ func (r reservations) pool(key state.SlotKey) *numbers {
 
 const maxSpecial = 99999
 
+func (pool *numbers) take(natural int) int {
+	if natural < 1 || pool.taken[natural] {
+		for pool.taken[pool.next] {
+			pool.next++
+		}
+		natural = pool.next
+	}
+	pool.taken[natural] = true
+	return natural
+}
+
 func (r reservations) claim(key state.SlotKey, natural int) int {
 	slot, exists := r.slots[key]
 	if !exists {
-		pool := r.pool(key)
-		if natural < 1 || natural > maxSpecial || pool.taken[natural] {
-			for pool.taken[pool.next] {
-				pool.next++
-			}
-			natural = pool.next
-		}
-		pool.taken[natural] = true
-		slot = state.Slot{SlotKey: key, Number: natural}
+		slot = state.Slot{SlotKey: key, Number: r.pool(key).take(natural)}
 	}
 	slot.Tombstone = false
 	r.slots[key] = slot
 	return slot.Number
 }
 
-func (r reservations) folder(scope, seed string) {
-	key := state.SlotKey{Scope: scope, Kind: state.Folder}
-	slug := cmp.Or(r.slots[key].Slug, seed)
-	r.slots[key] = state.Slot{SlotKey: key, Slug: slug}
+// Groups arrive in preferred season order. Keep that order when assigning
+// numbers, even when Shoko repeats a group or lists only specials.
+func (r reservations) seasons(scope string, id int, groups []shoko.OrderingGroup) map[string]Season {
+	series := state.SlotKey{Scope: scope, Kind: state.Season, ShokoID: id}
+	seasons := make(map[string]Season)
+	var keys []state.SlotKey
+	add := func(name, title string) {
+		if _, exists := seasons[name]; exists {
+			return
+		}
+		key := series
+		key.OrderingGroup = name
+		keys = append(keys, key)
+		seasons[name] = Season{SeriesID: id, Name: strings.TrimSpace(title)}
+	}
+	for _, group := range groups {
+		if !group.IsSpecial {
+			add(groupKey(group), group.Name)
+		}
+	}
+	if len(keys) == 0 {
+		add("default", "")
+	}
+	r.inheritSeasons(r.priorSeasons[series], keys)
+	for _, key := range keys {
+		season := seasons[key.OrderingGroup]
+		season.Number = r.claim(key, 0)
+		if len(keys) == 1 {
+			season.Name = ""
+		}
+		seasons[key.OrderingGroup] = season
+	}
+	return seasons
 }
 
-type special struct{ season, rank, number, id int }
+// A replacement ordering inherits the series' published numbers in order.
+// If some keys still match, keep retired groups pinned for their return.
+// A temporary default slot can still transfer back after a multi-season fallback.
+func (r reservations) inheritSeasons(prior []state.Slot, keys []state.SlotKey) {
+	if len(prior) == 0 {
+		return
+	}
+	var missing []state.SlotKey
+	for _, key := range keys {
+		if _, exists := r.slots[key]; !exists {
+			missing = append(missing, key)
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+	if len(missing) != len(keys) {
+		prior = slices.DeleteFunc(prior, func(slot state.Slot) bool {
+			return slot.OrderingGroup != "default" || slices.Contains(keys, slot.SlotKey)
+		})
+	}
+	slices.SortFunc(prior, func(a, b state.Slot) int { return cmp.Compare(a.Number, b.Number) })
+	for i, slot := range prior[:min(len(prior), len(missing))] {
+		delete(r.slots, slot.SlotKey)
+		slot.SlotKey = missing[i]
+		r.slots[slot.SlotKey] = slot
+	}
+}
+
+// Resolve folders for all current shows, including those without links.
+// A continuing owner takes precedence over a returning or newly added show.
+// Give simultaneous new namesakes markers on both folders.
+func (r reservations) folders(scopes []string, seeds map[string]string, prior SlotLedger) {
+	owners := make(map[string]state.Slot)
+	counts := make(map[string]int)
+	for _, scope := range scopes {
+		key := state.SlotKey{Scope: scope, Kind: state.Folder}
+		old := prior[key]
+		slug := cmp.Or(old.Slug, seeds[scope])
+		r.slots[key] = state.Slot{SlotKey: key, Slug: slug}
+		name := strings.ToLower(slug)
+		counts[name]++
+		if old.Slug == "" {
+			continue
+		}
+		owner := owners[name]
+		if owner.Slug == "" || (!old.Tombstone && owner.Tombstone) {
+			owners[name] = old
+		}
+	}
+	for _, scope := range scopes {
+		key := state.SlotKey{Scope: scope, Kind: state.Folder}
+		slot := r.slots[key]
+		name := strings.ToLower(slot.Slug)
+		if counts[name] == 1 || owners[name].Scope == scope {
+			continue
+		}
+		token, _, _ := identity.ParseProviderID(scope)
+		marker := " " + identity.FormatMarkers(token)
+		suffix := marker
+		for n := 2; ; n++ {
+			slug := truncateBytes(slot.Slug, maxNameBytes-len(suffix)) + suffix
+			if counts[strings.ToLower(slug)] == 0 {
+				counts[strings.ToLower(slug)]++
+				slot.Slug = slug
+				r.slots[key] = slot
+				break
+			}
+			suffix = " " + strconv.Itoa(n) + marker
+		}
+	}
+}
+
+type special struct {
+	season, rank, number int
+	key                  EpisodeKey
+}
 
 func specialRank(ep shoko.Episode) int {
 	if ep.AniDB != nil {
@@ -102,27 +223,27 @@ func specialRank(ep shoko.Episode) int {
 	return 5
 }
 
-func (r reservations) specials(scope string, extras []special, positions map[int]Position) error {
+func (r reservations) specials(scope string, extras []special, positions map[EpisodeKey]Position) error {
 	slices.SortFunc(extras, func(a, b special) int {
-		return cmp.Or(cmp.Compare(a.season, b.season), cmp.Compare(a.rank, b.rank), cmp.Compare(a.number, b.number), cmp.Compare(a.id, b.id))
+		return cmp.Or(cmp.Compare(a.season, b.season), cmp.Compare(a.rank, b.rank), cmp.Compare(a.number, b.number), cmp.Compare(a.key.EpisodeID, b.key.EpisodeID))
 	})
 	// Reserve all natural numbers first, so duplicate or invalid specials
 	// cannot take a later special's natural position.
 	ungrouped := strings.HasPrefix(scope, "series:")
 	for _, e := range extras {
 		if (ungrouped || e.season == 1) && e.rank == 0 && e.number > 0 && e.number <= maxSpecial {
-			key := state.SlotKey{Scope: scope, Kind: state.Special, ShokoID: e.id}
+			key := state.SlotKey{Scope: scope, Kind: state.Special, ShokoID: e.key.EpisodeID}
 			if !r.pool(key).taken[e.number] {
 				r.claim(key, e.number)
 			}
 		}
 	}
 	for _, e := range extras {
-		n := r.claim(state.SlotKey{Scope: scope, Kind: state.Special, ShokoID: e.id}, 0)
+		n := r.claim(state.SlotKey{Scope: scope, Kind: state.Special, ShokoID: e.key.EpisodeID}, 0)
 		if n > maxSpecial {
 			return fmt.Errorf("topology: %s exhausted all %d Season 0 numbers", scope, maxSpecial)
 		}
-		positions[e.id] = Position{Number: n}
+		positions[e.key] = Position{Number: n}
 	}
 	return nil
 }

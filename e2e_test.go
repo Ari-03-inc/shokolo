@@ -47,6 +47,9 @@ func TestEndToEndFixtureReconcileAndScanJournal(t *testing.T) {
 		}
 		var fixture string
 		switch r.URL.Path {
+		case "/api/v3/Init/Version":
+			fmt.Fprint(w, `{"Server":{"Version":"5.2"}}`)
+			return
 		case "/api/v3/ManagedFolder":
 			fixture = "managed_folders.json"
 		case "/api/v3/ManagedFolder/1/File":

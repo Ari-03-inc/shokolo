@@ -14,7 +14,7 @@ const (
 )
 
 // ShokoID is a series ID for a season, an episode ID for specials and zero
-// for the canonical show folder. Tombstones continue to reserve their slots.
+// for the canonical show folder. Tombstones reserve numbers, but release folder names.
 type SlotKey struct {
 	Scope         string
 	Kind          SlotKind
@@ -64,6 +64,26 @@ func (tx *Tx) Slots(scope string) ([]Slot, error) {
 		slots = append(slots, s)
 	}
 	return slots, rows.Err()
+}
+
+// UpdateSlots releases replaced ordering keys before writing their successors.
+// The ledger requires a unique number per scope and kind, even within a transaction.
+func (tx *Tx) UpdateSlots(prior, next SlotLedger) error {
+	for key := range prior {
+		if _, keep := next[key]; !keep {
+			if err := tx.DeleteSlot(key); err != nil {
+				return err
+			}
+		}
+	}
+	for key, slot := range next {
+		if prior[key] != slot {
+			if err := tx.PutSlot(slot); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (tx *Tx) PutSlot(s Slot) error {

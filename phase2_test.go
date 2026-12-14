@@ -276,3 +276,54 @@ func TestLinkedEpisodeTranslationFallback(t *testing.T) {
 		t.Fatal(record, requests.Load())
 	}
 }
+
+func TestPreferredFallbackAndMultiLinkedWatchImport(t *testing.T) {
+	const omitted = `{"IDs":{"ID":42,"ParentSeries":7,"TMDB":{"Episode":[7001,7002]}},"AniDB":{"Type":"Normal","EpisodeNumber":1},"Watched":"2026-11-01T20:15:00Z"}`
+	const ordered = `{"IDs":{"ID":43,"ParentSeries":7,"TMDB":{"Episode":[7003]}},"AniDB":{"Type":"Normal","EpisodeNumber":2}}`
+	var probes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v3/Init/Version":
+			if probes.Add(1) == 1 {
+				http.Error(w, "offline", http.StatusInternalServerError)
+				return
+			}
+			fmt.Fprint(w, `{"Server":{"Version":"6.0"}}`)
+		case "/api/v3/Series/7":
+			fmt.Fprint(w, `{"IDs":{"ID":7},"AniDB":{"Type":"TV"}}`)
+		case "/api/v3/Series/7/Ordering/preferred":
+			fmt.Fprint(w, `{"Groups":[{"ID":"first","SeasonNumber":1,"Episodes":[{"ShokoEpisodeID":43,"EpisodeNumber":1}]}]}`)
+		case "/api/v3/Series/7/Episode":
+			fmt.Fprintf(w, "[%s,%s]", omitted, ordered)
+		case "/api/v3/Episode":
+			fmt.Fprintf(w, `{"Total":1,"List":[%s]}`, omitted)
+		default:
+			t.Error(r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	watch := configuredWatchSync(t, server.URL)
+	watch.runtime.cfg.EmitExternalEpisodeIDs = true
+	metadata := &metadataServer{runtime: watch.runtime}
+	req := &pluginv1.GetEpisodesRequest{SeriesProviderId: "series:7", SeasonNumber: 1}
+	if _, err := metadata.GetEpisodes(t.Context(), req); err == nil {
+		t.Fatal("preview ignored a failed version probe")
+	}
+	list, err := metadata.GetEpisodes(t.Context(), req)
+	if err != nil || len(list.GetEpisodes()) != 2 {
+		t.Fatal(list, err)
+	}
+	first, second := list.Episodes[0], list.Episodes[1]
+	if first.ProviderId != "episode:43" || first.EpisodeNumber != 1 || second.ProviderId != "episode:42" || second.EpisodeNumber != 2 {
+		t.Fatal(list)
+	}
+	if stringMap(first.ProviderIds)["tmdb"] != "7003" || second.ProviderIds.GetFields()["tmdb"] != nil {
+		t.Fatal(first.ProviderIds, second.ProviderIds)
+	}
+	remote, err := watch.ListRemoteState(t.Context(), &pluginv1.WatchSyncListRemoteStateRequest{Context: listContext(server.URL, true)})
+	if err != nil || remote.GetFault() != nil || len(remote.GetItems()) != 1 || remote.Items[0].ProviderItemKey != "episode:42" ||
+		!maps.Equal(remote.Items[0].Media.ExternalIds, map[string]string{"tmdb": "7001"}) {
+		t.Fatal(remote, err)
+	}
+}

@@ -1,7 +1,9 @@
 package topology
 
 import (
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Ari-03-inc/shokolo/internal/shoko"
@@ -87,7 +89,7 @@ func TestSeasonZeroAcrossLargeGroups(t *testing.T) {
 		seen[n] = true
 	}
 	positions := p.Layouts["group:1"].Positions
-	if positions[401].Number != 401 || positions[1].Number != 1 || positions[501].Number != 2 {
+	if positions[EpisodeKey{1, 401}].Number != 401 || positions[EpisodeKey{1, 1}].Number != 1 || positions[EpisodeKey{1, 501}].Number != 2 {
 		t.Fatal(positions)
 	}
 	slices.Reverse(s.Files)
@@ -133,5 +135,62 @@ func TestSeriesFollowsItsParentGroupWhenTwoGroupsListIt(t *testing.T) {
 		if len(plan.Entries) != 1 || plan.Entries[0].ShokoGroupID != parent {
 			t.Fatalf("parent group %d: entries = %#v", parent, plan.Entries)
 		}
+	}
+}
+
+func TestFallbackEpisodesAvoidPreferredCoordinates(t *testing.T) {
+	s := singleFileSnapshot("one.mkv", "Show")
+	addBinding(&s, 10, 7, 43, "Episode", 2)
+	s.SeriesOrderings = map[int]shoko.SeriesOrdering{7: {Groups: []shoko.OrderingGroup{{
+		ID: "first", SeasonNumber: 1,
+		Episodes: []shoko.OrderingEpisode{{ShokoEpisodeID: intPtr(43), EpisodeNumber: 1}},
+	}}}}
+	check := func(want map[int]int) {
+		t.Helper()
+		p := buildFilms(t, s)
+		if len(p.Entries) != len(want) {
+			t.Fatal(p.Entries)
+		}
+		for _, e := range p.Entries {
+			n := want[e.ShokoEpisodeID]
+			if e.SeasonNumber != 1 || e.EpisodeNumber != n || !strings.Contains(e.LogicalPath, fmt.Sprintf("S01E%02d ", n)) {
+				t.Fatal(e)
+			}
+		}
+	}
+	check(map[int]int{43: 1, 42: 2})
+	addBinding(&s, 11, 7, 44, "Episode", 1)
+	addBinding(&s, 12, 7, 41, "Episode", 5)
+	slices.Reverse(s.Files)
+	check(map[int]int{43: 1, 42: 2, 44: 3, 41: 5})
+}
+
+func TestConflictingEpisodeParentsKeepPerSeriesPositions(t *testing.T) {
+	s := singleFileSnapshot("one.mkv", "Show")
+	s.Series[8] = member(8, "TV")
+	addBinding(&s, 10, 8, 42, "Episode", 1)
+	p := buildFilms(t, s)
+	if len(p.Entries) != 2 || p.Entries[0].ItemDir == p.Entries[1].ItemDir {
+		t.Fatal(p)
+	}
+	s.Groups = map[int]shoko.Group{3: {Name: "Group"}}
+	s.GroupSeries = map[int][]int{3: {7, 8}}
+	slices.Reverse(s.Files)
+	p = buildFilms(t, s)
+	if len(p.Entries) != 2 || p.Entries[0].SeasonNumber != 1 || p.Entries[1].SeasonNumber != 2 {
+		t.Fatal(p)
+	}
+}
+
+func TestMissingPositionSkipsOnlyInvalidBinding(t *testing.T) {
+	s := singleFileSnapshot("one.mkv", "Show")
+	s.Series[8] = member(88, "TV") // The series response has an inconsistent ID.
+	addBinding(&s, 10, 8, 43, "Episode", 1)
+	p := buildFilms(t, s)
+	if len(p.Entries) != 1 || p.Entries[0].ShokoFileID != 9 || len(p.Diagnostics) != 1 {
+		t.Fatal(p)
+	}
+	if d := p.Diagnostics[0]; d.FileID != 10 || d.Severity != "warning" || !strings.Contains(d.Message, "episode 43") {
+		t.Fatal(d)
 	}
 }

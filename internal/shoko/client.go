@@ -76,12 +76,11 @@ type Client struct {
 	apiKey      string
 	concurrency int
 
-	versionMu    sync.Mutex
-	version      *VersionSet
-	versionErr   error
-	retryVersion time.Time
-	folderMu     sync.RWMutex
-	folderRoute  string
+	versionMu sync.Mutex
+	version   *VersionSet
+
+	folderMu    sync.RWMutex
+	folderRoute string
 }
 
 func NewClient(cfg Config) (*Client, error) {
@@ -280,26 +279,30 @@ func (c *Client) Version(ctx context.Context) (VersionSet, error) {
 	if c.version != nil {
 		return *c.version, nil
 	}
-	if time.Now().Before(c.retryVersion) {
-		return VersionSet{}, c.versionErr
-	}
 	var result VersionSet
-	err := c.get(ctx, "/Init/Version", nil, &result)
-	if err == nil {
-		c.version = &result
-	} else if ctx.Err() == nil {
-		c.versionErr = err
-		c.retryVersion = time.Now().Add(time.Minute)
+	if err := c.get(ctx, "/Init/Version", nil, &result); err != nil {
+		return VersionSet{}, err
 	}
-	return result, err
+	if result.Server.major() < 1 {
+		return VersionSet{}, fmt.Errorf("shoko: invalid server version %q", result.Server.Version)
+	}
+	c.version = &result
+	return result, nil
 }
 
-// SupportsOrderings falls back to AniDB when the version route is unavailable.
-func (c *Client) SupportsOrderings(ctx context.Context) bool {
+func (v Version) major() int {
+	major, _, _ := strings.Cut(strings.TrimPrefix(v.Version, "v"), ".")
+	n, err := strconv.Atoi(major)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+// SupportsOrderings only selects AniDB fallback after a successful version probe.
+func (c *Client) SupportsOrderings(ctx context.Context) (bool, error) {
 	v, err := c.Version(ctx)
-	major, _, _ := strings.Cut(strings.TrimPrefix(v.Server.Version, "v"), ".")
-	n, _ := strconv.Atoi(major)
-	return err == nil && n >= 6
+	return v.Server.major() >= 6, err
 }
 
 func (c *Client) SeriesPreferredOrdering(ctx context.Context, seriesID int) (SeriesOrdering, error) {
@@ -308,7 +311,7 @@ func (c *Client) SeriesPreferredOrdering(ctx context.Context, seriesID int) (Ser
 	}
 	var result SeriesOrdering
 	err := c.get(ctx, "/Series/"+strconv.Itoa(seriesID)+"/Ordering/preferred", nil, &result)
-	if IsNotFound(err) || IsRouteMissing(err) {
+	if IsNotFound(err) || IsHidden(err) || IsRouteMissing(err) {
 		return SeriesOrdering{}, nil
 	}
 	return result, err
@@ -318,6 +321,9 @@ func (c *Client) SeriesPreferredOrdering(ctx context.Context, seriesID int) (Ser
 func (c *Client) SeriesTags(ctx context.Context, seriesID int) ([]Tag, error) {
 	var result []Tag
 	err := c.get(ctx, "/Series/"+strconv.Itoa(seriesID)+"/Tags", url.Values{"filter": {"0"}, "excludeDescriptions": {"true"}}, &result)
+	if IsNotFound(err) || IsHidden(err) {
+		return nil, nil
+	}
 	return result, err
 }
 
@@ -658,7 +664,11 @@ func (c *Client) Snapshot(ctx context.Context, folderIDs []int) (Snapshot, error
 	result.GroupSeries = groupSeries
 	result.Series = series
 	result.Episodes = episodes
-	if c.SupportsOrderings(ctx) {
+	orders, err := c.SupportsOrderings(ctx)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if orders {
 		result.SeriesOrderings = make(map[int]SeriesOrdering)
 		var mu sync.Mutex
 		ids := make([]int, 0, len(series))

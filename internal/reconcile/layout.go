@@ -2,7 +2,6 @@ package reconcile
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/Ari-03-inc/shokolo/internal/shoko"
 	"github.com/Ari-03-inc/shokolo/internal/topology"
@@ -14,7 +13,10 @@ func (e *Engine) refreshLayouts(ctx context.Context, c *crawlState, ids []int) e
 	if len(ids) == 0 {
 		return nil
 	}
-	orders := e.client.SupportsOrderings(ctx)
+	orders, err := e.client.SupportsOrderings(ctx)
+	if err != nil {
+		return err
+	}
 	tags := e.includeTags != "" || e.excludeTags != ""
 	type details struct {
 		order shoko.SeriesOrdering
@@ -42,9 +44,6 @@ func (e *Engine) refreshLayouts(ctx context.Context, c *crawlState, ids []int) e
 		return err
 	}
 	for id, item := range results {
-		if item.missing {
-			return fmt.Errorf("reconcile: layout metadata unavailable for series %d", id)
-		}
 		delete(c.SeriesOrderings, id)
 		delete(c.SeriesTags, id)
 		if len(item.value.order.Groups) > 0 {

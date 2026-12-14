@@ -697,7 +697,7 @@ func (s *metadataServer) GetEpisodes(ctx context.Context, req *pluginv1.GetEpiso
 	limit := make(chan struct{}, detailConcurrency)
 	for _, series := range layout.OrderedMembers {
 		for _, ep := range episodes[series.IDs.ID] {
-			pos, ok := layout.Positions[ep.IDs.ID]
+			pos, ok := layout.Positions[topology.EpisodeKey{SeriesID: series.IDs.ID, EpisodeID: ep.IDs.ID}]
 			if !ok || pos.Season != int(req.GetSeasonNumber()) || seen[ep.IDs.ID] {
 				continue
 			}
@@ -1573,7 +1573,11 @@ func (s *runtimeServer) seasonMembers(ctx context.Context, client *shoko.Client,
 	}
 	if !published && len(members) > 0 {
 		orders := make(map[int]shoko.SeriesOrdering)
-		if client.SupportsOrderings(ctx) {
+		supports, err := client.SupportsOrderings(ctx)
+		if err != nil {
+			return layout, nil, err
+		}
+		if supports {
 			for _, member := range members {
 				order, err := client.SeriesPreferredOrdering(ctx, member.IDs.ID)
 				if err != nil {

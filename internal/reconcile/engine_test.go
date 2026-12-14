@@ -38,6 +38,8 @@ func TestStepResumesFromPersistentStateAndPollReplaysAfterRestart(t *testing.T) 
 		}
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
+		case "/api/v3/Init/Version":
+			fmt.Fprint(w, `{"Server":{"Version":"5.2"}}`)
 		case "/api/v3/ManagedFolder":
 			fmt.Fprint(w, `[{"id":1,"name":"Fixture","path":"/source"}]`)
 		case "/api/v3/ManagedFolder/1/File":
@@ -129,6 +131,8 @@ func TestStepFetchesEveryEpisodeMissingFromSeriesListing(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimPrefix(r.URL.Path, "/api/v3")
 		switch {
+		case path == "/Init/Version":
+			fmt.Fprint(w, `{"Server":{"Version":"5.2"}}`)
 		case path == "/ManagedFolder":
 			fmt.Fprint(w, `[{"id":1,"name":"a","path":"/x"}]`)
 		case path == "/ManagedFolder/1/File":
@@ -185,6 +189,8 @@ func TestStepDropsSnapshotAfterFailedCommit(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimPrefix(r.URL.Path, "/api/v3")
 		switch path {
+		case "/Init/Version":
+			fmt.Fprint(w, `{"Server":{"Version":"5.2"}}`)
 		case "/ManagedFolder":
 			fmt.Fprint(w, `[{"id":1,"name":"a","path":"/x"}]`)
 		case "/ManagedFolder/1/File":
@@ -236,6 +242,8 @@ func TestStepKeepsShokoGroupOrder(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimPrefix(r.URL.Path, "/api/v3")
 		switch path {
+		case "/Init/Version":
+			fmt.Fprint(w, `{"Server":{"Version":"5.2"}}`)
 		case "/ManagedFolder":
 			fmt.Fprint(w, `[{"id":1,"name":"a","path":"/x"}]`)
 		case "/ManagedFolder/1/File":

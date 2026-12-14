@@ -233,7 +233,7 @@ func TestEpisodeNumbersKeepUngroupedTypesApart(t *testing.T) {
 	}
 	p := buildFilms(t, s)
 	for i := 0; i < 5; i++ {
-		if pos := p.Layouts["series:7"].Positions[50+i]; pos != (Position{0, i + 1}) {
+		if pos := p.Layouts["series:7"].Positions[EpisodeKey{7, 50 + i}]; pos != (Position{0, i + 1}) {
 			t.Fatal(i, pos)
 		}
 	}

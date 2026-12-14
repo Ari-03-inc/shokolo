@@ -19,7 +19,6 @@ import (
 
 	"github.com/Ari-03-inc/shokolo/internal/identity"
 	"github.com/Ari-03-inc/shokolo/internal/shoko"
-	"github.com/Ari-03-inc/shokolo/internal/state"
 )
 
 type Mode string
@@ -145,7 +144,7 @@ func Build(snapshot shoko.Snapshot, policy Policy) (Plan, error) {
 		return Plan{}, err
 	}
 	plan.EpisodeSpans = episodeSpans(plan.Entries)
-	plan.render(snapshot, policy.PriorSlots)
+	plan.render(snapshot)
 	sort.Slice(plan.Entries, func(i, j int) bool {
 		if plan.Entries[i].LogicalPath == plan.Entries[j].LogicalPath {
 			return plan.Entries[i].StableKey < plan.Entries[j].StableKey
@@ -438,23 +437,18 @@ func splitPart(p shoko.CrossReferencePercentage) bool {
 	return p.Start > 0 || (p.End > 0 && p.End < 100) || (p.Size > 0 && p.Size < 100)
 }
 
-// Resolve collisions and number parts after selecting files, so ignored files
+// Resolve movie collisions and number parts after selecting files, so ignored files
 // and filtered releases cannot create a collision or an extra movie part.
-func (plan *planBuilder) render(snapshot shoko.Snapshot, prior SlotLedger) {
+func (plan *planBuilder) render(snapshot shoko.Snapshot) {
 	plan.mergeMovieFiles()
 	owners := make(map[string]identity.Token)
-	for key, slot := range prior {
-		if key.Kind == state.Folder {
-			token, _, ok := identity.ParseProviderID(key.Scope)
-			if ok {
-				owners[strings.ToLower(filepath.Join(SeriesRoot, slot.Slug))] = token
-			}
-		}
-	}
 	collisions := make(map[string]bool)
 	movies := make(map[int][]*Entry)
 	for i := range plan.Entries {
 		e := &plan.Entries[i]
+		if e.Kind == KindEpisode {
+			continue
+		}
 		key := strings.ToLower(e.ItemDir)
 		owner := e.ItemToken()
 		if prior, ok := owners[key]; ok && prior != owner {
@@ -469,17 +463,9 @@ func (plan *planBuilder) render(snapshot shoko.Snapshot, prior SlotLedger) {
 		e := &plan.Entries[i]
 		title := filepath.Base(e.ItemDir)
 		token := e.ItemToken()
-		folderKey := state.SlotKey{Scope: ShowScope(e.ShokoGroupID, e.ShokoSeriesID), Kind: state.Folder}
-		// An arriving namesake must not move an existing show. Reserve its
-		// disambiguated slug too, so it survives the other show's removal.
-		if collisions[strings.ToLower(e.ItemDir)] && (e.Kind != KindEpisode || prior[folderKey].Slug == "") {
+		if collisions[strings.ToLower(e.ItemDir)] {
 			suffix := " " + identity.FormatMarkers(token)
 			e.ItemDir = filepath.Join(e.MediaRoot, truncateBytes(title, maxNameBytes-len(suffix))+suffix)
-			if e.Kind == KindEpisode {
-				slot := plan.Slots[folderKey]
-				slot.Slug = filepath.Base(e.ItemDir)
-				plan.Slots[folderKey] = slot
-			}
 		}
 		token.AniDBAnimeID, token.EpisodeID, token.FileID = e.AniDBAnimeID, e.ShokoEpisodeID, e.ShokoFileID
 		dir := e.ItemDir

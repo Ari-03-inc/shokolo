@@ -50,7 +50,7 @@ func TestPreferredGroupsRetireAndRestore(t *testing.T) {
 	s.SeriesOrderings = map[int]shoko.SeriesOrdering{7: {Groups: []shoko.OrderingGroup{b, a, sp}}}
 	p := buildFilms(t, s)
 	layout := p.Layouts["series:7"]
-	if len(p.Entries) != 3 || len(layout.Seasons) != 2 || layout.Seasons[1].Name != "Return" || layout.Positions[42] != (Position{2, 1}) || layout.Positions[43] != (Position{0, 2}) || layout.Positions[44] != (Position{1, 5}) {
+	if len(p.Entries) != 3 || len(layout.Seasons) != 2 || layout.Seasons[1].Name != "Return" || layout.Positions[EpisodeKey{7, 42}] != (Position{2, 1}) || layout.Positions[EpisodeKey{7, 43}] != (Position{0, 2}) || layout.Positions[EpisodeKey{7, 44}] != (Position{1, 5}) {
 		t.Fatal(p)
 	}
 	if len(p.Diagnostics) != 2 || !strings.Contains(p.Diagnostics[0].Message, "null ShokoEpisodeID") || !strings.Contains(p.Diagnostics[1].Message, "AniDB") {
@@ -71,7 +71,7 @@ func TestPreferredGroupsRetireAndRestore(t *testing.T) {
 		t.Fatal(p.Slots)
 	}
 	rebuild(a, sp, shoko.OrderingGroup{ID: "new", SeasonNumber: 3}, b)
-	if p.Slots[key].Tombstone || p.Slots[key].Number != 2 || p.Layouts["series:7"].Positions[42] != (Position{2, 1}) {
+	if p.Slots[key].Tombstone || p.Slots[key].Number != 2 || p.Layouts["series:7"].Positions[EpisodeKey{7, 42}] != (Position{2, 1}) {
 		t.Fatal(p)
 	}
 }
@@ -117,12 +117,125 @@ func TestSpecialReservationSurvivesTagFilterAndReappearance(t *testing.T) {
 	s.Files = s.Files[:1]
 	addBinding(&s, 11, 7, 44, "Special", 1)
 	next := build()
-	if next.Layouts["series:7"].Positions[44].Number != 2 {
+	if next.Layouts["series:7"].Positions[EpisodeKey{7, 44}].Number != 2 {
 		t.Fatal(next)
 	}
 	addBinding(&s, 10, 7, 43, "Special", 1)
 	restored := build()
-	if restored.Slots[key] != original.Slots[key] || restored.Layouts["series:7"].Positions[44].Number != 2 {
+	if restored.Slots[key] != original.Slots[key] || restored.Layouts["series:7"].Positions[EpisodeKey{7, 44}].Number != 2 {
 		t.Fatal(restored)
+	}
+}
+
+func TestSeasonSlotsFollowReplacementOrderings(t *testing.T) {
+	s := singleFileSnapshot("show.mkv", "Show")
+	s.SeriesOrderings = make(map[int]shoko.SeriesOrdering)
+	policy := Policy{VFSRoot: "/vfs", ManagedFolderMap: map[int]string{1: "/media"}}
+	build := func(scope string, want ...int) {
+		t.Helper()
+		p, err := Build(s, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seasons := p.Layouts[scope].Seasons
+		if len(seasons) != len(want) {
+			t.Fatal(seasons)
+		}
+		for i, id := range want {
+			if seasons[i].Number != i+1 || seasons[i].SeriesID != id {
+				t.Fatalf("want series %v in season order, got %v", want, seasons)
+			}
+		}
+		if len(p.Entries) != 1 || p.Entries[0].SeasonNumber != 1 {
+			t.Fatal(p.Entries)
+		}
+		policy.PriorSlots = p.Slots
+	}
+	first := shoko.OrderingGroup{ID: "anidb-1", SeasonNumber: 1}
+	second := shoko.OrderingGroup{ID: "anidb-2", SeasonNumber: 2}
+	build("series:7", 7)
+	s.SeriesOrderings[7] = shoko.SeriesOrdering{Groups: []shoko.OrderingGroup{first}}
+	build("series:7", 7)
+	delete(s.SeriesOrderings, 7)
+	build("series:7", 7)
+	s.Series[8], s.Series[9] = member(8, "TV"), member(9, "TV")
+	s.Groups = map[int]shoko.Group{3: {Name: "Show"}}
+	s.GroupSeries = map[int][]int{3: {7, 8, 9}}
+	build("group:3", 7, 8, 9)
+	for id := range s.Series {
+		s.SeriesOrderings[id] = shoko.SeriesOrdering{Groups: []shoko.OrderingGroup{first}}
+	}
+	build("group:3", 7, 8, 9)
+	s.SeriesOrderings[7] = shoko.SeriesOrdering{Groups: []shoko.OrderingGroup{second, first}}
+	build("group:3", 7, 8, 9, 7)
+	delete(s.SeriesOrderings, 7)
+	build("group:3", 7, 8, 9)
+	s.SeriesOrderings[7] = shoko.SeriesOrdering{Groups: []shoko.OrderingGroup{second, first}}
+	build("group:3", 7, 8, 9, 7)
+	// A whole ordering can be replaced while the show is absent.
+	retired, err := Build(shoko.Snapshot{}, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy.PriorSlots = retired.Slots
+	first.ID, second.ID = "custom-1", "custom-2"
+	s.SeriesOrderings[7] = shoko.SeriesOrdering{Groups: []shoko.OrderingGroup{second, first}}
+	build("group:3", 7, 8, 9, 7)
+	for group, want := range map[string]int{first.ID: 1, second.ID: 4} {
+		key := state.SlotKey{Scope: "group:3", Kind: state.Season, ShokoID: 7, OrderingGroup: group}
+		if policy.PriorSlots[key].Number != want {
+			t.Fatal(policy.PriorSlots)
+		}
+	}
+}
+
+func TestRecreatedGroupReleasesFolderAndRevivalKeepsNewOwner(t *testing.T) {
+	s := singleFileSnapshot("show.mkv", "Show")
+	s.Groups = map[int]shoko.Group{3: {Name: "Show"}}
+	s.GroupSeries = map[int][]int{3: {7}}
+	initial := buildFilms(t, s)
+	s.Groups = map[int]shoko.Group{9: {Name: "Show"}}
+	s.GroupSeries = map[int][]int{9: {7}}
+	policy := Policy{VFSRoot: "/vfs", ManagedFolderMap: map[int]string{1: "/media"}, PriorSlots: initial.Slots}
+	next, err := Build(s, policy)
+	old := state.SlotKey{Scope: "group:3", Kind: state.Folder}
+	if err != nil || len(next.Entries) != 1 || !next.Slots[old].Tombstone || next.Entries[0].ItemDir != "Series/Show" {
+		t.Fatal(next, err)
+	}
+	s.Groups[3] = shoko.Group{Name: "Show"}
+	s.GroupSeries[3] = []int{8}
+	s.Series[8] = member(8, "TV")
+	addBinding(&s, 10, 8, 43, "Episode", 1)
+	policy.PriorSlots = next.Slots
+	revived, err := Build(s, policy)
+	if err != nil || len(revived.Entries) != 2 || revived.Slots[old].Tombstone || revived.Slots[old].Slug != "Show [Shoko Group=3]" {
+		t.Fatal(revived, err)
+	}
+	for _, e := range revived.Entries {
+		if e.ItemDir != map[int]string{3: "Series/Show [Shoko Group=3]", 9: "Series/Show"}[e.ShokoGroupID] {
+			t.Fatal(e)
+		}
+	}
+}
+
+func TestLiveFolderReservedBeforeFirstFile(t *testing.T) {
+	s := singleFileSnapshot("show.mkv", "Show")
+	s.Series[8] = shoko.Series{IDs: shoko.IDs{ID: 8}, Name: "Show", AniDB: &shoko.AnimeMetadata{Type: "TV"}}
+	first := buildFilms(t, s)
+	seven := state.SlotKey{Scope: "series:7", Kind: state.Folder}
+	eight := state.SlotKey{Scope: "series:8", Kind: state.Folder}
+	if first.Slots[seven].Slug == first.Slots[eight].Slug || first.Slots[eight].Tombstone {
+		t.Fatal(first.Slots)
+	}
+	addBinding(&s, 10, 8, 43, "Episode", 1)
+	next, err := Build(s, Policy{VFSRoot: "/vfs", ManagedFolderMap: map[int]string{1: "/media"}, PriorSlots: first.Slots})
+	if err != nil || len(next.Entries) != 2 || next.Entries[0].ItemDir == next.Entries[1].ItemDir {
+		t.Fatal(next, err)
+	}
+	for _, e := range next.Entries {
+		key := state.SlotKey{Scope: ShowScope(0, e.ShokoSeriesID), Kind: state.Folder}
+		if e.ItemDir != "Series/"+first.Slots[key].Slug {
+			t.Fatal(e)
+		}
 	}
 }

@@ -174,12 +174,8 @@ func (c *crawlState) snapshotCommit(full bool, prior, slots state.SlotLedger) (f
 		}
 		changed[state.Record{Kind: "header"}] = data
 		c.UpdatedAt, c.revision, c.hashes = header.CommittedAt, uuid.NewString(), hashes
-		for key, slot := range slots {
-			if prior[key] != slot {
-				if err := tx.PutSlot(slot); err != nil {
-					return err
-				}
-			}
+		if err := tx.UpdateSlots(prior, slots); err != nil {
+			return err
 		}
 		return tx.SaveSnapshot(c.revision, full, changed, removed)
 	}, nil

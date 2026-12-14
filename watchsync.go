@@ -299,6 +299,22 @@ const (
 	skipMovieExtra
 )
 
+// Watch imports can match the first linked episode even when metadata
+// cannot advertise a unique ID for the entire Shoko episode.
+func watchEpisodeIDs(source shoko.IDs) map[string]string {
+	ids := make(map[string]string)
+	if len(source.TvDB) > 0 && source.TvDB[0] > 0 {
+		ids["tvdb"] = strconv.Itoa(source.TvDB[0])
+	}
+	if episodes := source.TMDB.Episode; len(episodes) > 0 && episodes[0] > 0 {
+		ids["tmdb"] = strconv.Itoa(episodes[0])
+	}
+	if len(source.IMDB) > 0 {
+		ids["imdb"] = strings.TrimSpace(source.IMDB[0])
+	}
+	return ids
+}
+
 // Match only on external IDs. VFS episode numbers are local to Shoko groups.
 func remoteWatchedState(episode shoko.Episode, series shoko.Series) (*pluginv1.WatchSyncRemoteState, skipReason) {
 	mediaType := pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE
@@ -315,7 +331,7 @@ func remoteWatchedState(episode shoko.Episode, series shoko.Series) (*pluginv1.W
 		title = cmp.Or(series.Name, title)
 		ids = movieIDs(series)
 	} else {
-		ids = episodeIDs(episode)
+		ids = watchEpisodeIDs(episode.IDs)
 	}
 	external := map[string]string{}
 	for _, ns := range []string{"tvdb", "tmdb", "imdb"} {

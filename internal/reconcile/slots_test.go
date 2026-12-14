@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
 	"github.com/Ari-03-inc/shokolo/internal/state"
 )
 
@@ -134,4 +135,59 @@ func TestSnapshotAndSlotsRollBackTogether(t *testing.T) {
 	if rev, err := store.Revision(); err != nil || rev != "" {
 		t.Fatal(rev, err)
 	}
+}
+
+func TestOrderingChangesRoundTripThroughSlotLedger(t *testing.T) {
+	f := &fakeShoko{
+		files:       map[int]fakeFile{1: {"one.mkv", 7, 42}, 2: {"solo.mkv", 10, 45}},
+		seriesGroup: map[int]int{7: 3, 8: 3, 9: 3, 10: 0},
+		episodes:    map[int][2]int{42: {7, 1}, 45: {10, 1}},
+		orderings:   make(map[int]shoko.SeriesOrdering),
+	}
+	e, _ := newSweepEngine(t, f)
+	check := func(firstKey string, split bool) {
+		t.Helper()
+		out, err := e.Step(t.Context(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		slots, err := e.reconciler.Store().Slots()
+		if err != nil || !maps.Equal(slots, out.Plan.Slots) {
+			t.Fatal(slots, err)
+		}
+		solo := state.SlotKey{Scope: "series:10", Kind: state.Season, ShokoID: 10, OrderingGroup: firstKey}
+		if slot := slots[solo]; slot.Number != 1 || slot.Tombstone {
+			t.Fatal(solo, slots)
+		}
+		for id := 7; id <= 9; id++ {
+			key := state.SlotKey{Scope: "group:3", Kind: state.Season, ShokoID: id, OrderingGroup: firstKey}
+			if slot := slots[key]; slot.Number != id-6 || slot.Tombstone {
+				t.Fatal(key, slots)
+			}
+		}
+		if split {
+			key := state.SlotKey{Scope: "group:3", Kind: state.Season, ShokoID: 7, OrderingGroup: "anidb-2"}
+			if slot := slots[key]; slot.Number != 4 || slot.Tombstone {
+				t.Fatal(key, slots)
+			}
+		}
+	}
+	check("default", false)
+	setOrdering := func(split bool) {
+		f.update(func() {
+			for id := range f.seriesGroup {
+				groups := []shoko.OrderingGroup{{ID: "anidb-1", SeasonNumber: 1}}
+				if id == 7 && split {
+					groups = append(groups, shoko.OrderingGroup{ID: "anidb-2", SeasonNumber: 2})
+				}
+				f.orderings[id] = shoko.SeriesOrdering{Groups: groups}
+			}
+		})
+	}
+	setOrdering(false)
+	check("anidb-1", false)
+	f.update(func() { clear(f.orderings) })
+	check("default", false)
+	setOrdering(true)
+	check("anidb-1", true)
 }

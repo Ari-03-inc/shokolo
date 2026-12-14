@@ -17,13 +17,16 @@ import (
 type GroupLayout struct {
 	OrderedMembers []shoko.Series
 	Seasons        []Season
-	Positions      map[int]Position
+	Positions      map[EpisodeKey]Position
 }
 
 type Season struct {
 	SeriesID, Number int
 	Name             string
 }
+
+// A file can bind an episode to a different series than its reported parent.
+type EpisodeKey struct{ SeriesID, EpisodeID int }
 
 type Position struct{ Season, Number int }
 
@@ -46,8 +49,8 @@ func groupKey(group shoko.OrderingGroup) string {
 	return cmp.Or(group.ID, "season:"+strconv.Itoa(group.SeasonNumber))
 }
 
-func (r reservations) compile(scope string, members []shoko.Series, episodes map[int][]shoko.Episode, orders map[int]shoko.SeriesOrdering, local map[int]int) (GroupLayout, []Diagnostic, error) {
-	layout := GroupLayout{OrderedMembers: SeasonSeries(members), Positions: make(map[int]Position)}
+func (r reservations) compile(scope string, members []shoko.Series, episodes map[int][]shoko.Episode, orders map[int]shoko.SeriesOrdering, local map[EpisodeKey]bool) (GroupLayout, []Diagnostic, error) {
+	layout := GroupLayout{OrderedMembers: SeasonSeries(members), Positions: make(map[EpisodeKey]Position)}
 	var diagnostics []Diagnostic
 	var extras []special
 	first := make(map[int]int)
@@ -55,26 +58,19 @@ func (r reservations) compile(scope string, members []shoko.Series, episodes map
 		id := series.IDs.ID
 		groups := slices.Clone(orders[id].Groups)
 		slices.SortStableFunc(groups, func(a, b shoko.OrderingGroup) int { return cmp.Compare(a.SeasonNumber, b.SeasonNumber) })
-		seasons := make(map[string]int)
-		start := len(layout.Seasons)
-		add := func(key, name string) int {
-			if n := seasons[key]; n != 0 {
-				return n
+		seasons := r.seasons(scope, id, groups)
+		for _, season := range seasons {
+			layout.Seasons = append(layout.Seasons, season)
+			if first[id] == 0 || season.Number < first[id] {
+				first[id] = season.Number
 			}
-			n := r.claim(state.SlotKey{Scope: scope, Kind: state.Season, ShokoID: id, OrderingGroup: key}, 0)
-			seasons[key] = n
-			layout.Seasons = append(layout.Seasons, Season{id, n, name})
-			if first[id] == 0 || n < first[id] {
-				first[id] = n
-			}
-			return n
 		}
 		ordered := make(map[int]Position)
 		unresolved := 0
 		for _, group := range groups {
 			season := 0
 			if !group.IsSpecial {
-				season = add(groupKey(group), strings.TrimSpace(group.Name))
+				season = seasons[groupKey(group)].Number
 			}
 			for _, ep := range group.Episodes {
 				if ep.ShokoEpisodeID == nil || *ep.ShokoEpisodeID <= 0 {
@@ -106,17 +102,13 @@ func (r reservations) compile(scope string, members []shoko.Series, episodes map
 				Message:  fmt.Sprintf("series %d: skipped %d preferred ordering entries with null ShokoEpisodeID", id, unresolved),
 			})
 		}
-		if len(seasons) == 0 {
-			add("default", "")
-		}
-		if len(seasons) == 1 {
-			layout.Seasons[start].Name = ""
-		}
+		var fallback []fallbackEpisode
 		for _, ep := range episodes[id] {
 			eid := ep.IDs.ID
+			key := EpisodeKey{id, eid}
 			pos, ok := ordered[eid]
 			if !ok {
-				if len(groups) > 0 && local[eid] == id {
+				if len(groups) > 0 && local[key] {
 					diagnostics = append(diagnostics, Diagnostic{
 						Severity: "warning",
 						Message:  fmt.Sprintf("series %d episode %d missing from preferred ordering, using AniDB numbering", id, eid),
@@ -124,24 +116,52 @@ func (r reservations) compile(scope string, members []shoko.Series, episodes map
 				}
 				pos.Number = naturalNumber(ep)
 				if IsRegularEpisode(ep) {
-					pos.Season = first[id]
+					fallback = append(fallback, fallbackEpisode{eid, pos.Number})
+					continue
 				}
 			}
 			if pos.Season > 0 {
-				layout.Positions[eid] = pos
+				layout.Positions[key] = pos
 				continue
 			}
 			rank := specialRank(ep)
 			if ok {
 				rank = 0
 			}
-			extras = append(extras, special{first[id], rank, pos.Number, eid})
+			extras = append(extras, special{first[id], rank, pos.Number, key})
 		}
+		layout.placeFallback(id, first[id], ordered, fallback)
 	}
 	slices.SortFunc(layout.Seasons, func(a, b Season) int { return cmp.Compare(a.Number, b.Number) })
 	slices.SortFunc(layout.OrderedMembers, func(a, b shoko.Series) int { return cmp.Compare(first[a.IDs.ID], first[b.IDs.ID]) })
 	err := r.specials(scope, extras, layout.Positions)
 	return layout, diagnostics, err
+}
+
+type fallbackEpisode struct{ id, number int }
+
+// Omitted regular episodes belong to the series' first season. Reserve the
+// preferred coordinates there even when the ordered episode has no file.
+func (l GroupLayout) placeFallback(series, season int, ordered map[int]Position, fallback []fallbackEpisode) {
+	if len(fallback) == 0 {
+		return
+	}
+	pool := numbers{taken: make(map[int]bool), next: 1}
+	for _, pos := range ordered {
+		if pos.Season == season {
+			pool.taken[pos.Number] = true
+		}
+	}
+	slices.SortFunc(fallback, func(a, b fallbackEpisode) int {
+		return cmp.Or(cmp.Compare(a.number, b.number), cmp.Compare(a.id, b.id))
+	})
+	for _, ep := range fallback {
+		key := EpisodeKey{series, ep.id}
+		if _, placed := l.Positions[key]; placed {
+			continue
+		}
+		l.Positions[key] = Position{season, pool.take(ep.number)}
+	}
 }
 
 // CompileLayout serves metadata before a show has a committed snapshot.
@@ -173,16 +193,25 @@ func (plan *planBuilder) buildGroupLayouts(snapshot shoko.Snapshot, policy Polic
 	plan.Slots = r.slots
 	plan.Layouts = make(map[string]GroupLayout)
 	episodes := make(map[int][]shoko.Episode)
-	// Some episode responses omit ParentSeries. Use the file binding then.
-	parents := make(map[int]int)
+	// Keep each distinct file binding, even when two series cite the same episode.
+	local := make(map[EpisodeKey]bool)
 	for _, e := range plan.Entries {
-		parents[e.ShokoEpisodeID] = e.ShokoSeriesID
+		key := EpisodeKey{e.ShokoSeriesID, e.ShokoEpisodeID}
+		if e.Kind != KindEpisode || local[key] {
+			continue
+		}
+		if ep, ok := snapshot.Episodes[key.EpisodeID]; ok {
+			local[key] = true
+			ep.IDs.ID = key.EpisodeID
+			episodes[key.SeriesID] = append(episodes[key.SeriesID], ep)
+		}
 	}
-	for _, id := range slices.Sorted(maps.Keys(snapshot.Episodes)) {
-		ep := snapshot.Episodes[id]
-		ep.IDs.ID = id
-		sid := cmp.Or(parents[id], ep.IDs.ParentSeries)
-		episodes[sid] = append(episodes[sid], ep)
+	for id, ep := range snapshot.Episodes {
+		sid := ep.IDs.ParentSeries
+		if sid > 0 && !local[EpisodeKey{sid, id}] {
+			ep.IDs.ID = id
+			episodes[sid] = append(episodes[sid], ep)
+		}
 	}
 	shows := make(map[string][]shoko.Series)
 	for _, gid := range slices.Sorted(maps.Keys(snapshot.GroupSeries)) {
@@ -200,9 +229,11 @@ func (plan *planBuilder) buildGroupLayouts(snapshot shoko.Snapshot, policy Polic
 		}
 		shows[ShowScope(0, id)] = []shoko.Series{series}
 	}
-	for _, scope := range slices.Sorted(maps.Keys(shows)) {
+	scopes := slices.Sorted(maps.Keys(shows))
+	seeds := make(map[string]string, len(scopes))
+	for _, scope := range scopes {
 		members := shows[scope]
-		layout, diagnostics, err := r.compile(scope, members, episodes, snapshot.SeriesOrderings, parents)
+		layout, diagnostics, err := r.compile(scope, members, episodes, snapshot.SeriesOrderings, local)
 		if err != nil {
 			return err
 		}
@@ -210,21 +241,26 @@ func (plan *planBuilder) buildGroupLayouts(snapshot shoko.Snapshot, policy Polic
 		plan.Diagnostics = append(plan.Diagnostics, diagnostics...)
 		gid := plan.seriesGroups[members[0].IDs.ID]
 		title, year := ShowTitleYear(snapshot.Groups[gid], layout.OrderedMembers)
-		segment := rootSegment(title, year)
-		r.folder(scope, cleanSegment(segment))
+		seeds[scope] = cleanSegment(rootSegment(title, year))
 	}
-	for i := range plan.Entries {
-		e := &plan.Entries[i]
-		if e.Kind != KindEpisode {
-			continue
+	r.folders(scopes, seeds, policy.PriorSlots)
+	kept := plan.Entries[:0]
+	for _, e := range plan.Entries {
+		if e.Kind == KindEpisode {
+			scope := ShowScope(e.ShokoGroupID, e.ShokoSeriesID)
+			pos, ok := plan.Layouts[scope].Positions[EpisodeKey{e.ShokoSeriesID, e.ShokoEpisodeID}]
+			if !ok {
+				plan.Diagnostics = append(plan.Diagnostics, Diagnostic{
+					FileID: e.ShokoFileID, Severity: "warning",
+					Message: fmt.Sprintf("no position for %s series %d episode %d", scope, e.ShokoSeriesID, e.ShokoEpisodeID),
+				})
+				continue
+			}
+			e.SeasonNumber, e.EpisodeNumber = pos.Season, pos.Number
+			e.ItemDir = SeriesRoot + "/" + r.slots[state.SlotKey{Scope: scope, Kind: state.Folder}].Slug
 		}
-		scope := ShowScope(e.ShokoGroupID, e.ShokoSeriesID)
-		pos, ok := plan.Layouts[scope].Positions[e.ShokoEpisodeID]
-		if !ok {
-			return fmt.Errorf("topology: no position for %s episode %d", scope, e.ShokoEpisodeID)
-		}
-		e.SeasonNumber, e.EpisodeNumber = pos.Season, pos.Number
-		e.ItemDir = SeriesRoot + "/" + r.slots[state.SlotKey{Scope: scope, Kind: state.Folder}].Slug
+		kept = append(kept, e)
 	}
+	plan.Entries = kept
 	return nil
 }

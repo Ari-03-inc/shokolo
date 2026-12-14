@@ -64,6 +64,8 @@ func newLiveFixture(t *testing.T) *liveFixture {
 	shokoServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
+		case "/api/v3/Init/Version":
+			fmt.Fprint(w, `{"Server":{"Version":"5.2"}}`)
 		case "/api/v3/ManagedFolder":
 			fmt.Fprint(w, `[{"id":1,"name":"a","path":"/x"}]`)
 		case "/api/v3/ManagedFolder/1/File":
