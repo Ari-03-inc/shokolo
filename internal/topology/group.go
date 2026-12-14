@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Ari-03-inc/shokolo/internal/identity"
 	"github.com/Ari-03-inc/shokolo/internal/shoko"
 	"github.com/Ari-03-inc/shokolo/internal/state"
 )
@@ -15,6 +16,7 @@ import (
 // A layout is the published numbering for one show. A series may own
 // several seasons, and gaps may belong to retired seasons.
 type GroupLayout struct {
+	MergedSeries   map[int]bool
 	OrderedMembers []shoko.Series
 	Seasons        []Season
 	Positions      map[EpisodeKey]Position
@@ -32,11 +34,14 @@ type Position struct{ Season, Number int }
 
 // NewGroupLayout seeds an unpublished show in Shoko order.
 func NewGroupLayout(members []shoko.Series) GroupLayout {
-	l, _, _ := reserve(nil).compile("new", members, nil, nil, nil)
+	l, _, _ := reserve(nil).compile("new", members, nil, nil, nil, Policy{})
 	return l
 }
 
 func (l GroupLayout) SeasonNumber(seriesID int) int {
+	if l.MergedSeries[seriesID] {
+		return 1
+	}
 	for _, season := range l.Seasons {
 		if season.SeriesID == seriesID {
 			return season.Number
@@ -49,8 +54,9 @@ func groupKey(group shoko.OrderingGroup) string {
 	return cmp.Or(group.ID, "season:"+strconv.Itoa(group.SeasonNumber))
 }
 
-func (r reservations) compile(scope string, members []shoko.Series, episodes map[int][]shoko.Episode, orders map[int]shoko.SeriesOrdering, local map[EpisodeKey]bool) (GroupLayout, []Diagnostic, error) {
+func (r reservations) compile(scope string, members []shoko.Series, episodes map[int][]shoko.Episode, orders map[int]shoko.SeriesOrdering, local map[EpisodeKey]bool, policy Policy) (GroupLayout, []Diagnostic, error) {
 	layout := GroupLayout{OrderedMembers: SeasonSeries(members), Positions: make(map[EpisodeKey]Position)}
+	orderMembers(layout.OrderedMembers, policy.SeasonOrdering)
 	var diagnostics []Diagnostic
 	var extras []special
 	first := make(map[int]int)
@@ -98,8 +104,8 @@ func (r reservations) compile(scope string, members []shoko.Series, episodes map
 		}
 		if unresolved > 0 {
 			diagnostics = append(diagnostics, Diagnostic{
-				Severity: "warning",
-				Message:  fmt.Sprintf("series %d: skipped %d preferred ordering entries with null ShokoEpisodeID", id, unresolved),
+				Code: "null_episode_id", SeriesID: id, Severity: "warning",
+				Message: fmt.Sprintf("series %d: skipped %d preferred ordering entries with null ShokoEpisodeID", id, unresolved),
 			})
 		}
 		var fallback []fallbackEpisode
@@ -110,8 +116,8 @@ func (r reservations) compile(scope string, members []shoko.Series, episodes map
 			if !ok {
 				if len(groups) > 0 && local[key] {
 					diagnostics = append(diagnostics, Diagnostic{
-						Severity: "warning",
-						Message:  fmt.Sprintf("series %d episode %d missing from preferred ordering, using AniDB numbering", id, eid),
+						Code: "missing_preferred_episode", SeriesID: id, EpisodeID: eid, Severity: "warning",
+						Message: fmt.Sprintf("series %d episode %d missing from preferred ordering, using AniDB numbering", id, eid),
 					})
 				}
 				pos.Number = naturalNumber(ep)
@@ -134,6 +140,9 @@ func (r reservations) compile(scope string, members []shoko.Series, episodes map
 	}
 	slices.SortFunc(layout.Seasons, func(a, b Season) int { return cmp.Compare(a.Number, b.Number) })
 	slices.SortFunc(layout.OrderedMembers, func(a, b shoko.Series) int { return cmp.Compare(first[a.IDs.ID], first[b.IDs.ID]) })
+	if policy.MergeSeasons {
+		layout.mergeTV()
+	}
 	err := r.specials(scope, extras, layout.Positions)
 	return layout, diagnostics, err
 }
@@ -166,7 +175,11 @@ func (l GroupLayout) placeFallback(series, season int, ordered map[int]Position,
 
 // CompileLayout serves metadata before a show has a committed snapshot.
 func CompileLayout(scope string, members []shoko.Series, episodes map[int][]shoko.Episode, orders map[int]shoko.SeriesOrdering, prior SlotLedger) (GroupLayout, error) {
-	layout, _, err := reserve(prior).compile(scope, members, episodes, orders, nil)
+	return (Policy{PriorSlots: prior}).CompileLayout(scope, members, episodes, orders)
+}
+
+func (p Policy) CompileLayout(scope string, members []shoko.Series, episodes map[int][]shoko.Episode, orders map[int]shoko.SeriesOrdering) (GroupLayout, error) {
+	layout, _, err := reserve(p.PriorSlots).compile(scope, members, episodes, orders, nil, p)
 	return layout, err
 }
 
@@ -215,9 +228,9 @@ func (plan *planBuilder) buildGroupLayouts(snapshot shoko.Snapshot, policy Polic
 	}
 	shows := make(map[string][]shoko.Series)
 	for _, gid := range slices.Sorted(maps.Keys(snapshot.GroupSeries)) {
-		scope := ShowScope(gid, 0)
 		for _, id := range snapshot.GroupSeries[gid] {
 			if series, ok := snapshot.Series[id]; ok && plan.seriesGroups[id] == gid && !plan.filtered[id] && !IsMovie(series) {
+				scope := Scope(policy.owner(series, gid))
 				shows[scope] = append(shows[scope], series)
 			}
 		}
@@ -227,19 +240,21 @@ func (plan *planBuilder) buildGroupLayouts(snapshot shoko.Snapshot, policy Polic
 		if plan.filtered[id] || IsMovie(series) || plan.seriesGroups[id] != 0 {
 			continue
 		}
-		shows[ShowScope(0, id)] = []shoko.Series{series}
+		scope := Scope(policy.owner(series, 0))
+		shows[scope] = append(shows[scope], series)
 	}
 	scopes := slices.Sorted(maps.Keys(shows))
 	seeds := make(map[string]string, len(scopes))
 	for _, scope := range scopes {
 		members := shows[scope]
-		layout, diagnostics, err := r.compile(scope, members, episodes, snapshot.SeriesOrderings, local)
+		layout, diagnostics, err := r.compile(scope, members, episodes, snapshot.SeriesOrderings, local, policy)
 		if err != nil {
 			return err
 		}
 		plan.Layouts[scope] = layout
 		plan.Diagnostics = append(plan.Diagnostics, diagnostics...)
-		gid := plan.seriesGroups[members[0].IDs.ID]
+		owner, _, _ := identity.ParseProviderID(scope)
+		gid := owner.GroupID
 		title, year := ShowTitleYear(snapshot.Groups[gid], layout.OrderedMembers)
 		seeds[scope] = cleanSegment(rootSegment(title, year))
 	}
@@ -247,7 +262,9 @@ func (plan *planBuilder) buildGroupLayouts(snapshot shoko.Snapshot, policy Polic
 	kept := plan.Entries[:0]
 	for _, e := range plan.Entries {
 		if e.Kind == KindEpisode {
-			scope := ShowScope(e.ShokoGroupID, e.ShokoSeriesID)
+			owner := policy.owner(snapshot.Series[e.ShokoSeriesID], e.ShokoGroupID)
+			e.ShokoGroupID, e.TMDBShowID = owner.GroupID, owner.TMDBShowID
+			scope := Scope(owner)
 			pos, ok := plan.Layouts[scope].Positions[EpisodeKey{e.ShokoSeriesID, e.ShokoEpisodeID}]
 			if !ok {
 				plan.Diagnostics = append(plan.Diagnostics, Diagnostic{
@@ -263,4 +280,15 @@ func (plan *planBuilder) buildGroupLayouts(snapshot shoko.Snapshot, policy Polic
 	}
 	plan.Entries = kept
 	return nil
+}
+
+// MainSeries uses the same representative as a show without a Shoko group title.
+func (l GroupLayout) MainSeries() shoko.Series {
+	var first shoko.Series
+	for _, s := range l.OrderedMembers {
+		if first.IDs.ID == 0 || (s.AniDB.AirYear() > 0 && (first.AniDB.AirYear() == 0 || airedBefore(s, first))) {
+			first = s
+		}
+	}
+	return first
 }

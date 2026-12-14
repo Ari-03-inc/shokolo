@@ -124,40 +124,18 @@ Importing v0.9.0 and auditing every package line by line changed the scope of th
 
 ---
 
-### Phase 4 — Shokofin-Class Power Features & Diagnostics
-*Goal: Close the remaining usability gap with Shokofin so Shokolo is effortless to inspect, customize, and operate.*
+### Phase 4 — Shokofin-Class Power Features & Diagnostics · Implemented
 
-1. **Sidecar Subtitles & External Audio Linking:**
-   - Discover adjacent external subtitle (`.ass`, `.srt`, `.vtt`, `.sup`, `.mks`), external audio (`.mka`, `.flac`, `.ac3`), and font/chapter sidecars next to source videos and symlink them into the VFS with matching logical basenames (preserving language/forced/SDH tags so Silo binds them automatically).
-2. **Flexible Library Structure Modes & Season Merging:**
-   - Configurable `structure_mode`: `shoko_groups` (default), `anidb_anime` (1 AniDB entry = 1 show), and `tmdb` (TMDB show/season/movie hierarchy).
-   - Configurable season ordering (`pinned_preferred`, `release_date`, `chronological`) and optional Shokofin-style season merging for users who prefer merged cours.
-3. **Dry-Run Diff, Plan Preview & Admin Diagnostics (`http_routes.v1` + CLI):**
-   - CLI `shokolo plan --dry-run --diff` and authenticated admin routes under `/api/v2/plugin-content/...` exposing:
-     - Live SignalR connection, animap sync, and last reconcile status (replacing raw `.shokoanime-live-status.json` inspection).
-     - Interactive preview of planned Movies vs. Series tree and diffs before committing policy or ordering changes.
-     - Season-pinning `SlotLedger` viewer/editor (for intentional manual re-slotting).
-     - Actionable review queue for undated shows, unmatched/ambiguous files, null `ShokoEpisodeID` entries, split/variation files, and broken links.
-4. **Enhanced Multi-User Watch Sync:**
-   - Complete two-way Movie + Episode watch sync per Silo profile.
-   - Opt-in explicit unwatch propagation (`POST /api/v3/Episode/{id}/Watched/false`).
-   - File-scoped resume progress sync (`PATCH /api/v3/File/{id}/Scrobble` in .NET ticks) strictly when the exact `Shoko File` ID is unambiguous (skipping multi-version ambiguity rather than guessing).
-   - Optional user rating sync.
+- Adjacent subtitle and external audio tracks follow the logical media name. The ownership manifest and Autoscan journal track them separately from media counts.
+- Show structure supports Shoko groups, standalone AniDB series and shared single TMDB show links. New season slots use pinned preferred order, release dates or prequel and sequel relations. Optional TV season merging preserves the original slot reservations.
+- The read-only `shokolo plan --config connection.json --dry-run --diff` command previews a live crawl. Admin-only `http_routes.v1` endpoints expose runtime status, snapshot and live diffs, diagnostics, and transactional slot edits.
+- Each profile can import and export watched history and opt into sending explicit unwatches, unambiguous file resume positions and rating changes to Shoko. SDK v0.40.0 supports setting and removing ratings.
 
----
+### Phase 5 — Migration and cutover · Skipped
 
-### Phase 5 — Migration, Cutover & Future Native Silo Integration
-*Goal: Migrate smoothly from the live Crowquillx v0.9.0 setup without losing watch history, and keep the architecture ready for Silo's future native catalog API.*
+Use a clean swap. Confirm watched history is present in Shoko Server, uninstall Crowquillx, then install Shokolo with a fresh VFS and state directory. Reconcile and scan separate `Movies/` and `Series/` libraries with the Shokolo provider enabled on both. Connect each profile to its Shoko user and import watched history directly from Shoko Server.
 
-1. **Crowquillx → Shokolo Migration Tooling:**
-   - CLI config converter (`shokolo migrate-config`) and plan differ comparing the live Crowquillx VFS against Shokolo's dual-root plan — explicitly listing every film moving from Series → Movie.
-   - Watch-history preservation / reconciliation step for movies whose Silo `content_id` changes when moving from Series to Movie (exporting watched state from Shoko/Silo before cutover and verifying re-import into the new Silo Movies library).
-2. **Staged Cutover Playbook:**
-   - Install Shokolo side-by-side in Silo with a fresh writable VFS root (e.g., `/media/shokolo-vfs`) and staging **Anime Movies (Shokolo)** + **Anime TV Shows (Shokolo)** libraries while keeping existing libraries untouched for instant rollback.
-   - Run full-library comparison by Shoko file/episode ID, verify playback, metadata, artwork, and watch state, then retire the old Crowquillx library and uninstall Crowquillx.
-3. **Long-Term Silo Ecosystem Readiness:**
-   - **Franchise Collections / Box Sets:** Map Shoko parent/franchise groups (linking movies + TV series together) into Silo Collections once Silo's `RuntimeHost` or admin API exposes collection management.
-   - **Native `catalog_source.v1` Renderer:** Keep `internal/topology` strictly renderer-independent so if Silo introduces declarative catalog sources and many-to-many file bindings, Shokolo can drop the symlink VFS without rewriting layout, classification, or pinning logic.
+Franchise Collections and a native `catalog_source.v1` integration remain future work pending Silo API support. The renderer-independent `internal/topology` package already separates classification, layout and slot assignment from symlink creation.
 
 ---
 

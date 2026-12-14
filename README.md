@@ -49,7 +49,7 @@ Shoko does not replay events it sent while the plugin was not listening, and sen
 
 An update that fails, for example because Shoko is busy importing, is tried again after 15 seconds and then at growing intervals up to 5 minutes. After six failures in a row the plugin crawls instead. Shoko 6 can turn its APIv3 off while it runs, and then answers every request with an empty 404. The plugin does not read that as every file, series and group being deleted: updates and crawls fail with an error that names APIv3, and the VFS stays as it is until APIv3 is back. When an update moves links that already existed, for example after an edit to a preferred episode order, the plugin asks Silo to refresh that show, if Silo refreshes are set up.
 
-Updates apply to the data of the last full crawl, which Shokolo keeps in SQLite. An update checks only the links it changes. If theme sync is enabled, it also checks the affected show and season folders. The reconcile task and the crawl a newly started plugin may run check every link, and remove show and season folders that an earlier update left empty. After upgrading from a version without live updates, or changing the managed-folder map, the plugin crawls once when it starts listening to have that data. A new output root is empty until the reconcile task builds it, as on first install.
+Updates apply to the data of the last full crawl, which Shokolo keeps in SQLite. An update checks only changed media links and scans each source directory once for enabled sidecars. If theme sync is enabled, it also checks the affected show and season folders. The reconcile task and the crawl a newly started plugin may run check every link, and remove show and season folders that an earlier update left empty. After upgrading from a version without live updates, or changing the managed-folder map, the plugin crawls once when it starts listening to have that data. A new output root is empty until the reconcile task builds it, as on first install.
 
 Shokolo checks missing files individually before dropping them from a crawl. It blocks a run that would remove more than 50 links and more than 25% of the VFS, or every link in a managed folder that had at least five. Check Shoko access, filters, and folder mappings first. For an intentional purge, pass `{"force_mass_delete":true}` to one run of **Reconcile Shokolo VFS**. The override applies only to that run and its background continuation. Once Autoscan has established a cursor, empty folders stay until it acknowledges their removal batch and another full reconcile runs.
 
@@ -85,7 +85,19 @@ Shokolo creates two folders under the configured VFS output root. Give each fold
 | TV | `<vfs_root>/Series` | `Series/Space Trio (2024)/Season 02/` |
 | Movies | `<vfs_root>/Movies` | `Movies/Your Name. (2016)/` |
 
-**Series** starts with Shoko’s group order, skipping films. OVAs, web series, TV specials and music videos stay in Series. Nested groups become their own shows. On Shoko 6, each regular group in a series’ preferred ordering gets its own season. Shoko 5 and episodes missing from the preferred order use AniDB numbering. If a preferred episode already has that number, the omitted episode takes the first free number in the same season. Specials, credits, trailers and other extras share `Season 00`. A special placed in a regular season also appears only once, in Specials.
+### Show structure and season numbers
+
+Set `structure_mode` before the first reconcile. Every mode keeps movies under `Movies/`.
+
+- `shoko_groups` (default) uses Shoko’s groups and their member order.
+- `anidb_anime` gives every non-movie series its own show under `Series/`.
+- `tmdb` combines series with the same single positive TMDB show ID, even across Shoko groups. The show has provider ID `tmdb:<id>` and filename marker `[Shoko TMDB=<id>]`. Missing and multiple links fall back to the Shoko group or standalone series.
+
+The default `season_ordering` is `pinned_preferred`. Choose `release_date` to assign new slots by AniDB air date and then series ID, or `chronological` to follow Shoko prequel and sequel relations with the same date fallback. Only chronological mode requests relations. Existing slots stay pinned when ordering changes.
+
+Turn on `merge_seasons` (off by default) to number consecutive TV series at the start of a show as one continuous Season 01. Specials keep their Season 00 numbers. Shows with a multi-season preferred order keep their separate seasons. Turning merging off restores the underlying reservations.
+
+**Series** skips films. OVAs, web series, TV specials and music videos stay in Series. Nested groups become their own shows. On Shoko 6, each regular group in a series’ preferred ordering gets its own season. Shoko 5 and episodes missing from the preferred order use AniDB numbering. If a preferred episode already has that number, the omitted episode takes the first free number in the same season. Specials, credits, trailers and other extras share `Season 00`. A special placed in a regular season also appears only once, in Specials.
 
 Shokolo saves season numbers, Season 0 episode numbers and show folder names in SQLite. Switching between AniDB and a preferred ordering keeps the series’ first season number. Additional seasons and new prequels go at the end. Removing or hiding a series leaves its number reserved for its return. The first folder name uses the group title and the year of its preferred series, main series or earliest member. Editing the title or year later updates metadata while the folder stays in place. A removed show releases its folder name. If it returns after another show has claimed the name, Shokolo adds the returning show’s ID to its folder. Keep the state database when moving the library to preserve these assignments.
 
@@ -99,6 +111,48 @@ When distinct items in the same library have identical folder names, Shokolo add
 
 Leave Silo’s **Episode order** at its default. A group may combine several TVDB or TMDB shows. Applying another provider’s order can make Silo’s seasons diverge from the VFS.
 
+### Sidecar subtitles and audio
+
+With `sync_sidecars` on (the default), Shokolo links adjacent tracks beside each episode, movie and movie extra. For `Ep01.mkv`, both `Ep01.en.forced.srt` and `Ep01.mka` take the VFS video’s basename. Language, forced, SDH and default tags stay intact.
+
+The longest matching video name wins. If a folder contains both `Movie.mkv` and `Movie.Extended.mkv`, only the extended version gets `Movie.Extended.en.srt`. If the source video disappears from the directory while its Shoko entry stays unchanged, Shokolo keeps its existing track links until the video is visible again.
+
+- Subtitle extensions include `.ass`, `.ssa`, `.srt`, `.vtt`, `.sup`, `.sub`, `.idx` and `.mks`.
+- Audio extensions include `.mka`, `.flac`, `.ac3`, `.eac3`, `.dts`, `.aac`, `.opus`, `.ogg` and `.wav`.
+
+Sidecar sync only reads source directories. Mount media read-only to prevent other applications from writing through symlinks. Reconcile moves and removes owned links with their video and sends changes to Autoscan. Disabling sync removes owned track links on the next reconcile. Conflicts and names exceeding 255 bytes are skipped and reported. Sidecars are excluded from media deletion thresholds and watch matching.
+
+## Preview and admin diagnostics
+
+Save your connection settings as a private JSON object with `base_url`, `api_key`, `vfs_root`, `state_dir` and `managed_folder_map`. Use the installation’s state directory to compare against its current manifest.
+
+```sh
+shokolo plan --config connection.json --dry-run --diff
+shokolo plan --config connection.json --dry-run --diff --json
+```
+
+The command always previews a live Shoko crawl without creating the VFS or changing persisted state. It counts planned media links in Movies (including extras) and Series, reports diagnostics and optionally lists additions, moves and removals. The media diff excludes sidecars and artwork.
+
+Silo administrators can request JSON under `/api/v2/plugin-content/plugins/{installation_id}` using the installed plugin’s ID.
+
+| Request | Result |
+| --- | --- |
+| `GET /status` | SignalR and animap status, Shoko user and version, last reconcile, pending refresh count and errors |
+| `GET /plan/diff` | Current settings and pending slot edits applied to the committed snapshot, compared with owned media links |
+| `GET /diagnostics` | Undated shows, ambiguous types, orphaned extras, missing episode IDs or preferred positions, split files, variations and inaccessible links |
+| `GET /slots?scope=group:5` | Reservations for one scope. Omit the filter to see all slots. |
+| `PUT /slots` | Change a season or special number, or release a tombstone |
+
+Append `?live=true` to the diff or diagnostics route to fetch fresh Shoko data, including new relations when switching to chronological order. The default diff avoids network and media directory scans. Diagnostics also checks files on disk.
+
+Copy the key from the slot list. For example, send this JSON to `PUT /slots` to assign season 5.
+
+```json
+{"scope":"group:5","kind":"season","shoko_id":8,"ordering_group":"default","number":5}
+```
+
+To release a tombstone, replace `"number":5` with `"delete":true`. Invalid and conflicting edits return HTTP 400. Check the diff and reconcile to publish the change to the VFS and metadata together.
+
 ## Metadata
 
 Movies use their own Shoko title, synopsis, credits and artwork. The AniDB main title supplies the original title and language. When available, Shoko's TMDB movie data supplies the release date, runtime, rating and strictest US content rating. AniDB's restricted flag takes precedence and sets `18+`. Shokolo publishes a TMDB movie ID only when the series links to exactly one movie. A series linked to multiple TMDB movies also omits the IMDb ID.
@@ -107,7 +161,7 @@ Shows get their dates, status, genres, studios, cast and AniDB rating from their
 
 By default, Shokolo uses Shoko’s titles and descriptions. When an episode has a generic title like `Episode 12` or `第12話`, Shokolo tries TMDB and then AniDB. File metadata combines the names of contiguous episodes in a single file. Set `title_language` or `overview_language` to a code such as `ja` or `en` to request available translations. Leave either blank to keep Shoko’s preference.
 
-Shokolo includes an external ID in metadata only when there is one match for that provider. Multi-series shows keep their Shoko group ID. For a staging library alongside an existing Silo library, turn off **Emit external episode IDs** (`emit_external_episode_ids`, on by default). This keeps Shoko identifiers while avoiding duplicate external IDs that can leave Silo displaying `Episode N`.
+Shokolo includes an external ID in metadata only when there is one match for that provider. Group-based shows keep their Shoko group ID. For a staging library alongside an existing Silo library, turn off **Emit external episode IDs** (`emit_external_episode_ids`, on by default). This keeps Shoko identifiers while avoiding duplicate external IDs that can leave Silo displaying `Episode N`.
 
 The AniDB rating appears in Silo once an administrator turns on the AniDB rating source the plugin declares.
 
@@ -199,7 +253,7 @@ A link that cannot be created is skipped and listed under `failures` in the task
 
 ## Watched status
 
-The plugin can mark movies and episodes watched in Shoko when you finish playing them in Silo. It can also export your Silo watch history to Shoko and import watched items from Shoko into Silo. All are off until a profile connects the Shokolo watch provider, and importing also needs its own switch. Progress and manual watched marks without a play stay in Silo.
+The plugin can mark movies and episodes watched in Shoko when you finish playing them in Silo. It can also export your Silo watch history to Shoko and import watched items from Shoko into Silo. All are off until a profile connects the Shokolo watch provider, and importing also needs its own switch. Manual watched marks without a play stay in Silo.
 
 1. In Shoko's Web UI, open **Settings → API Keys** and generate a key while signed in as the Shoko user whose watched status you want updated. Each Silo profile can use its own Shoko user.
 2. In the Silo profile, open **Settings → Watch Providers → Shokolo → Connect**. Enter the Shoko API key, then a Silo server URL the plugin can reach (such as `http://localhost:8080` when the plugin runs on the Silo host), a Silo API key for the account that owns the profile, and the profile's name as Silo shows it. The plugin looks the name up on that account and keeps the profile's ID with the connection; the ID itself also works, and if two profiles share a name the error lists their IDs.
@@ -207,6 +261,14 @@ The plugin can mark movies and episodes watched in Shoko when you finish playing
 Silo's watch events name only the Silo item, not the Shoko episode, so on each finished play the plugin reads the item from Silo as that profile and resolves its episodes from the VFS filename and committed plan. A single part identifies the episodes of the whole stack. Items outside the Shokolo VFS are skipped. The plugin uses the Shoko Server URL from its global configuration and marks the episode with `POST /api/v3/Episode/<id>/Watched/true`, which also marks the episode's files watched. Each marked episode is logged.
 
 A play counts as finished when Silo reports it completed. Some players stop at position zero after finishing; such a stop counts when Silo has the item marked played for the profile. If Shoko or Silo cannot be reached when a play finishes, the failure is logged and shown on the connection. Silo retries playback stops from Jellyfin-compatible clients, but not from its own apps; the next history export sends such a play.
+
+### Optional profile settings
+
+Each connection has three independent switches, all off by default. They send changes from Silo to the connected Shoko user.
+
+- `sync_unwatch` clears watched status for every resolved Shoko episode when you explicitly mark an episode or movie unwatched.
+- `sync_progress` requires Shoko 5.2 or later. It sends positive resume positions on playback starts, pauses and incomplete stops. Shokolo converts seconds to .NET ticks and calls Shoko’s file scrobble endpoint. Silo SDK v0.40.0 supplies no selected file ID. Shokolo skips ambiguous versions, unresolved paths and stacked movies.
+- `sync_ratings` sends 1–10 ratings to the episode vote endpoint for TV or the series vote endpoint for a movie. Rating removals require Shoko 5.3 or later.
 
 ### Exporting to Shoko
 

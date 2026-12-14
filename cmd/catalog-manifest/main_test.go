@@ -31,6 +31,15 @@ func TestShokoloCatalogManifest(t *testing.T) {
 		"scan_source.v1":         "shokolo",
 		"marker_provider.v1":     "shokolo_theintrodb",
 		"watch_sync_provider.v1": "shokolo",
+		"http_routes.v1":         "shokolo",
+	}
+	if len(m.HttpRoutes) != 5 {
+		t.Fatal(m.HttpRoutes)
+	}
+	for _, route := range m.HttpRoutes {
+		if route.Access != "admin" {
+			t.Fatal(route)
+		}
 	}
 	for _, c := range m.Capabilities {
 		if id, ok := want[c.Type]; !ok || c.Id != id {

@@ -186,3 +186,51 @@ func (tx *Tx) Put(key string, value any) error {
 func (s *Store) Put(ctx context.Context, key string, value any) error {
 	return s.Update(ctx, func(tx *Tx) error { return tx.Put(key, value) })
 }
+
+// OpenPreview never initializes the configured directory or acquires a writer
+// lock. With no prior installation, all baseline tables are private to memory.
+func OpenPreview(dir, root string) (*Store, error) {
+	path := filepath.Join(dir, "state.db")
+	info, err := os.Lstat(path)
+	fresh := os.IsNotExist(err)
+	if err != nil && !fresh {
+		return nil, err
+	}
+	dsn := ":memory:"
+	if !fresh {
+		if !info.Mode().IsRegular() {
+			return nil, errors.New("state: expected a regular state.db")
+		}
+		// An idle WAL database has no shared memory or log. Immutable mode avoids
+		// SQLite creating either file. Read an active database through its live WAL.
+		query := "mode=ro&_pragma=query_only(1)"
+		if _, err := os.Stat(path + "-wal"); os.IsNotExist(err) {
+			query += "&immutable=1"
+		} else if err != nil {
+			return nil, err
+		} else if _, err := os.Stat(path + "-shm"); err != nil {
+			return nil, fmt.Errorf("state: cannot preview an unrecovered WAL: %w", err)
+		}
+		u := url.URL{Scheme: "file", Path: path, RawQuery: query}
+		dsn = u.String()
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if fresh {
+		_, err = db.Exec(schema + "; PRAGMA query_only=ON")
+	} else {
+		var owner string
+		err = db.QueryRow("SELECT vfs_root FROM journal_meta WHERE id=1").Scan(&owner)
+		if err == nil && owner != root {
+			err = fmt.Errorf("state: directory belongs to VFS root %q", owner)
+		}
+	}
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Store{db: db, dir: dir}, nil
+}

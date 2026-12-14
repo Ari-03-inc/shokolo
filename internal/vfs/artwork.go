@@ -54,6 +54,9 @@ func PlanArtwork(client *shoko.Client, snapshot shoko.Snapshot, plan topology.Pl
 		override := overrides[owner.GroupID]
 		if entry.ItemDir != "" && !seen[entry.ItemDir] {
 			seen[entry.ItemDir] = true
+			if owner.TMDBShowID > 0 {
+				folder(entry.ItemDir, plan.Layouts[topology.Scope(owner)].MainSeries().Images, "", true)
+			}
 			if owner.GroupID > 0 {
 				folder(entry.ItemDir, group.Images, override.Show, true)
 				mainID := group.IDs.MainSeries
@@ -68,6 +71,16 @@ func PlanArtwork(client *shoko.Client, snapshot shoko.Snapshot, plan topology.Pl
 			seen[entry.SeasonDir] = true
 			if entry.SeasonNumber == 0 {
 				folder(entry.SeasonDir, group.Images, override.Specials, false)
+			}
+			layout := plan.Layouts[topology.Scope(owner)]
+			if owner.TMDBShowID > 0 && entry.SeasonNumber == 0 {
+				series = layout.MainSeries()
+			}
+			for _, slot := range layout.Seasons {
+				if slot.Number == entry.SeasonNumber {
+					series = snapshot.Series[slot.SeriesID]
+					break
+				}
 			}
 			folder(entry.SeasonDir, series.Images, "", false)
 		}
@@ -117,10 +130,7 @@ func imageExtension(data []byte, contentType string) string {
 
 // syncArtwork runs after link validation and the deletion guard. Until a
 // replacement is safely installed, retain the prior image and its ownership.
-func (r *Reconciler) syncArtwork(ctx context.Context, a *Artwork, trustUnchanged bool, result *Result) (map[string]artworkFile, []string) {
-	// A retained link can still need its old folder's artwork. Wait for a
-	// successful link pass before retiring any images in that case.
-	allowRemoval := len(result.Failures) == 0
+func (r *Reconciler) syncArtwork(ctx context.Context, a *Artwork, trustUnchanged, allowRemoval bool, result *Result) (map[string]artworkFile, []string) {
 	owned := make(map[string]artworkFile)
 	var changed []string
 	fail := func(path string, err error) {

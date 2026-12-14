@@ -2,6 +2,8 @@ package state
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 )
 
@@ -16,17 +18,17 @@ const (
 // ShokoID is a series ID for a season, an episode ID for specials and zero
 // for the canonical show folder. Tombstones reserve numbers, but release folder names.
 type SlotKey struct {
-	Scope         string
-	Kind          SlotKind
-	ShokoID       int
-	OrderingGroup string
+	Scope         string   `json:"scope"`
+	Kind          SlotKind `json:"kind"`
+	ShokoID       int      `json:"shoko_id"`
+	OrderingGroup string   `json:"ordering_group"`
 }
 
 type Slot struct {
 	SlotKey
-	Number    int
-	Slug      string
-	Tombstone bool
+	Number    int    `json:"number"`
+	Slug      string `json:"slug"`
+	Tombstone bool   `json:"tombstone"`
 }
 
 // SlotLedger includes tombstones, which reserve their numbers indefinitely.
@@ -140,4 +142,76 @@ func (s *Store) DueRefreshes(ctx context.Context, now time.Time, limit int) ([]R
 func (tx *Tx) DeleteRefresh(key string) error {
 	_, err := tx.sql.Exec("DELETE FROM refresh_queue WHERE key=?", key)
 	return err
+}
+
+// One edit targets an existing reservation. Only tombstones can be released.
+type SlotEdit struct {
+	SlotKey
+	Number int  `json:"number,omitempty"`
+	Delete bool `json:"delete,omitempty"`
+}
+
+var ErrInvalidSlot = errors.New("invalid slot edit")
+
+const pendingSlots = "slot_edits_before_publish"
+
+func (tx *Tx) EditSlot(edit SlotEdit) error {
+	slots, err := tx.Slots(edit.Scope)
+	if err != nil {
+		return err
+	}
+	var before Slot
+	for _, slot := range slots {
+		if slot.SlotKey == edit.SlotKey {
+			before = slot
+		}
+		if !edit.Delete && slot.Kind == edit.Kind && slot.Number == edit.Number && slot.SlotKey != edit.SlotKey {
+			return fmt.Errorf("%w: number is already reserved", ErrInvalidSlot)
+		}
+	}
+	if before.Scope == "" {
+		return fmt.Errorf("%w: unknown key", ErrInvalidSlot)
+	}
+	if edit.Delete {
+		if !before.Tombstone || edit.Number != 0 {
+			return fmt.Errorf("%w: only tombstones can be deleted", ErrInvalidSlot)
+		}
+		err = tx.DeleteSlot(edit.SlotKey)
+	} else {
+		if before.Tombstone || (edit.Kind != Season && edit.Kind != Special) || edit.Number < 1 || edit.Number > 99999 {
+			return fmt.Errorf("%w: expected a live season or special and a positive number up to 99999", ErrInvalidSlot)
+		}
+		next := before
+		next.Number = edit.Number
+		err = tx.PutSlot(next)
+	}
+	if err != nil {
+		return err
+	}
+	// On restart metadata must still match the VFS until a reconcile commits.
+	var originals []Slot
+	if _, err = tx.Get(pendingSlots, &originals); err != nil {
+		return err
+	}
+	for _, old := range originals {
+		if old.SlotKey == before.SlotKey {
+			return nil
+		}
+	}
+	return tx.Put(pendingSlots, append(originals, before))
+}
+
+func (s *Store) PublishedSlots() (SlotLedger, error) {
+	slots, err := s.Slots()
+	if err != nil {
+		return nil, err
+	}
+	var originals []Slot
+	if _, err = s.Get(pendingSlots, &originals); err != nil {
+		return nil, err
+	}
+	for _, slot := range originals {
+		slots[slot.SlotKey] = slot
+	}
+	return slots, nil
 }

@@ -101,7 +101,7 @@
       "type": "watch_sync_provider.v1",
       "id": "shokolo",
       "display_name": "Shokolo",
-      "description": "Marks movies and episodes watched in Shoko when you finish playing them in Silo. Supports watch history export and import. Connect with your Shoko API key, from Settings > API Keys in Shoko's Web UI, and a Silo API key and profile: the plugin reads each finished item from Silo to find its Shoko episode.",
+      "description": "Sync movie and episode history with your Shoko account. Optionally send explicit unwatches, resume positions and ratings.",
       "watch_sync_provider": {
         "auth_methods": [
           "WATCH_SYNC_AUTH_METHOD_API_KEY"
@@ -126,8 +126,31 @@
             "description": "Import your Shoko watch history into this profile. Silo matches movies by TMDB or IMDb, and episodes by TVDB, TMDB or IMDb. Items without a link are skipped. Silo's own import switch must also be on.",
             "type": "WATCH_SYNC_CONNECTION_SETTING_TYPE_BOOLEAN",
             "default_value": false
+          },
+          {
+            "key": "sync_unwatch",
+            "label": "Sync explicit unwatches",
+            "description": "Mark the corresponding Shoko episodes unwatched when you unwatch a movie or episode.",
+            "type": "WATCH_SYNC_CONNECTION_SETTING_TYPE_BOOLEAN",
+            "default_value": false
+          },
+          {
+            "key": "sync_progress",
+            "label": "Sync resume positions",
+            "description": "Send playback progress to Shoko 5.2 or later when a single file can be identified.",
+            "type": "WATCH_SYNC_CONNECTION_SETTING_TYPE_BOOLEAN",
+            "default_value": false
+          },
+          {
+            "key": "sync_ratings",
+            "label": "Sync ratings",
+            "description": "Send your movie and episode ratings to Shoko. Removing a rating requires Shoko 5.3 or later.",
+            "type": "WATCH_SYNC_CONNECTION_SETTING_TYPE_BOOLEAN",
+            "default_value": false
           }
-        ]
+        ],
+        "export_unwatched": true,
+        "export_ratings": true
       },
       "config_schema": [
         {
@@ -165,6 +188,12 @@
           }
         }
       ]
+    },
+    {
+      "type": "http_routes.v1",
+      "id": "shokolo",
+      "display_name": "Shokolo administration",
+      "description": "Inspect VFS status, preview changes, review diagnostics and manage pinned seasons."
     }
   ],
   "global_config_schema": [
@@ -172,7 +201,7 @@
       "key": "connection",
       "title": "Shokolo connection",
       "description": "Shoko connection and VFS path policy. The API key is encrypted by Silo.",
-      "json_schema": "{\"type\":\"object\",\"properties\":{\"base_url\":{\"type\":\"string\",\"format\":\"uri\",\"minLength\":1},\"image_mode\":{\"type\":\"string\",\"enum\":[\"direct\",\"public_url\",\"s3\",\"local\"]},\"image_base_url\":{\"type\":\"string\"},\"s3_endpoint\":{\"type\":\"string\"},\"s3_region\":{\"type\":\"string\"},\"s3_bucket\":{\"type\":\"string\"},\"s3_prefix\":{\"type\":\"string\"},\"s3_access_key_id\":{\"type\":\"string\"},\"s3_secret_access_key\":{\"type\":\"string\"},\"api_key\":{\"type\":\"string\",\"minLength\":1},\"vfs_root\":{\"type\":\"string\",\"minLength\":1},\"managed_folder_map\":{\"type\":\"string\",\"minLength\":2},\"live_updates\":{\"type\":\"boolean\"},\"emit_external_episode_ids\":{\"type\":\"boolean\",\"default\":true},\"title_language\":{\"type\":\"string\"},\"overview_language\":{\"type\":\"string\"},\"include_tags\":{\"type\":\"string\"},\"exclude_tags\":{\"type\":\"string\"},\"short_season_titles\":{\"type\":\"boolean\"},\"silo_base_url\":{\"type\":\"string\"},\"silo_api_key\":{\"type\":\"string\"},\"introdb_api_key\":{\"type\":\"string\"},\"animap\":{\"type\":\"boolean\"},\"state_dir\":{\"type\":\"string\"},\"theme_sync\":{\"type\":\"boolean\",\"default\":false},\"theme_write_back\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"base_url\",\"api_key\",\"vfs_root\",\"managed_folder_map\"],\"additionalProperties\":false}",
+      "json_schema": "{\"type\":\"object\",\"properties\":{\"base_url\":{\"type\":\"string\",\"format\":\"uri\",\"minLength\":1},\"image_mode\":{\"type\":\"string\",\"enum\":[\"direct\",\"public_url\",\"s3\",\"local\"]},\"image_base_url\":{\"type\":\"string\"},\"s3_endpoint\":{\"type\":\"string\"},\"s3_region\":{\"type\":\"string\"},\"s3_bucket\":{\"type\":\"string\"},\"s3_prefix\":{\"type\":\"string\"},\"s3_access_key_id\":{\"type\":\"string\"},\"s3_secret_access_key\":{\"type\":\"string\"},\"api_key\":{\"type\":\"string\",\"minLength\":1},\"vfs_root\":{\"type\":\"string\",\"minLength\":1},\"managed_folder_map\":{\"type\":\"string\",\"minLength\":2},\"live_updates\":{\"type\":\"boolean\"},\"emit_external_episode_ids\":{\"type\":\"boolean\",\"default\":true},\"title_language\":{\"type\":\"string\"},\"overview_language\":{\"type\":\"string\"},\"include_tags\":{\"type\":\"string\"},\"exclude_tags\":{\"type\":\"string\"},\"short_season_titles\":{\"type\":\"boolean\"},\"silo_base_url\":{\"type\":\"string\"},\"silo_api_key\":{\"type\":\"string\"},\"introdb_api_key\":{\"type\":\"string\"},\"animap\":{\"type\":\"boolean\"},\"state_dir\":{\"type\":\"string\"},\"theme_sync\":{\"type\":\"boolean\",\"default\":false},\"theme_write_back\":{\"type\":\"boolean\",\"default\":false},\"sync_sidecars\":{\"type\":\"boolean\",\"default\":true},\"structure_mode\":{\"type\":\"string\",\"default\":\"shoko_groups\",\"enum\":[\"shoko_groups\",\"anidb_anime\",\"tmdb\"]},\"season_ordering\":{\"type\":\"string\",\"default\":\"pinned_preferred\",\"enum\":[\"pinned_preferred\",\"release_date\",\"chronological\"]},\"merge_seasons\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"base_url\",\"api_key\",\"vfs_root\",\"managed_folder_map\"],\"additionalProperties\":false}",
       "required": true,
       "admin_form": {
         "fields": [
@@ -426,10 +455,98 @@
             "description": "When theme sync is enabled, also copy new VFS themes into writable source folders.",
             "control": "ADMIN_FORM_CONTROL_SWITCH",
             "default_value": false
+          },
+          {
+            "key": "sync_sidecars",
+            "label": "Link subtitles and external audio",
+            "description": "Create VFS symlinks to adjacent tracks without writing to media folders.",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "default_value": true
+          },
+          {
+            "key": "structure_mode",
+            "label": "Library structure",
+            "description": "Choose how TV series share a show. Movies stay in Movies/.",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "default_value": "shoko_groups",
+            "options": [
+              {
+                "value": "shoko_groups",
+                "label": "Shoko groups"
+              },
+              {
+                "value": "anidb_anime",
+                "label": "AniDB anime"
+              },
+              {
+                "value": "tmdb",
+                "label": "TMDB shows"
+              }
+            ]
+          },
+          {
+            "key": "season_ordering",
+            "label": "Season ordering",
+            "description": "Choose how new seasons are assigned. Existing slots stay pinned.",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "default_value": "pinned_preferred",
+            "options": [
+              {
+                "value": "pinned_preferred",
+                "label": "Pinned preferred"
+              },
+              {
+                "value": "release_date",
+                "label": "Release date"
+              },
+              {
+                "value": "chronological",
+                "label": "Chronological"
+              }
+            ]
+          },
+          {
+            "key": "merge_seasons",
+            "label": "Merge consecutive TV seasons",
+            "description": "Combine main TV series in Season 01 when preferred orders allow it.",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "default_value": false
           }
         ]
       }
     }
   ],
-  "stay_running": true
+  "stay_running": true,
+  "http_routes": [
+    {
+      "id": "status",
+      "method": "GET",
+      "path": "/status",
+      "access": "admin"
+    },
+    {
+      "id": "plan_diff",
+      "method": "GET",
+      "path": "/plan/diff",
+      "access": "admin"
+    },
+    {
+      "id": "diagnostics",
+      "method": "GET",
+      "path": "/diagnostics",
+      "access": "admin"
+    },
+    {
+      "id": "slots",
+      "method": "GET",
+      "path": "/slots",
+      "access": "admin"
+    },
+    {
+      "id": "edit_slots",
+      "method": "PUT",
+      "path": "/slots",
+      "access": "admin"
+    }
+  ]
 }

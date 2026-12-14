@@ -541,6 +541,9 @@ func (l *liveUpdates) refreshChanged(ctx context.Context, refresh live.Refresh) 
 		}
 	}
 	for _, id := range refresh.Groups {
+		for marker := range shows.groupMembers[id] {
+			markers[marker] = struct{}{}
+		}
 		if marker, ok := shows.byGroup[id]; ok {
 			markers[marker] = struct{}{}
 		}
@@ -568,6 +571,7 @@ func (l *liveUpdates) queueRefreshes(shows vfsShows, markers []string) bool {
 type vfsShows struct {
 	bySeries      map[int]string
 	byGroup       map[int]string
+	groupMembers  map[int]map[string]struct{}
 	episodeSeries map[int]int
 	folders       map[string]showFolder
 }
@@ -589,6 +593,7 @@ func describeShows(root string, snapshot shoko.Snapshot, plan topology.Plan) vfs
 	shows := vfsShows{
 		bySeries:      make(map[int]string),
 		byGroup:       make(map[int]string),
+		groupMembers:  make(map[int]map[string]struct{}),
 		episodeSeries: make(map[int]int),
 		folders:       make(map[string]showFolder),
 	}
@@ -605,6 +610,12 @@ func describeShows(root string, snapshot shoko.Snapshot, plan topology.Plan) vfs
 			itemType = "movie"
 		} else if owner.GroupID > 0 {
 			shows.byGroup[owner.GroupID] = marker
+		} else if gid := snapshot.Series[entry.ShokoSeriesID].IDs.ParentGroup; gid > 0 {
+			// Standalone and TMDB shows can fan out from a single group event.
+			if shows.groupMembers[gid] == nil {
+				shows.groupMembers[gid] = make(map[string]struct{})
+			}
+			shows.groupMembers[gid][marker] = struct{}{}
 		}
 		shows.bySeries[entry.ShokoSeriesID] = marker
 		if _, ok := shows.folders[marker]; ok {
@@ -612,6 +623,12 @@ func describeShows(root string, snapshot shoko.Snapshot, plan topology.Plan) vfs
 		}
 		segment := filepath.Base(entry.ItemDir)
 		titles := make([]string, 0, 3)
+		if owner.TMDBShowID > 0 {
+			main := plan.Layouts[topology.Scope(owner)].MainSeries()
+			if main.Name != "" {
+				titles = append(titles, main.Name)
+			}
+		}
 		if group, ok := snapshot.Groups[owner.GroupID]; ok && group.Name != "" {
 			titles = append(titles, group.Name)
 		}

@@ -195,7 +195,7 @@ func decodeRecord[T any](dest map[int]T, id int, data []byte) error {
 	return nil
 }
 
-func (e *Engine) loadSnapshot() (*crawlState, error) {
+func (e *Engine) loadSnapshot(preview bool) (*crawlState, error) {
 	c := e.newState()
 	c.hashes = make(map[state.Record][32]byte)
 	files := make(map[int]shoko.File)
@@ -227,7 +227,7 @@ func (e *Engine) loadSnapshot() (*crawlState, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reconcile: read snapshot: %w", err)
 	}
-	if revision == "" || header.Version != stateVersion || header.Fingerprint != e.fingerprint {
+	if revision == "" || header.Version != stateVersion || (!preview && header.Fingerprint != e.fingerprint) {
 		return nil, ErrNoSnapshot
 	}
 	c.revision, c.UpdatedAt, c.ManagedFolders, c.Phase = revision, header.CommittedAt, header.Folders, phaseReady

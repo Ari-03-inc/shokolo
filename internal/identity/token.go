@@ -9,16 +9,16 @@ import (
 )
 
 type Token struct {
-	GroupID, MovieID, SeriesID, AniDBAnimeID, EpisodeID, FileID int
+	TMDBShowID, GroupID, MovieID, SeriesID, AniDBAnimeID, EpisodeID, FileID int
 }
 
 func (t Token) IsMovie() bool { return t.MovieID > 0 }
 
 func (t Token) Valid() bool {
-	return t.GroupID > 0 || t.IsMovie() || t.SeriesID > 0 || t.EpisodeID > 0 || t.FileID > 0
+	return t.TMDBShowID > 0 || t.GroupID > 0 || t.IsMovie() || t.SeriesID > 0 || t.EpisodeID > 0 || t.FileID > 0
 }
 
-var markerPattern = regexp.MustCompile(`\[(?:Shoko\s+(Group|Movie|Series|Episode|File)|AniDB\s+Anime)\s*=\s*([0-9]+)\]`)
+var markerPattern = regexp.MustCompile(`\[(?:Shoko\s+(TMDB|Group|Movie|Series|Episode|File)|AniDB\s+Anime)\s*=\s*([0-9]+)\]`)
 
 // A marked filename owns its identity. Only unmarked names inherit parent markers.
 func Parse(path string) Token {
@@ -43,6 +43,8 @@ func Parse(path string) Token {
 			continue
 		}
 		switch m[1] {
+		case "TMDB":
+			t.TMDBShowID = id
 		case "Group":
 			t.GroupID = id
 		case "Movie":
@@ -69,6 +71,7 @@ func FormatMarkers(t Token) string {
 			parts = append(parts, "["+name+"="+strconv.Itoa(id)+"]")
 		}
 	}
+	add("Shoko TMDB", t.TMDBShowID)
 	add("Shoko Group", t.GroupID)
 	add("Shoko Movie", t.MovieID)
 	add("Shoko Series", t.SeriesID)
@@ -81,6 +84,7 @@ func FormatMarkers(t Token) string {
 func (t Token) ProviderIDs() map[string]string {
 	ids := make(map[string]string)
 	for name, id := range map[string]int{
+		"shoko_tmdb":    t.TMDBShowID,
 		"shoko_group":   t.GroupID,
 		"shoko_movie":   t.MovieID,
 		"shoko_series":  t.SeriesID,
@@ -105,7 +109,7 @@ func FormatProviderID(kind string, id int, season ...int) string {
 		if len(season) != 0 {
 			return ""
 		}
-	case "group", "series":
+	case "group", "series", "tmdb":
 	default:
 		return ""
 	}
@@ -146,6 +150,8 @@ func ParseProviderID(value string) (Token, *int, bool) {
 	switch parts[0] {
 	case "movie":
 		t.MovieID = id
+	case "tmdb":
+		t.TMDBShowID = id
 	case "group":
 		t.GroupID = id
 	case "series":

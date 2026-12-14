@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"github.com/Ari-03-inc/shokolo/internal/shoko"
 	"github.com/Ari-03-inc/shokolo/internal/silocatalog"
 	"github.com/Ari-03-inc/shokolo/internal/topology"
+	"github.com/Ari-03-inc/shokolo/internal/vfs"
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -134,7 +136,7 @@ func (s *watchSyncServer) ApplyEvents(ctx context.Context, req *pluginv1.WatchSy
 	}
 	results := make([]*pluginv1.WatchSyncApplyResult, 0, len(req.GetEvents()))
 	// An exported history often holds several plays of one episode.
-	batch := watchBatch{runtime: s.runtime, watched: make(map[int]bool)}
+	batch := watchBatch{settings: req.GetContext().GetConnectionSettings(), runtime: s.runtime, watched: make(map[int]bool)}
 	for _, event := range req.GetEvents() {
 		result := batch.applyWatchEvent(ctx, silo, shokoClient, event)
 		if fault := result.GetFault(); fault.GetCode() == pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL {
@@ -361,13 +363,14 @@ func remoteWatchedState(episode shoko.Episode, series shoko.Series) (*pluginv1.W
 }
 
 type watchBatch struct {
-	runtime *runtimeServer
-	watched map[int]bool
-	movies  map[string]*topology.Entry
+	settings    map[string]string
+	resumePaths map[string]*topology.Entry
+	runtime     *runtimeServer
+	watched     map[int]bool
+	movies      map[string]*topology.Entry
 }
 
-// applyWatchEvent marks the Shoko episodes behind a finished play watched.
-// Every other event is acknowledged without a change.
+// Additional writes are opt-in for each connection, including history exports.
 func (b *watchBatch) applyWatchEvent(
 	ctx context.Context,
 	silo *silocatalog.Client,
@@ -384,11 +387,114 @@ func (b *watchBatch) applyWatchEvent(
 		return result
 	}
 	switch event.GetOperation() {
-	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP:
-		return b.applyFinishedPlay(ctx, silo, shokoClient, event, result)
 	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_WATCHED:
 		return b.applyExportedPlay(ctx, silo, shokoClient, event, result)
+	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP:
+		if event.GetCompleted() || event.GetPositionSeconds() == 0 {
+			return b.applyFinishedPlay(ctx, silo, shokoClient, event, result)
+		}
+		fallthrough
+	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_PAUSE, pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_START:
+		if b.settings["sync_progress"] != "true" || event.GetCompleted() || !(event.GetPositionSeconds() > 0) || event.GetPositionSeconds() >= float64(math.MaxInt64)/1e7 {
+			return result
+		}
+	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_UNWATCHED:
+		if b.settings["sync_unwatch"] != "true" {
+			return result
+		}
+	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SET_RATING, pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_REMOVE_RATING:
+		if b.settings["sync_ratings"] != "true" {
+			return result
+		}
+	default:
+		return result
 	}
+	item, found, err := silo.Item(ctx, event.GetMedia().GetMediaItemId())
+	if err != nil {
+		return faultResult(result, siloFault(err))
+	}
+	if !found {
+		return result
+	}
+	client, fault := shokoClient()
+	if fault != nil {
+		return faultResult(result, fault)
+	}
+	movie := event.GetMedia().GetMediaType() == pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE
+	switch event.GetOperation() {
+	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_UNWATCHED:
+		ids := b.shokoEpisodeIDs(item.Files)
+		if len(ids) == 0 {
+			return result
+		}
+		for _, id := range ids {
+			if err := client.SetEpisodeWatched(ctx, id, false); err != nil {
+				return faultResult(result, episodeFault(id, err, "unwatch"))
+			}
+			b.watched[id] = false
+		}
+	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SET_RATING, pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_REMOVE_RATING:
+		rating := event.GetRating()
+		if event.GetOperation() == pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_REMOVE_RATING {
+			rating = -1
+		} else if rating < 1 || rating > 10 {
+			return faultResult(result, invalidRequestFault("rating must be from 1 to 10"))
+		}
+		var ids []int
+		if movie {
+			if b.movies == nil {
+				b.movies = moviePaths(b.runtime)
+			}
+			for _, file := range item.Files {
+				if vfs.IsSidecar(file) {
+					continue
+				}
+				entry := b.movies[file[strings.LastIndexAny(file, "/\\")+1:]]
+				if entry == nil || !matchesVFSPath(file, entry.LogicalPath) {
+					return result
+				}
+				if !slices.Contains(ids, entry.ShokoSeriesID) {
+					ids = append(ids, entry.ShokoSeriesID)
+				}
+			}
+		} else {
+			ids = b.shokoEpisodeIDs(item.Files)
+		}
+		if len(ids) != 1 {
+			return result
+		}
+		if rating == -1 {
+			supported, err := client.SupportsVoteRemoval(ctx)
+			if err != nil {
+				return faultResult(result, versionFault(err))
+			}
+			if !supported {
+				return result
+			}
+		}
+		err = client.Vote(ctx, ids[0], movie, rating)
+	default:
+		if item.MissingVersionPath {
+			return result
+		}
+		fileID := b.resumeFile(item.Files, movie)
+		if fileID == 0 {
+			return result
+		}
+		supported, probeErr := client.SupportsTickResume(ctx)
+		if probeErr != nil {
+			return faultResult(result, versionFault(probeErr))
+		}
+		if !supported {
+			return result
+		}
+		ticks := int64(math.Round(event.GetPositionSeconds() * 1e7))
+		err = client.Resume(ctx, fileID, ticks, event.GetOperation() == pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_PAUSE)
+	}
+	if err != nil {
+		return faultResult(result, shokoFault(err))
+	}
+	result.Status = pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED
 	return result
 }
 
@@ -525,6 +631,9 @@ func episodeFault(episodeID int, err error, action string) *pluginv1.WatchSyncFa
 func (b *watchBatch) shokoEpisodeIDs(files []string) []int {
 	var ids []int
 	for _, file := range files {
+		if vfs.IsSidecar(file) {
+			continue
+		}
 		name := file[strings.LastIndexAny(file, `/\`)+1:]
 		token := identity.Parse(name)
 		if token.IsMovie() {
@@ -604,6 +713,16 @@ func shokoAccount(user shoko.User) *pluginv1.WatchSyncAccount {
 	}
 }
 
+// A failed version probe says nothing about the validity of the pending write.
+func versionFault(err error) *pluginv1.WatchSyncFault {
+	fault := shokoFault(err)
+	if fault.Code == pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_PERMANENT {
+		fault.Code = pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY
+		fault.SafeMessage = "could not determine the Shoko version; try again"
+	}
+	return fault
+}
+
 // shokoFault maps a Shoko client error to a fault with a fixed message:
 // Shoko's response text is never shown.
 func shokoFault(err error) *pluginv1.WatchSyncFault {
@@ -665,4 +784,66 @@ func faultResult(result *pluginv1.WatchSyncApplyResult, fault *pluginv1.WatchSyn
 		result.Status = pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY
 	}
 	return result
+}
+
+// Silo supplies candidate versions, not a selected file ID. Reject partial
+// matches, stacks and items with competing timelines in the published plan.
+func (b *watchBatch) resumeFile(files []string, movie bool) int {
+	if b.resumePaths == nil {
+		b.resumePaths = make(map[string]*topology.Entry)
+		engine, err := b.runtime.engineState()
+		if err != nil {
+			return 0
+		}
+		view, err := engine.View()
+		if err != nil {
+			return 0
+		}
+		type item struct {
+			kind topology.Kind
+			id   int
+		}
+		keyFor := func(entry *topology.Entry) item {
+			if entry.Kind == topology.KindMovie {
+				return item{entry.Kind, entry.ShokoSeriesID}
+			}
+			return item{entry.Kind, entry.ShokoEpisodeID}
+		}
+		unique := make(map[item]int)
+		for i := range view.Plan.Entries {
+			entry := &view.Plan.Entries[i]
+			key := keyFor(entry)
+			if id, ok := unique[key]; ok && id != entry.ShokoFileID {
+				unique[key] = 0
+			} else {
+				unique[key] = entry.ShokoFileID
+			}
+		}
+		for i := range view.Plan.Entries {
+			entry := &view.Plan.Entries[i]
+			key := keyFor(entry)
+			if entry.PartNumber > 0 || entry.Kind == topology.KindMovieExtra || unique[key] <= 0 {
+				continue
+			}
+			name := filepath.Base(entry.LogicalPath)
+			if _, exists := b.resumePaths[name]; exists {
+				b.resumePaths[name] = nil
+			} else {
+				b.resumePaths[name] = entry
+			}
+		}
+	}
+	id := 0
+	for _, file := range files {
+		if vfs.IsSidecar(file) {
+			continue
+		}
+		name := file[strings.LastIndexAny(file, "/\\")+1:]
+		e := b.resumePaths[name]
+		if e == nil || (e.Kind == topology.KindMovie) != movie || !matchesVFSPath(file, e.LogicalPath) || (id != 0 && id != e.ShokoFileID) {
+			return 0
+		}
+		id = e.ShokoFileID
+	}
+	return id
 }

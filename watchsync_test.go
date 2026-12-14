@@ -228,16 +228,20 @@ func TestManifestAdvertisesShokoWatchSync(t *testing.T) {
 		if !descriptor.GetScrobblePlayback() {
 			t.Fatal("watch sync capability must scrobble playback")
 		}
-		// Exporting watched history would send every play the profile ever
-		// finished to Shoko on connect, not only new completions.
-		if !descriptor.GetExportWatched() || !descriptor.GetImportWatched() {
-			t.Fatalf("watch sync capability must scrobble and import, not export: %v", descriptor)
+		if !descriptor.GetExportWatched() || !descriptor.GetImportWatched() || !descriptor.GetExportUnwatched() || !descriptor.GetExportRatings() {
+			t.Fatalf("incomplete watch sync capabilities: %v", descriptor)
 		}
 		// Silo's import switch is on for every new connection, so the
 		// plugin's own switch keeps importing off until a profile wants it.
 		settings := descriptor.GetConnectionSettings()
-		if len(settings) != 1 || settings[0].GetKey() != importWatchedSetting || settings[0].GetDefaultValue().GetBoolValue() {
-			t.Fatalf("connection settings = %v, want %q off by default", settings, importWatchedSetting)
+		wantSettings := []string{importWatchedSetting, "sync_unwatch", "sync_progress", "sync_ratings"}
+		if len(settings) != len(wantSettings) {
+			t.Fatal(settings)
+		}
+		for i, setting := range settings {
+			if setting.GetKey() != wantSettings[i] || setting.GetType() != pluginv1.WatchSyncConnectionSettingType_WATCH_SYNC_CONNECTION_SETTING_TYPE_BOOLEAN || setting.GetDefaultValue().AsInterface() != false {
+				t.Fatalf("expected %q off by default, got %v", wantSettings[i], setting)
+			}
 		}
 		if descriptor.GetMaxBatchSize() != int32(shoko.MaxPageSize) {
 			t.Fatalf("max batch size = %d, want Shoko's page size %d", descriptor.GetMaxBatchSize(), shoko.MaxPageSize)

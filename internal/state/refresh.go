@@ -62,3 +62,20 @@ func (s *Store) RefreshCount(ctx context.Context) (int, error) {
 	err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM refresh_queue").Scan(&count)
 	return count, err
 }
+
+func (s *Store) RefreshErrors(ctx context.Context) (map[string]string, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT key,last_error FROM refresh_queue WHERE last_error<>''")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	failures := make(map[string]string)
+	for rows.Next() {
+		var key, message string
+		if err := rows.Scan(&key, &message); err != nil {
+			return nil, err
+		}
+		failures[key] = message
+	}
+	return failures, rows.Err()
+}

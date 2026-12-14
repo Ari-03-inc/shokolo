@@ -297,8 +297,15 @@ func TestMovieScanMetadataAndImages(t *testing.T) {
 
 func TestStackedMoviePlaybackAndMarkers(t *testing.T) {
 	backends, silo := newFakeBackends(t)
+	unwatched := make(chan string, 4)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/api/v3/Episode/42/Watched/false", "/api/v3/Episode/43/Watched/false":
+			if r.Method != "POST" || r.Header.Get("apikey") != testShokoUserKey {
+				t.Error("invalid unwatch request")
+			}
+			unwatched <- r.URL.Path
+			w.WriteHeader(204)
 		case "/api/v3/Init/Version":
 			fmt.Fprint(w, `{"Server":{"Version":"6.0"}}`)
 		case "/api/v3/ManagedFolder":
@@ -351,6 +358,28 @@ func TestStackedMoviePlaybackAndMarkers(t *testing.T) {
 	}
 	if got := strings.Join(backends.markedEpisodes(), ","); got != "42,43,42,43,42,43" {
 		t.Fatal(got)
+	}
+	// Even the first part sent on its own does not identify one resume timeline.
+	auth := watchContext(silo.URL)
+	auth.ConnectionSettings = map[string]string{"sync_progress": "true", "sync_unwatch": "true"}
+	for _, id := range []string{"play", "full"} {
+		pause := stopEvent(id, false, 90, 200)
+		pause.Operation = pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_PAUSE
+		pause.Media.MediaType = pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE
+		response, err := srv.ApplyEvents(t.Context(), &pluginv1.WatchSyncApplyEventsRequest{Context: auth, Events: []*pluginv1.WatchSyncEvent{pause}})
+		if err != nil || len(response.GetResults()) != 1 || response.Results[0].Status != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE {
+			t.Fatal(response, err)
+		}
+	}
+	clearEvent := stopEvent("play", false, 0, 200)
+	clearEvent.Operation = pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_UNWATCHED
+	clearEvent.Media.MediaType = pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE
+	response, err := srv.ApplyEvents(t.Context(), &pluginv1.WatchSyncApplyEventsRequest{Context: auth, Events: []*pluginv1.WatchSyncEvent{clearEvent}})
+	if err != nil || len(response.GetResults()) != 1 || response.Results[0].Status != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
+		t.Fatal(response, err)
+	}
+	if len(unwatched) != 2 || <-unwatched != "/api/v3/Episode/42/Watched/false" || <-unwatched != "/api/v3/Episode/43/Watched/false" {
+		t.Fatal("expected both episodes to be marked unwatched")
 	}
 	markers := markerServer{runtime: rt}
 	for _, req := range []*pluginv1.FetchMarkersRequest{

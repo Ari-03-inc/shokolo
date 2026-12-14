@@ -83,7 +83,7 @@ func fingerprints(snapshot shoko.Snapshot, plan topology.Plan, posters map[int]s
 			group.Created, group.Updated = time.Time{}, time.Time{}
 			it = &item{Group: group, Poster: posters[token.GroupID], Series: make(map[int]shoko.Series), Episodes: make(map[int]map[int]shoko.Episode)}
 			if !token.IsMovie() {
-				layout := plan.Layouts[topology.ShowScope(token.GroupID, token.SeriesID)]
+				layout := plan.Layouts[topology.Scope(token)]
 				it.Seasons = layout.SeasonTitles(group, false)
 			}
 			items[marker] = it

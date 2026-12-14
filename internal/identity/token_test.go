@@ -44,6 +44,7 @@ func TestProviderIDs(t *testing.T) {
 		season []int
 		token  Token
 	}{
+		{"tmdb", []int{1}, Token{TMDBShowID: 42}},
 		{"movie", nil, Token{MovieID: 42}},
 		{"series", nil, Token{SeriesID: 42}},
 		{"group", nil, Token{GroupID: 42}},

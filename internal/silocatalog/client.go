@@ -212,7 +212,8 @@ type Item struct {
 	Played bool
 	// Files lists each file version's path, or its base name when Silo
 	// leaves the path out.
-	Files []string
+	Files              []string
+	MissingVersionPath bool
 }
 
 // Item returns the profile's view of a catalog item. found is false when Silo
@@ -253,6 +254,8 @@ func (c *Client) Item(ctx context.Context, mediaItemID string) (item Item, found
 		}
 		if file = strings.TrimSpace(file); file != "" {
 			item.Files = append(item.Files, file)
+		} else {
+			item.MissingVersionPath = true
 		}
 	}
 	return item, true, nil

@@ -26,13 +26,15 @@ type Mode string
 const ModeAniDB Mode = "anidb"
 
 type Policy struct {
-	PriorSlots               SlotLedger
-	IncludeTags, ExcludeTags string
-	Mode                     Mode
-	VFSRoot                  string
-	ManagedFolderMap         map[int]string
-	IncludeIgnored           bool
-	IncludeVariations        bool
+	StructureMode, SeasonOrdering string
+	MergeSeasons                  bool
+	PriorSlots                    SlotLedger
+	IncludeTags, ExcludeTags      string
+	Mode                          Mode
+	VFSRoot                       string
+	ManagedFolderMap              map[int]string
+	IncludeIgnored                bool
+	IncludeVariations             bool
 }
 
 type Kind string
@@ -52,6 +54,7 @@ type Entry struct {
 	AniDBAnimeID   int    `json:"anidb_anime_id,omitempty"`
 	PartNumber     int    `json:"part_number,omitempty"`
 	ShokoFileID    int    `json:"shoko_file_id"`
+	TMDBShowID     int    `json:"tmdb_show_id,omitempty"`
 	ShokoGroupID   int    `json:"shoko_group_id,omitempty"`
 	ShokoSeriesID  int    `json:"shoko_series_id"`
 	ShokoEpisodeID int    `json:"shoko_episode_id"`
@@ -63,9 +66,12 @@ type Entry struct {
 }
 
 type Diagnostic struct {
-	FileID   int    `json:"file_id,omitempty"`
-	Message  string `json:"message"`
-	Severity string `json:"severity"`
+	Code      string `json:"code,omitempty"`
+	SeriesID  int    `json:"series_id,omitempty"`
+	EpisodeID int    `json:"episode_id,omitempty"`
+	FileID    int    `json:"file_id,omitempty"`
+	Message   string `json:"message"`
+	Severity  string `json:"severity"`
 }
 
 type Plan struct {
@@ -80,6 +86,9 @@ type Plan struct {
 }
 
 func (p Policy) Validate() error {
+	if err := ValidateStructure(p.StructureMode, p.SeasonOrdering); err != nil {
+		return err
+	}
 	if p.Mode == "" {
 		p.Mode = ModeAniDB
 	}
@@ -269,7 +278,7 @@ func (plan *planBuilder) addFile(snapshot shoko.Snapshot, policy Policy, file sh
 			kind, known := classify(series)
 			if !known && !plan.warned[seriesID] {
 				plan.warned[seriesID] = true
-				plan.Diagnostics = append(plan.Diagnostics, Diagnostic{FileID: file.ID, Severity: "warning", Message: fmt.Sprintf("missing or ambiguous AniDB.Type for series %d, using Series", seriesID)})
+				plan.Diagnostics = append(plan.Diagnostics, Diagnostic{Code: "ambiguous_type", SeriesID: seriesID, FileID: file.ID, Severity: "warning", Message: fmt.Sprintf("missing or ambiguous AniDB.Type for series %d, using Series", seriesID)})
 			}
 			movie = movie || kind == KindMovie
 			tv = tv || kind == KindEpisode
@@ -427,6 +436,9 @@ func (e Entry) ItemToken() identity.Token {
 	if e.Kind == KindMovie || e.Kind == KindMovieExtra {
 		return identity.Token{MovieID: e.ShokoSeriesID}
 	}
+	if e.TMDBShowID > 0 {
+		return identity.Token{TMDBShowID: e.TMDBShowID}
+	}
 	if e.ShokoGroupID > 0 {
 		return identity.Token{GroupID: e.ShokoGroupID}
 	}
@@ -505,12 +517,7 @@ func ShowTitleYear(group shoko.Group, members []shoko.Series) (string, int) {
 			}
 		}
 	}
-	var first shoko.Series
-	for _, s := range members {
-		if first.IDs.ID == 0 || (s.AniDB.AirYear() > 0 && (first.AniDB.AirYear() == 0 || airedBefore(s, first))) {
-			first = s
-		}
-	}
+	first := (GroupLayout{OrderedMembers: members}).MainSeries()
 	return cmp.Or(title, strings.TrimSpace(first.Name)), first.AniDB.AirYear()
 }
 

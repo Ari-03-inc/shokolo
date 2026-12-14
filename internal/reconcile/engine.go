@@ -33,6 +33,8 @@ const (
 var stateSaveInterval = 5 * time.Second
 
 type Engine struct {
+	structureMode, seasonOrdering string
+	mergeSeasons                  bool
 	client                        *shoko.Client
 	reconciler                    *vfs.Reconciler
 	managedFolderMap              map[int]string
@@ -53,6 +55,8 @@ type Engine struct {
 // Config contains the already validated runtime objects. The engine never
 // writes to Shoko. It updates the configured VFS and local state database.
 type Config struct {
+	StructureMode, SeasonOrdering string
+	MergeSeasons                  bool
 	Client                        *shoko.Client
 	Reconciler                    *vfs.Reconciler
 	ManagedFolderMap              map[int]string
@@ -90,16 +94,26 @@ func New(cfg Config) (*Engine, error) {
 	if concurrency < 1 {
 		concurrency = defaultConcurrency
 	}
+	if err := topology.ValidateStructure(cfg.StructureMode, cfg.SeasonOrdering); err != nil {
+		return nil, err
+	}
 	fingerprintData, err := json.Marshal(struct {
-		IncludeTags, ExcludeTags string
-		Root                     string         `json:"root"`
-		Mapping                  map[int]string `json:"mapping"`
-	}{IncludeTags: cfg.IncludeTags, ExcludeTags: cfg.ExcludeTags, Root: cfg.Reconciler.Root(), Mapping: cfg.ManagedFolderMap})
+		StructureMode, SeasonOrdering string
+		MergeSeasons                  bool
+		IncludeTags, ExcludeTags      string
+		Root                          string         `json:"root"`
+		Mapping                       map[int]string `json:"mapping"`
+	}{
+		StructureMode: cfg.StructureMode, SeasonOrdering: cfg.SeasonOrdering, MergeSeasons: cfg.MergeSeasons,
+		IncludeTags: cfg.IncludeTags, ExcludeTags: cfg.ExcludeTags,
+		Root: cfg.Reconciler.Root(), Mapping: cfg.ManagedFolderMap,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("reconcile: fingerprint config: %w", err)
 	}
 	digest := sha256.Sum256(fingerprintData)
 	return &Engine{
+		structureMode: cfg.StructureMode, seasonOrdering: cfg.SeasonOrdering, mergeSeasons: cfg.MergeSeasons,
 		client:           cfg.Client,
 		localArtwork:     cfg.LocalArtwork,
 		refreshMetadata:  cfg.RefreshMetadata,
@@ -251,16 +265,24 @@ func (e *Engine) StepWith(ctx context.Context, budget time.Duration, forceMassDe
 
 // Preview runs the same crawl in memory, without writing a checkpoint or slots.
 func (e *Engine) Preview(ctx context.Context) (topology.Plan, error) {
+	snapshot, err := e.previewSnapshot(ctx)
+	if err != nil {
+		return topology.Plan{}, err
+	}
+	return e.Plan(snapshot)
+}
+
+func (e *Engine) previewSnapshot(ctx context.Context) (shoko.Snapshot, error) {
 	c := e.newState()
 	for c.Phase != phaseReady {
 		if err := ctx.Err(); err != nil {
-			return topology.Plan{}, err
+			return shoko.Snapshot{}, err
 		}
 		if err := e.fetch(ctx, c); err != nil {
-			return topology.Plan{}, err
+			return shoko.Snapshot{}, err
 		}
 	}
-	return e.Plan(stateSnapshot(c))
+	return stateSnapshot(c), nil
 }
 
 func (e *Engine) fetch(ctx context.Context, c *crawlState) error {

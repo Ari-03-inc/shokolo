@@ -19,8 +19,9 @@ func (e *Engine) refreshLayouts(ctx context.Context, c *crawlState, ids []int) e
 	}
 	tags := e.includeTags != "" || e.excludeTags != ""
 	type details struct {
-		order shoko.SeriesOrdering
-		tags  []shoko.Tag
+		relations []shoko.SeriesRelation
+		order     shoko.SeriesOrdering
+		tags      []shoko.Tag
 	}
 	results, err := fetchAll(ctx, e.concurrency, ids, func(ctx context.Context, id int) (details, error) {
 		var d details
@@ -35,6 +36,12 @@ func (e *Engine) refreshLayouts(ctx context.Context, c *crawlState, ids []int) e
 				return d, err
 			}
 		}
+		if e.seasonOrdering == "chronological" && !topology.IsMovie(series) {
+			d.relations, err = e.client.SeriesRelations(ctx, id)
+			if err != nil {
+				return d, err
+			}
+		}
 		if tags {
 			d.tags, err = e.client.SeriesTags(ctx, id)
 		}
@@ -44,6 +51,10 @@ func (e *Engine) refreshLayouts(ctx context.Context, c *crawlState, ids []int) e
 		return err
 	}
 	for id, item := range results {
+		if series, ok := c.Series[id]; ok {
+			series.Relations = item.value.relations
+			c.Series[id] = series
+		}
 		delete(c.SeriesOrderings, id)
 		delete(c.SeriesTags, id)
 		if len(item.value.order.Groups) > 0 {
