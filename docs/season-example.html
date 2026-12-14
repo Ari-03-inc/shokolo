@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>How Shokolo routes movies and TV</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        color: var(--foreground, CanvasText);
+        font: 15px/1.5 var(--font-sans, system-ui);
+      }
+
+      h2,
+      h3,
+      p {
+        margin: 0;
+      }
+
+      h2 {
+        font-size: 1.25rem;
+        line-height: 1.25;
+      }
+
+      h3 {
+        font-size: 1rem;
+      }
+
+      p {
+        margin-top: 5px;
+      }
+
+      .intro,
+      .note {
+        color: var(--muted-foreground, GrayText);
+      }
+
+      .route {
+        display: grid;
+        grid-template-columns: 1fr 24px 1.25fr 24px 1fr;
+        align-items: stretch;
+        margin-block: 9px 18px;
+      }
+
+      .node {
+        min-width: 0;
+        padding: 16px;
+        border: 1px solid var(--border, lightgray);
+        border-radius: var(--radius, 10px);
+        background: var(--card);
+        font-size: 0.88rem;
+      }
+
+      .node.destination {
+        border-color: var(--primary, Highlight);
+      }
+
+      .arrow {
+        align-self: center;
+        justify-self: center;
+        width: 20px;
+        height: 18px;
+        fill: none;
+        stroke: var(--muted-foreground, GrayText);
+        stroke-width: 1.7;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+
+      .first-route {
+        margin-top: 19px;
+      }
+
+      code {
+        font-family: var(--font-mono, monospace);
+        overflow-wrap: anywhere;
+      }
+
+      .note {
+        border-top: 1px solid var(--border, lightgray);
+        padding-top: 9px;
+        font-size: 0.87rem;
+      }
+
+      @media (max-width: 570px) {
+        .route {
+          grid-template-columns: 1fr;
+          grid-template-rows: auto 24px auto 24px auto;
+        }
+
+        .arrow {
+          transform: rotate(90deg);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h2>How Shokolo routes movies and TV</h2>
+      <p class="intro">
+        The generated name tells Silo how to scan each video. Shoko supplies the
+        video match and metadata.
+      </p>
+
+      <section class="first-route" aria-labelledby="film">
+        <h3 id="film">Movie · Your Name. (2016)</h3>
+        <div class="route">
+          <div class="node">
+            <strong>Shoko</strong>
+            <p>Identifies the original video as a film.</p>
+          </div>
+          <svg class="arrow" viewBox="0 0 20 18" aria-hidden="true">
+            <path d="M2 9h15m-5-5 5 5-5 5" />
+          </svg>
+          <div class="node">
+            <strong>Shokolo</strong>
+            <p>Links the video under <code>Movies/Your Name. (2016)/</code>.</p>
+          </div>
+          <svg class="arrow" viewBox="0 0 20 18" aria-hidden="true">
+            <path d="M2 9h15m-5-5 5 5-5 5" />
+          </svg>
+          <div class="node destination">
+            <strong>Silo Movies</strong>
+            <p>One playable movie with its own synopsis and poster.</p>
+          </div>
+        </div>
+      </section>
+
+      <section aria-labelledby="tv">
+        <h3 id="tv">TV · First episode of a sequel</h3>
+        <div class="route">
+          <div class="node">
+            <strong>Shoko</strong>
+            <p>Matches the original <code>S01E13.mkv</code> to the sequel.</p>
+          </div>
+          <svg class="arrow" viewBox="0 0 20 18" aria-hidden="true">
+            <path d="M2 9h15m-5-5 5 5-5 5" />
+          </svg>
+          <div class="node">
+            <strong>Shokolo</strong>
+            <p>Links the same video as <code>S02E01</code> in <code>Season 02/</code>.</p>
+          </div>
+          <svg class="arrow" viewBox="0 0 20 18" aria-hidden="true">
+            <path d="M2 9h15m-5-5 5 5-5 5" />
+          </svg>
+          <div class="node destination">
+            <strong>Silo Series</strong>
+            <p>Season 2, episode 1 with the sequel’s title and metadata.</p>
+          </div>
+        </div>
+      </section>
+
+      <p class="note">
+        The TV example is illustrative. A film in the same Shoko group goes to
+        Movies, and the sequel keeps its assigned season.
+      </p>
+    </main>
+  </body>
+</html>

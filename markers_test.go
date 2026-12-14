@@ -10,14 +10,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Ari-03-inc/shokolo/internal/introdb"
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/vfs"
+	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-
-	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
-	"github.com/crowquillx/silo-shoko-plugin/internal/introdb"
-	"github.com/crowquillx/silo-shoko-plugin/internal/shoko"
-	"github.com/crowquillx/silo-shoko-plugin/internal/vfs"
 )
 
 // markerFixture serves a fake Shoko, which knows TMDB episode 1183965 as
@@ -71,10 +70,11 @@ func newMarkerFixture(t *testing.T) *markerFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), AllowedSourceRoots: []string{t.TempDir()}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), StateDir: t.TempDir(), AllowedSourceRoots: []string{t.TempDir()}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	f.server = &markerServer{runtime: &runtimeServer{client: client, reconciler: reconciler, introBaseURL: introServer.URL}}
 	return f
 }
@@ -85,7 +85,7 @@ func (f *markerFixture) lookups() []string {
 	return append([]string(nil), f.queries...)
 }
 
-// shokoEpisode is a Shoko VFS episode as Silo describes it: numbered by its
+// shokoEpisode is a Shokolo VFS episode as Silo describes it: numbered by its
 // place in the Shoko group, which TheIntroDB would read as another episode.
 func shokoEpisode(tmdbEpisode string) *pluginv1.FetchMarkersRequest {
 	return &pluginv1.FetchMarkersRequest{

@@ -1,30 +1,40 @@
-# Silo ShokoAnime VFS
+# Shokolo
+
+**Shokolo builds on [`crowquillx/silo-shoko-plugin`](https://github.com/crowquillx/silo-shoko-plugin) v0.9.0.** Thank you to **Crowquillx**, whose work made Shokolo possible. The original MIT attribution is preserved in [LICENSE](LICENSE).
 
 > [!IMPORTANT]
-> This is an unofficial, community project. It is not affiliated with, endorsed by or supported by the Shoko or Silo projects. Please do not contact the Shoko or Silo maintainers about it. For bugs, questions or feature requests, [open an issue](https://github.com/crowquillx/silo-shoko-plugin/issues) here, and pull requests are welcome.
+> This is an unofficial, community project. It is not affiliated with, endorsed by or supported by the Shoko or Silo projects. Please do not contact the Shoko or Silo maintainers about it. For bugs, questions or feature requests, [open an issue](https://github.com/Ari-03-inc/shokolo/issues) here, and pull requests are welcome.
 
 Builds a virtual media library from Shoko's groups and series, with metadata and artwork for Silo. Media files are linked into a separate output directory.
 
-Part of [Crowquillx Silo Plugins](https://github.com/crowquillx/crowquillx-silo-plugins#install). Supports Linux amd64, Linux arm64 and macOS arm64, and Shoko Server 5.x and 6.x, stable or daily. The plugin detects which one it is talking to, so upgrading Shoko, whether from 5.3.3 to 6.0 or from a daily build to stable, needs no configuration change.
+Shokolo supports Linux amd64, Linux arm64 and macOS arm64, and Shoko Server 5.x and 6.x, stable or daily. The plugin detects which one it is talking to, so upgrading Shoko, whether from 5.3.3 to 6.0 or from a daily build to stable, needs no configuration change.
 
 ## Install
 
-1. Add the [Crowquillx catalog](https://github.com/crowquillx/crowquillx-silo-plugins#install) in **Administration → Plugins → Catalog** and install **ShokoAnime VFS**.
-2. In **Installed**, open the plugin's **Configure** button or settings gear, then **Global Configuration**. Enter the Shoko server URL, Shoko API key and a writable **VFS output root** separate from your media folders. The VFS holds what the API key's Shoko user can see, so a user with restricted tags leaves out every show with one of them; the **Reconcile Shoko VFS** task output names the user under `shoko_user` and warns when it has restricted tags.
+1. In **Administration → Plugins → Catalog**, add [Shokolo’s release catalog](https://github.com/Ari-03-inc/shokolo/releases/latest/download/repository.json) and install **Shokolo**. The catalog becomes available with the first published release.
+2. In **Installed**, open the plugin's **Configure** button or settings gear, then **Global Configuration**. Enter the Shoko server URL, Shoko API key and a writable **VFS output root** separate from your media folders. The VFS holds what the API key's Shoko user can see, so a user with restricted tags leaves out every show with one of them; the **Reconcile Shokolo VFS** task output names the user under `shoko_user` and warns when it has restricted tags.
 3. Set **Managed-folder path map (JSON)** to map Shoko's numeric managed-folder IDs to media paths visible to both Silo and the plugin. For example:
 
 ```json
 {"1": "/media/anime"}
 ```
 
-4. If Shoko is not on a public address, pick an [artwork source](#artwork-source) so Silo can cache Shoko's artwork. To have Silo refresh shows when their metadata or artwork changes in Shoko, also fill in the [Silo refresh settings](#refreshing-silo). Test the connection, which checks the URL, API key, every mapped folder, the S3 bucket if one is set and the Silo settings if they are set, then select **Save config**. Enable the plugin's **Shoko VFS changes** Autoscan source, set the **default poll interval** in Silo's Autoscan settings to 30 to 60 seconds, and bind the **Reconcile Shoko VFS** scheduled task to run every few hours or daily. Silo polls every source at the default interval at most, so a source's own interval can lengthen it but not shorten it.
-5. Run **Reconcile Shoko VFS** to generate the library. On a large library the task returns before the crawl ends and the crawl keeps running in the background; run the task again to see its status. When it reports `complete`, create a Silo TV library rooted at the VFS output root. Silo scans a new library straight away, so a library created before the crawl finishes starts empty: scan it once from its menu after the crawl. Keep the Autoscan source enabled to scan future changes. From then on the plugin [follows Shoko's changes live](#live-updates).
+4. If Shoko is not on a public address, pick an [artwork source](#artwork-source) so Silo can cache Shoko's artwork. To have Silo refresh shows when their metadata or artwork changes in Shoko, also fill in the [Silo refresh settings](#refreshing-silo). Test the connection, which checks the URL, API key, every mapped folder, the S3 bucket if one is set and the Silo settings if they are set, then select **Save config**. Enable the plugin's **Shokolo VFS changes** Autoscan source, set the **default poll interval** in Silo's Autoscan settings to 30 to 60 seconds, and bind the **Reconcile Shokolo VFS** scheduled task to run every few hours or daily. Silo polls every source at the default interval at most, so a source's own interval can lengthen it but not shorten it.
+5. Run **Reconcile Shokolo VFS** to generate the library. On a large library the task returns before the crawl ends and the crawl keeps running in the background; run the task again to see its status. When it reports `complete`, create a Silo TV library rooted at the VFS output root. Enable the **Shokolo** metadata provider for this library. It ships disabled by default. Silo scans a new library straight away, so a library created before the crawl finishes starts empty: scan it once from its menu after the crawl. Keep the Autoscan source enabled to scan future changes. From then on the plugin [follows Shoko's changes live](#live-updates).
 
-The Autoscan source picks up changes from the moment it is added. If it is added after the VFS is built, or its first poll fails, its first successful poll scans the whole library once. The same happens if the VFS output root is deleted or recreated: the source notices that its place in the change journal is gone and starts over, rather than missing changes. One case is still missed: if the recreated root already holds more changes than the source had read before its next poll, the source cannot tell the journal is new and skips the earliest ones. After recreating the root, scan the library once from its menu. Polls never wait for a crawl: a crawl still in progress, including one left unfinished by a restart, continues in the background, and its changes are scanned when it finishes.
+## Local state and side-by-side installs
+
+Use a fresh VFS output root for Shokolo, separate from any existing Crowquillx library. Shokolo has its own plugin ID (`shokolo.shoko`), image scheme (`shokolo://image/`), and provider IDs. It reads the original filename markers and leaves the original plugin’s state alone. Theme sync can still write files to the source folders. Review [theme songs](#theme-songs) before sharing media mounts.
+
+Set **Local state directory** (`state_dir`) to a persistent, writable absolute path on a local filesystem outside the VFS and media folders. Use one directory per VFS root, shared by the plugin and any bootstrap runs. By default Shokolo uses `shokolo/<root-hash>` in the service user’s cache directory, falling back to temporary storage when no cache directory is available. In containers, mount a persistent local volume here.
+
+The directory holds `state.db` (SQLite in WAL mode), a reconcile lock and the optional `animap.json` cache. The database tracks owned symlinks, crawl progress, committed Shoko data, Autoscan changes, theme sync, live status and animap metadata. Keep this directory when upgrading. Deleting it loses link ownership and pending work.
+
+The first Autoscan poll after a build requests a library scan. Later polls replay committed paths. If a marker belongs to an earlier database generation or its changes have expired, Shokolo requests a repair scan. Rebuilding the VFS alone preserves the journal. A pending crawl resumes in the background.
 
 Ignored files are left out. A file marked as a variation is left out for any episode another file already covers, since it is another version of that episode. It is kept for an episode with no other file, such as the parts of one AniDB episode that is split across files and marked as variations to clear them from Shoko's release review.
 
-A file Shoko knows in several places, such as hard links or a symbolic link and the file it leads to, gets one link in the VFS. It leads to an accessible copy in a mapped managed folder. On Shoko 6, which groups the places that are the same file, the plugin prefers the file itself to a symbolic link, whose target is a path as Shoko sees it and may not resolve where Silo reads the VFS, then a copy Shoko keeps rather than counts as a duplicate. When no copy is accessible, for example while a network share is down, the link keeps leading to where the file was, and the **Reconcile Shoko VFS** task output warns about it. The task output lists up to 100 such warnings under `diagnostics` and counts all of them by message under `diagnostic_summary`.
+A file Shoko knows in several places, such as hard links or a symbolic link and the file it leads to, gets one link in the VFS. It leads to an accessible copy in a mapped managed folder. On Shoko 6, which groups the places that are the same file, the plugin prefers the file itself to a symbolic link, whose target is a path as Shoko sees it and may not resolve where Silo reads the VFS, then a copy Shoko keeps rather than counts as a duplicate. When no copy is accessible, for example while a network share is down, the link keeps leading to where the file was, and the **Reconcile Shokolo VFS** task output warns about it. The task output lists up to 100 such warnings under `diagnostics` and counts all of them by message under `diagnostic_summary`.
 
 ## Live updates
 
@@ -35,15 +45,15 @@ The plugin listens to Shoko Server's events, as Shokofin does, so the VFS follow
 - On Shoko 6, when a group is renamed, a series moves to another group, or every group is recreated, the plugin renames or moves the show folders affected, or crawls everything after a recreation. Shoko 5 sends no group events, so there a group change reaches the VFS with the next hourly check, described below.
 - Events are gathered into one update once Shoko has been quiet for 10 seconds, or after a minute at most, so a large import does not update the VFS file by file.
 
-Shoko does not replay events it sent while the plugin was not listening, and sends none for some changes. So once an hour, and when it connects again after losing the connection, the plugin checks the VFS against Shoko: it reads Shoko's file list and every group with its series, and updates the links of whatever differs. That finds new, moved and deleted files, renamed groups and series, and seasons that were added, removed or reordered, for a fraction of a crawl's cost. A plugin that starts more than 10 minutes after the last update crawls the whole library once in the background instead. The **Reconcile Shoko VFS** task still crawls everything each time it runs, to repair anything else, so it can run every few hours or daily rather than often.
+Shoko does not replay events it sent while the plugin was not listening, and sends none for some changes. So once an hour, and when it connects again after losing the connection, the plugin checks the VFS against Shoko: it reads Shoko's file list and every group with its series, and updates the links of whatever differs. That finds new, moved and deleted files, renamed groups and series, and seasons that were added, removed or reordered, for a fraction of a crawl's cost. A plugin that starts more than 10 minutes after the last update crawls the whole library once in the background instead. The **Reconcile Shokolo VFS** task still crawls everything each time it runs, to repair anything else, so it can run every few hours or daily rather than often.
 
 An update that fails, for example because Shoko is busy importing, is tried again after 15 seconds and then at growing intervals up to 5 minutes. After six failures in a row the plugin crawls instead. Shoko 6 can turn its APIv3 off while it runs, and then answers every request with an empty 404. The plugin does not read that as every file, series and group being deleted: updates and crawls fail with an error that names APIv3, and the VFS stays as it is until APIv3 is back. When an update moves links that already existed, as a series joining a group ahead of others renumbers the seasons after it, the plugin asks Silo to refresh that show, if Silo refreshes are set up.
 
-Updates apply to the data of the last full crawl, which the plugin keeps in the VFS output root. An update checks only the links it changes, and syncs theme songs only in the show and season folders they are in, since on a media share where every file lookup is slow, checking all of a large library takes minutes. The reconcile task and the crawl a newly started plugin may run check every link, and remove show and season folders that an earlier update left empty. After upgrading from a version without live updates, or changing the managed-folder map, the plugin crawls once when it starts listening to have that data. A new output root is empty until the reconcile task builds it, as on first install.
+Updates apply to the data of the last full crawl, which Shokolo keeps in SQLite. An update checks only the links it changes, and syncs theme songs only in the show and season folders they are in, since on a media share where every file lookup is slow, checking all of a large library takes minutes. The reconcile task and the crawl a newly started plugin may run check every link, and remove show and season folders that an earlier update left empty. After upgrading from a version without live updates, or changing the managed-folder map, the plugin crawls once when it starts listening to have that data. A new output root is empty until the reconcile task builds it, as on first install.
 
 To turn live updates off, switch off **Follow Shoko changes live**. The VFS then changes only when the reconcile task runs. A new plugin process waits 30 seconds before it connects, so the short-lived one Silo starts to test a connection never does.
 
-Silo does not show plugin logs among its own, so the plugin reports how live updates are going in `.shokoanime-live-status.json` in the VFS output root, rewritten at most every 15 seconds: whether it is connected to Shoko, the events and batches it has received, how long the last update and the last hourly check took and how many links they changed, any error, and the Silo refreshes done and waiting. The **Reconcile Shoko VFS** task output reports the same under `live`, but running the task also starts a full crawl.
+The **Reconcile Shokolo VFS** task reports connection status, events, changes, errors and refreshes under `live`. Running it starts a full crawl. Shokolo also saves the report in the `live_status` entry of `kv_state` at most every 15 seconds.
 
 ### Refreshing Silo
 
@@ -110,23 +120,23 @@ Silo asks the plugin for an image's URL each time it downloads it, so queued dow
 
 ## Intro and credits markers
 
-Silo's online marker lookups address an episode by its show's TMDB, TVDB or IMDb ID and the episode's season and number. A Shoko VFS episode is numbered by its place in the Shoko group, which often is not the TMDB or TVDB numbering. JoJo's Stardust Crusaders Battle in Egypt is season 3 of its group, but its episodes are S02E25 onwards on TMDB. With the stock TheIntroDB provider, such an episode gets another episode's markers. Silo can also share local detections with TheIntroDB under the same wrong numbers.
+Silo's online marker lookups address an episode by its show's TMDB, TVDB or IMDb ID and the episode's season and number. A Shokolo VFS episode is numbered by its place in the Shoko group, which often is not the TMDB or TVDB numbering. JoJo's Stardust Crusaders Battle in Egypt is season 3 of its group, but its episodes are S02E25 onwards on TMDB. With the stock TheIntroDB provider, such an episode gets another episode's markers. Silo can also share local detections with TheIntroDB under the same wrong numbers.
 
-The plugin adds its own marker provider, **TheIntroDB (Shoko numbering)**, which looks markers up in TheIntroDB the right way:
+The plugin adds its own marker provider, **TheIntroDB (Shokolo)**, which looks markers up in TheIntroDB the right way:
 
-- A Shoko VFS episode is first looked up where [animap](https://github.com/cplieger/animap) places its AniDB episode on TheTVDB. The plugin finds the episode's file in the VFS by its size and its season and number there, takes its AniDB anime, the one in the link name's `[AniDB Anime=<id>]`, and its AniDB episode type and number from Shoko, and asks TheIntroDB for the TheTVDB series, season and episode animap gives. Koyomimonogatari episode 3 is looked up as Monogatari's S00E23, whatever season it is in the Shoko group. An AniDB episode that animap says is a TMDB movie, such as a film in a group, is looked up as that movie.
+- A Shokolo VFS episode is first looked up where [animap](https://github.com/cplieger/animap) places its AniDB episode on TheTVDB. The plugin finds the episode's file in the VFS by its size and its season and number there, takes its AniDB anime, the one in the link name's `[AniDB Anime=<id>]`, and its AniDB episode type and number from Shoko, and asks TheIntroDB for the TheTVDB series, season and episode animap gives. Koyomimonogatari episode 3 is looked up as Monogatari's S00E23, whatever season it is in the Shoko group. An AniDB episode that animap says is a TMDB movie, such as a film in a group, is looked up as that movie.
 - When animap says the episode is on no TheTVDB episode, the episode gets no markers. When animap cannot say, because it does not know the anime, the episode spans several TheTVDB episodes, another AniDB episode shares its TheTVDB episode, or its placement rests only on Anime-Lists' default, the plugin goes on to Shoko's TMDB link.
-- Otherwise a Shoko VFS episode is looked up by the TMDB episode Shoko links it to. The plugin asks Shoko where that TMDB episode sits in its show (`GET /api/v3/TMDB/Episode/<id>` in TMDB's default order), then asks TheIntroDB for that show, season and episode.
+- Otherwise a Shokolo VFS episode is looked up by the TMDB episode Shoko links it to. The plugin asks Shoko where that TMDB episode sits in its show (`GET /api/v3/TMDB/Episode/<id>` in TMDB's default order), then asks TheIntroDB for that show, season and episode.
 - An episode Shoko has no TMDB link for is looked up at animap's default placement when there is one, and otherwise gets no markers from this provider. Its number would name some other episode.
 - An episode from another library is looked up as Silo numbers it, as long as Silo says that numbering is TVDB's or TMDB's. A movie is looked up by its IDs, or, when Silo has no TMDB ID for it and its file is an AniDB movie in Shoko, by the TMDB movie animap names. The provider can therefore replace the stock one for every library.
-- Markers found through animap are marked with the algorithm `introdb:v4:animap` in Silo, and the others with `introdb:v4:shoko`.
+- Markers found through animap are marked with the algorithm `introdb:v4:shokolo-animap` in Silo, and the others with `introdb:v4:shokolo`.
 - Credits and previews are kept only when TheIntroDB timed them on a release within 5 minutes of the file's length. Intros and recaps are kept either way.
 - The provider only fetches. It never submits markers to TheIntroDB.
 
 To use it:
 
 1. In Silo's admin settings, open **Providers → Marker providers**. For the stock **TheIntroDB** provider, turn off **Get markers from this provider** and **Allow sharing with this provider**. Silo cannot keep a provider away from one library, so it would otherwise keep looking Shoko episodes up by the group's numbering.
-2. Turn on **Get markers from this provider** for **TheIntroDB (Shoko numbering)**, and leave sharing off. The provider does not share.
+2. Turn on **Get markers from this provider** for **TheIntroDB (Shokolo)**, and leave sharing off. The provider does not share.
 3. In the **Playback** settings, set the marker mode to online, or to online with local detection as a fallback. Local detection is chosen per library.
 
 Lookups work without an account, but TheIntroDB currently allows 5,000 anonymous lookups a day, so a first sync of a large library takes several days. Silo's **Sync online markers** task resumes where the budget ran out. A key from your theintrodb.org account, entered as **TheIntroDB API key** in the plugin settings, raises the daily lookup budget. When TheIntroDB asks clients to slow down, the plugin tells Silo to pause the provider for that long.
@@ -139,9 +149,9 @@ animap is a mapping of AniDB anime and episodes to TheTVDB episodes and TMDB mov
 
 - checks the latest animap release when Silo configures it and every 24 hours after. The check only reads the latest release's tag, and the file, about 11 MB, is downloaded only when the tag is new;
 - checks the download against its `animap.json.sha256` and reads it, refusing a file of another format version, one that breaks the format's rules, or one with fewer than 5,000 anime;
-- keeps the last good copy in the VFS output root as `.shokoanime-animap.json`, with its release, checksum and sync status in `.shokoanime-animap-state.json`, and uses it after a restart. A failed check or download keeps the copy in use and is tried again after an hour.
+- keeps the last good copy in the local state directory as `animap.json`, with its release, checksum and sync status in SQLite, and uses it after a restart. A failed check or download keeps the copy in use and is tried again after an hour.
 
-The reconcile task's output reports it under `animap`: the release tag, when animap built it and how many days ago, when it was downloaded and last checked, and the last error. The state file holds the same, and the plugin logs each release it starts using and each failure.
+The reconcile task's output reports it under `animap`: the release tag, when animap built it and how many days ago, when it was downloaded and last checked, and the last error. The database holds the same, and the plugin logs each release it starts using and each failure.
 
 When animap is off, has no copy yet, or cannot place an episode, the provider looks episodes up as before.
 
@@ -163,18 +173,18 @@ A link that cannot be created is skipped and listed under `failures` in the task
 
 ## Watched status
 
-The plugin can mark an episode watched in Shoko when you finish playing it in Silo, as Shokofin does for Jellyfin, export the episodes you already watched in Silo to Shoko, and import the episodes you watched in Shoko into Silo. All are off until a profile connects the Shoko watch provider, and importing also needs its own switch. Progress and manual watched marks without a play stay in Silo.
+The plugin can mark an episode watched in Shoko when you finish playing it in Silo, as Shokofin does for Jellyfin, export the episodes you already watched in Silo to Shoko, and import the episodes you watched in Shoko into Silo. All are off until a profile connects the Shokolo watch provider, and importing also needs its own switch. Progress and manual watched marks without a play stay in Silo.
 
 1. In Shoko's Web UI, open **Settings → API Keys** and generate a key while signed in as the Shoko user whose watched status you want updated. Each Silo profile can use its own Shoko user.
-2. In the Silo profile, open **Settings → Watch Providers → Shoko → Connect**. Enter the Shoko API key, then a Silo server URL the plugin can reach (such as `http://localhost:8080` when the plugin runs on the Silo host), a Silo API key for the account that owns the profile, and the profile's name as Silo shows it. The plugin looks the name up on that account and keeps the profile's ID with the connection; the ID itself also works, and if two profiles share a name the error lists their IDs.
+2. In the Silo profile, open **Settings → Watch Providers → Shokolo → Connect**. Enter the Shoko API key, then a Silo server URL the plugin can reach (such as `http://localhost:8080` when the plugin runs on the Silo host), a Silo API key for the account that owns the profile, and the profile's name as Silo shows it. The plugin looks the name up on that account and keeps the profile's ID with the connection; the ID itself also works, and if two profiles share a name the error lists their IDs.
 
-Silo's watch events name only the Silo item, not the Shoko episode, so on each finished play the plugin reads the item from Silo as that profile and takes the Shoko episode from its VFS file name. Items outside the Shoko VFS are skipped. The plugin uses the Shoko Server URL from its global configuration and marks the episode with `POST /api/v3/Episode/<id>/Watched/true`, which also marks the episode's files watched. Each marked episode is logged.
+Silo's watch events name only the Silo item, not the Shoko episode, so on each finished play the plugin reads the item from Silo as that profile and takes the Shoko episode from its VFS file name. Items outside the Shokolo VFS are skipped. The plugin uses the Shoko Server URL from its global configuration and marks the episode with `POST /api/v3/Episode/<id>/Watched/true`, which also marks the episode's files watched. Each marked episode is logged.
 
 A play counts as finished when Silo reports it completed. Some players stop at position zero after finishing; such a stop counts when Silo has the item marked played for the profile. If Shoko or Silo cannot be reached when a play finishes, the failure is logged and shown on the connection. Silo retries playback stops from Jellyfin-compatible clients, but not from its own apps; the next history export sends such a play.
 
 ### Exporting to Shoko
 
-Silo's **Export watched** switch for the connection, on for a new connection, sends the profile's watch history to Shoko. Each sync sends up to 100 plays that Shoko has not received yet, so a long history takes several syncs; failed plays are retried on later syncs. The plugin finds each play's Shoko episode from the item's VFS file name, as for a finished play. Shoko takes no date when it marks an episode, so an exported episode is recorded as watched on the day of the sync; an episode Shoko already has watched is left alone and keeps its date. Plays of items outside the Shoko VFS are counted as not found rather than sent.
+Silo's **Export watched** switch for the connection, on for a new connection, sends the profile's watch history to Shoko. Each sync sends up to 100 plays that Shoko has not received yet, so a long history takes several syncs; failed plays are retried on later syncs. The plugin finds each play's Shoko episode from the item's VFS file name, as for a finished play. Shoko takes no date when it marks an episode, so an exported episode is recorded as watched on the day of the sync; an episode Shoko already has watched is left alone and keeps its date. Plays of items outside the Shokolo VFS are counted as not found rather than sent.
 
 ### Importing from Shoko
 
@@ -191,7 +201,7 @@ make test
 make build
 ```
 
-The binary is `plugin`.
+The local binary is `shokolo`. Release binaries use the Silo naming convention `plugin-<os>-<arch>`.
 
 ## Acknowledgments
 
@@ -201,7 +211,7 @@ The binary is `plugin`.
 
 ## Third-party data
 
-The marker provider uses data from [animap](https://github.com/cplieger/animap). `animap.json` is made available under the [Open Database License (ODbL) 1.0](https://opendatacommons.org/licenses/odbl/1-0/), and its contents under the [Database Contents License (DbCL) 1.0](https://opendatacommons.org/licenses/dbcl/1-0/). The plugin downloads it from animap's releases and keeps an unmodified copy; it does not redistribute it. animap's notice:
+The marker provider uses data under ODbL-1.0 and DbCL-1.0 from [animap](https://github.com/cplieger/animap). `animap.json` is made available under the [Open Database License (ODbL) 1.0](https://opendatacommons.org/licenses/odbl/1-0/), and its contents under the [Database Contents License (DbCL) 1.0](https://opendatacommons.org/licenses/dbcl/1-0/). The plugin downloads it from animap's releases and keeps an unmodified copy; it does not redistribute it. animap's notice:
 
 > animap is made available under the Open Database License (ODbL) 1.0; its contents under the Database Contents License (DbCL) 1.0. It contains information from AniDB (https://anidb.net): which episodes exist, with their kind, number and AniDB episode id, the anime types and MyAnimeList links, licensed under CC BY-NC-SA 4.0; the initial AniList links from anime-offline-database (https://github.com/cedya77/anime-offline-database), made available under the ODbL 1.0 and DbCL 1.0; the initial mappings from Anime-Lists (https://github.com/Anime-Lists/anime-lists); and AniList ids (https://anilist.co). This product uses the TMDB API but is not endorsed or certified by TMDB. TVDB series and episode ids are from TheTVDB (https://thetvdb.com).
 

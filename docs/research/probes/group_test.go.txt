@@ -1,0 +1,26 @@
+package topology
+
+import (
+	"testing"
+
+	"github.com/crowquillx/silo-shoko-plugin/internal/shoko"
+)
+
+// Characterize v0.9.0. A change in these results is a reason to revisit the plan.
+func TestShokoloSeasonStability(t *testing.T) {
+	first, film, sequel := member(10, "TV"), member(11, "Movie"), member(17, "TV")
+	before := NewGroupLayout([]shoko.Series{first, sequel})
+	after := NewGroupLayout([]shoko.Series{first, film, sequel})
+	oldSeason, _ := before.Position(sequel, regular(1))
+	newSeason, _ := after.Position(sequel, regular(1))
+	t.Logf("sequel season before=%d after=%d", oldSeason, newSeason)
+	if oldSeason != 2 || newSeason != 3 {
+		t.Fatal("season assignment changed")
+	}
+	a, b := after.Position(first, extra("Special", 401))
+	c, d := after.Position(first, extra("Credits", 1))
+	t.Logf("special S%02dE%d and credit S%02dE%d", a, b, c, d)
+	if a != c || b != d {
+		t.Fatal("coordinates no longer collide")
+	}
+}

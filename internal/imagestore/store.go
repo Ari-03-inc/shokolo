@@ -127,7 +127,7 @@ func (s *Store) URL(ctx context.Context, imageID string) (string, error) {
 }
 
 func (s *Store) key(imageID string) string {
-	key := "shoko/" + imageID
+	key := "shokolo/" + imageID
 	if s.prefix != "" {
 		key = s.prefix + "/" + key
 	}

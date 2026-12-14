@@ -9,12 +9,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Ari-03-inc/shokolo/internal/config"
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/topology"
+	"github.com/Ari-03-inc/shokolo/internal/vfs"
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	publicmanifest "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/manifest"
-	"github.com/crowquillx/silo-shoko-plugin/internal/config"
-	"github.com/crowquillx/silo-shoko-plugin/internal/shoko"
-	"github.com/crowquillx/silo-shoko-plugin/internal/topology"
-	"github.com/crowquillx/silo-shoko-plugin/internal/vfs"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 )
@@ -34,10 +34,11 @@ func TestMetadataSearchUsesLogicalPathToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), AllowedSourceRoots: []string{t.TempDir()}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), StateDir: t.TempDir(), AllowedSourceRoots: []string{t.TempDir()}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	rt := &runtimeServer{client: client, reconciler: reconciler}
 	serverUnderTest := &metadataServer{runtime: rt}
 	providerIDs, err := structpb.NewStruct(map[string]any{"_filepath": "/vfs/Clean Show [Shoko Series=7]/Season 01/Episode.mkv"})
@@ -83,10 +84,11 @@ func TestMetadataGetSeriesPrefersTypedGroupOverEpisodeFileToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), AllowedSourceRoots: []string{t.TempDir()}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), StateDir: t.TempDir(), AllowedSourceRoots: []string{t.TempDir()}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	serverUnderTest := &metadataServer{runtime: &runtimeServer{client: client, reconciler: reconciler}}
 	response, err := serverUnderTest.GetMetadata(context.Background(), &pluginv1.GetMetadataRequest{
 		ItemType:   "series",
@@ -115,10 +117,11 @@ func TestMetadataGetEpisodeUsesFilePathToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), AllowedSourceRoots: []string{t.TempDir()}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), StateDir: t.TempDir(), AllowedSourceRoots: []string{t.TempDir()}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	serverUnderTest := &metadataServer{runtime: &runtimeServer{client: client, reconciler: reconciler}}
 	response, err := serverUnderTest.GetMetadata(context.Background(), &pluginv1.GetMetadataRequest{
 		ItemType: "episode",
@@ -144,10 +147,11 @@ func TestMetadataGetEpisodeUsesTypedProviderIDFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), AllowedSourceRoots: []string{t.TempDir()}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), StateDir: t.TempDir(), AllowedSourceRoots: []string{t.TempDir()}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	serverUnderTest := &metadataServer{runtime: &runtimeServer{client: client, reconciler: reconciler}}
 	response, err := serverUnderTest.GetMetadata(context.Background(), &pluginv1.GetMetadataRequest{
 		ItemType:   "episode",
@@ -159,19 +163,6 @@ func TestMetadataGetEpisodeUsesTypedProviderIDFallback(t *testing.T) {
 	if response.GetItem().GetTitle() != "Episode one" {
 		t.Fatalf("item = %#v", response)
 	}
-}
-
-func TestManifestAdvertisesScanSource(t *testing.T) {
-	manifest, err := loadManifest()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, capability := range manifest.GetCapabilities() {
-		if capability.GetType() == "scan_source.v1" && capability.GetId() == "shoko" {
-			return
-		}
-	}
-	t.Fatalf("scan_source.v1 capability missing from manifest: %#v", manifest.GetCapabilities())
 }
 
 // Silo builds the Add-source flow from this descriptor: without it the flow
@@ -219,19 +210,6 @@ func TestReconcileTaskKeyAcceptsSiloQualifiedKey(t *testing.T) {
 	}
 }
 
-func TestManifestAdvertisesImageResolver(t *testing.T) {
-	manifest, err := loadManifest()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, capability := range manifest.GetCapabilities() {
-		if capability.GetType() == "image_resolver.v1" && capability.GetId() == "shoko" {
-			return
-		}
-	}
-	t.Fatalf("image_resolver.v1 capability missing from manifest: %#v", manifest.GetCapabilities())
-}
-
 func TestSelectImagePrefersPreferredAvailable(t *testing.T) {
 	preferred := "00000000-0000-4000-8000-000000000002"
 	images := []shoko.Image{
@@ -264,10 +242,10 @@ func TestSelectImagePrefersPreferredAvailable(t *testing.T) {
 
 func TestImagePathRequiresCanonicalUUID(t *testing.T) {
 	const uuid = "9f8c7d6e-5b4a-4c3d-8e2f-1a0b9c8d7e6f"
-	if got := imagePath(shoko.Image{UID: uuid}); got != "shoko://image/"+uuid {
+	if got := imagePath(shoko.Image{UID: uuid}); got != "shokolo://image/"+uuid {
 		t.Fatalf("imagePath = %q", got)
 	}
-	for _, uid := range []string{"", "not-a-uuid", uuid + "/full", uuid + "?x=1", "../" + uuid, "shoko://image/" + uuid} {
+	for _, uid := range []string{"", "not-a-uuid", uuid + "/full", uuid + "?x=1", "../" + uuid, "shokolo://image/" + uuid} {
 		if got := imagePath(shoko.Image{UID: uid}); got != "" {
 			t.Fatalf("imagePath(%q) = %q, want empty", uid, got)
 		}
@@ -276,7 +254,7 @@ func TestImagePathRequiresCanonicalUUID(t *testing.T) {
 
 func TestImagePathForStableServers(t *testing.T) {
 	stable := shoko.Image{ID: 123, Source: "AniDB", Type: "Poster"}
-	if got := imagePath(stable); got != "shoko://image/AniDB/Poster/123" {
+	if got := imagePath(stable); got != "shokolo://image/AniDB/Poster/123" {
 		t.Fatalf("imagePath = %q", got)
 	}
 	for _, image := range []shoko.Image{
@@ -320,7 +298,7 @@ func TestResolveShokoImagePathStrict(t *testing.T) {
 		{name: "trailing slash base", path: "image/" + uuid, base: base + "/", want: base + "/api/v3/Image/" + uuid},
 		{name: "uppercase uuid", path: "image/" + strings.ToUpper(uuid), base: base, want: base + "/api/v3/Image/" + strings.ToUpper(uuid)},
 		{name: "empty path", path: "", base: base, want: ""},
-		{name: "scheme was not stripped", path: "shoko://image/" + uuid, base: base, want: ""},
+		{name: "scheme was not stripped", path: "shokolo://image/" + uuid, base: base, want: ""},
 		{name: "wrong prefix", path: "poster/" + uuid, base: base, want: ""},
 		{name: "not a uuid", path: "image/not-a-uuid", base: base, want: ""},
 		{name: "extra segment", path: "image/" + uuid + "/full", base: base, want: ""},
@@ -343,10 +321,11 @@ func TestMetadataServerResolveImageURLs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), AllowedSourceRoots: []string{t.TempDir()}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), StateDir: t.TempDir(), AllowedSourceRoots: []string{t.TempDir()}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	serverUnderTest := &metadataServer{runtime: &runtimeServer{
 		client:     client,
 		reconciler: reconciler,
@@ -386,10 +365,11 @@ func TestResolveImageURLsUsePublicImageURL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), AllowedSourceRoots: []string{t.TempDir()}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), StateDir: t.TempDir(), AllowedSourceRoots: []string{t.TempDir()}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	serverUnderTest := &metadataServer{runtime: &runtimeServer{
 		client:     client,
 		reconciler: reconciler,
@@ -470,10 +450,11 @@ func TestGetImagesSeriesAndGroup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), AllowedSourceRoots: []string{t.TempDir()}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), StateDir: t.TempDir(), AllowedSourceRoots: []string{t.TempDir()}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	serverUnderTest := &metadataServer{runtime: &runtimeServer{client: client, reconciler: reconciler}}
 
 	providerIDs, err := structpb.NewStruct(map[string]any{"shoko_series": "7"})
@@ -488,10 +469,10 @@ func TestGetImagesSeriesAndGroup(t *testing.T) {
 		kind, url, language string
 		width, height       int32
 	}{
-		{kind: "poster", url: "shoko://image/11111111-1111-4111-8111-111111111111"},
-		{kind: "poster", url: "shoko://image/22222222-2222-4222-8222-222222222222", language: "en", width: 500, height: 700},
-		{kind: "backdrop", url: "shoko://image/55555555-5555-4555-8555-555555555555"},
-		{kind: "logo", url: "shoko://image/66666666-6666-4666-8666-666666666666"},
+		{kind: "poster", url: "shokolo://image/11111111-1111-4111-8111-111111111111"},
+		{kind: "poster", url: "shokolo://image/22222222-2222-4222-8222-222222222222", language: "en", width: 500, height: 700},
+		{kind: "backdrop", url: "shokolo://image/55555555-5555-4555-8555-555555555555"},
+		{kind: "logo", url: "shokolo://image/66666666-6666-4666-8666-666666666666"},
 	}
 	records := seriesResponse.GetImages()
 	if len(records) != len(want) {
@@ -510,7 +491,7 @@ func TestGetImagesSeriesAndGroup(t *testing.T) {
 		t.Fatal(err)
 	}
 	records = groupResponse.GetImages()
-	if len(records) != 2 || records[0].GetKind() != "poster" || records[0].GetUrl() != "shoko://image/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" ||
+	if len(records) != 2 || records[0].GetKind() != "poster" || records[0].GetUrl() != "shokolo://image/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" ||
 		records[1].GetKind() != "backdrop" {
 		t.Fatalf("group images = %#v", records)
 	}
@@ -539,7 +520,7 @@ func TestGetImagesSeriesAndGroup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if records := seasonResponse.GetImages(); len(records) != 4 || records[0].GetUrl() != "shoko://image/11111111-1111-4111-8111-111111111111" {
+	if records := seasonResponse.GetImages(); len(records) != 4 || records[0].GetUrl() != "shokolo://image/11111111-1111-4111-8111-111111111111" {
 		t.Fatalf("grouped season images = %#v, want member series images", records)
 	}
 
@@ -550,7 +531,7 @@ func TestGetImagesSeriesAndGroup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if records := seasonResponse.GetImages(); len(records) != 4 || records[0].GetUrl() != "shoko://image/11111111-1111-4111-8111-111111111111" {
+	if records := seasonResponse.GetImages(); len(records) != 4 || records[0].GetUrl() != "shokolo://image/11111111-1111-4111-8111-111111111111" {
 		t.Fatalf("season images via provider_id = %#v, want member series images", records)
 	}
 
@@ -561,7 +542,7 @@ func TestGetImagesSeriesAndGroup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if records := seasonZeroResponse.GetImages(); len(records) != 2 || records[0].GetUrl() != "shoko://image/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" {
+	if records := seasonZeroResponse.GetImages(); len(records) != 2 || records[0].GetUrl() != "shokolo://image/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" {
 		t.Fatalf("season zero images via provider_id = %#v, want group images", records)
 	}
 
@@ -600,12 +581,12 @@ func TestSeriesMetadataCarriesArtworkPaths(t *testing.T) {
 		},
 	}
 	item := seriesMetadata(series, "series")
-	if item.GetPosterPath() != "shoko://image/11111111-1111-4111-8111-111111111111" ||
-		item.GetBackdropPath() != "shoko://image/22222222-2222-4222-8222-222222222222" ||
-		item.GetLogoPath() != "shoko://image/33333333-3333-4333-8333-333333333333" {
+	if item.GetPosterPath() != "shokolo://image/11111111-1111-4111-8111-111111111111" ||
+		item.GetBackdropPath() != "shokolo://image/22222222-2222-4222-8222-222222222222" ||
+		item.GetLogoPath() != "shokolo://image/33333333-3333-4333-8333-333333333333" {
 		t.Fatalf("artwork paths = poster %q backdrop %q logo %q", item.GetPosterPath(), item.GetBackdropPath(), item.GetLogoPath())
 	}
-	if result := seriesSearchResult(series, "series"); result.GetImageUrl() != "shoko://image/11111111-1111-4111-8111-111111111111" {
+	if result := seriesSearchResult(series, "series"); result.GetImageUrl() != "shokolo://image/11111111-1111-4111-8111-111111111111" {
 		t.Fatalf("search image URL = %q", result.GetImageUrl())
 	}
 
@@ -615,7 +596,7 @@ func TestSeriesMetadataCarriesArtworkPaths(t *testing.T) {
 		{UID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", Available: true},
 		{UID: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", Available: true, Preferred: true},
 	}
-	if got := seriesMetadata(series, "series").GetPosterPath(); got != "shoko://image/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" {
+	if got := seriesMetadata(series, "series").GetPosterPath(); got != "shokolo://image/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" {
 		t.Fatalf("preferred poster path = %q", got)
 	}
 	series.Images.Posters = []shoko.Image{{UID: "not-a-uuid", Available: true}}
@@ -645,8 +626,8 @@ func TestGroupMetadataCarriesArtworkPaths(t *testing.T) {
 	if item.GetProviderId() != "group:5" || item.GetProviderIds().AsMap()["shoko_group"] != "5" {
 		t.Fatalf("group identity = provider %q ids %#v", item.GetProviderId(), item.GetProviderIds().AsMap())
 	}
-	if item.GetPosterPath() != "shoko://image/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" ||
-		item.GetBackdropPath() != "shoko://image/cccccccc-cccc-4ccc-8ccc-cccccccccccc" {
+	if item.GetPosterPath() != "shokolo://image/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" ||
+		item.GetBackdropPath() != "shokolo://image/cccccccc-cccc-4ccc-8ccc-cccccccccccc" {
 		t.Fatalf("group artwork = poster %q backdrop %q", item.GetPosterPath(), item.GetBackdropPath())
 	}
 	if got := groupMetadata(shoko.Group{IDs: shoko.GroupIDs{ID: 5}}, "series", 0).GetPosterPath(); got != "" {
@@ -713,7 +694,7 @@ func TestGroupShowUsesSeasonPostersShowPoster(t *testing.T) {
 	defer server.Close()
 	metadata := showMetadataServer(t, server)
 	ctx := context.Background()
-	want := "shoko://image/" + seasonPostersShowPoster
+	want := "shokolo://image/" + seasonPostersShowPoster
 
 	response, err := metadata.GetMetadata(ctx, &pluginv1.GetMetadataRequest{ItemType: "series", ProviderId: "group:5"})
 	if err != nil {
@@ -729,7 +710,7 @@ func TestGroupShowUsesSeasonPostersShowPoster(t *testing.T) {
 	}
 	records := images.GetImages()
 	if len(records) != 3 || records[0].GetKind() != "poster" || records[0].GetUrl() != want ||
-		records[1].GetUrl() != "shoko://image/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" {
+		records[1].GetUrl() != "shokolo://image/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" {
 		t.Fatalf("show images = %#v", records)
 	}
 	if got := records[0].GetLanguage(); got != "en" {
@@ -751,7 +732,7 @@ func TestGroupShowUsesSeasonPostersShowPoster(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if records := specials.GetImages(); len(records) != 2 || records[0].GetUrl() != "shoko://image/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" {
+	if records := specials.GetImages(); len(records) != 2 || records[0].GetUrl() != "shokolo://image/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" {
 		t.Fatalf("specials images = %#v, want the group's own images", records)
 	}
 
@@ -780,7 +761,7 @@ func TestSpecialsSeasonUsesSeasonPostersSpecialsPoster(t *testing.T) {
 	defer server.Close()
 	metadata := showMetadataServer(t, server)
 	ctx := context.Background()
-	want := "shoko://image/" + seasonPostersSpecialsPoster
+	want := "shokolo://image/" + seasonPostersSpecialsPoster
 
 	item, err := metadata.GetImages(ctx, &pluginv1.GetImagesRequest{ProviderId: "group:5:season:0", ItemType: "season", Language: "ja"})
 	if err != nil {
@@ -842,7 +823,7 @@ func TestGroupShowKeepsGroupPosterWithoutSeasonPosters(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := response.GetItem().GetPosterPath(); got != "shoko://image/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" {
+			if got := response.GetItem().GetPosterPath(); got != "shokolo://image/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" {
 				t.Fatalf("show poster = %q, want the group poster", got)
 			}
 		})

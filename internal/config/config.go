@@ -17,7 +17,7 @@ import (
 
 const connectionKey = "connection"
 
-// Connection is the runtime configuration for one Shoko VFS installation.
+// Connection is the runtime configuration for one Shokolo VFS installation.
 // APIKey is never included in diagnostics or serialized back to the host.
 type Connection struct {
 	BaseURL string
@@ -29,6 +29,7 @@ type Connection struct {
 	ImageS3          S3
 	APIKey           string
 	VFSRoot          string
+	StateDir         string
 	ManagedFolderMap map[int]string
 	// LiveUpdates listens to Shoko's events to update the VFS as soon as
 	// Shoko changes, instead of only when the reconcile task runs.
@@ -77,7 +78,7 @@ func Decode(entries []*pluginv1.ConfigEntry) (Connection, error) {
 func DecodeJSON(data []byte) (Connection, error) {
 	var raw map[string]any
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return Connection{}, fmt.Errorf("shokoanime: decode JSON config: %w", err)
+		return Connection{}, fmt.Errorf("shokolo: decode JSON config: %w", err)
 	}
 	if nested, ok := raw[connectionKey].(map[string]any); ok {
 		raw = nested
@@ -87,7 +88,7 @@ func DecodeJSON(data []byte) (Connection, error) {
 
 // ErrNotConfigured means no required setting is set yet, as on a new
 // installation, rather than that a setting is wrong.
-var ErrNotConfigured = errors.New("shokoanime: connection config is required")
+var ErrNotConfigured = errors.New("shokolo: connection config is required")
 
 func decodeRaw(raw map[string]any) (Connection, error) {
 	if raw == nil {
@@ -110,6 +111,7 @@ func decodeRaw(raw map[string]any) (Connection, error) {
 		},
 		APIKey:            stringValue(raw, "api_key"),
 		VFSRoot:           stringValue(raw, "vfs_root"),
+		StateDir:          stringValue(raw, "state_dir"),
 		ManagedFolderMap:  make(map[int]string),
 		LiveUpdates:       boolValue(raw, "live_updates", true),
 		SiloBaseURL:       strings.TrimRight(stringValue(raw, "silo_base_url"), "/"),
@@ -149,32 +151,32 @@ func boolValue(values map[string]any, key string, fallback bool) bool {
 
 func parseManagedFolderMap(value any, out map[int]string) error {
 	if value == nil {
-		return errors.New("shokoanime: managed_folder_map is required")
+		return errors.New("shokolo: managed_folder_map is required")
 	}
 
 	var raw map[string]any
 	switch typed := value.(type) {
 	case string:
 		if err := json.Unmarshal([]byte(typed), &raw); err != nil {
-			return fmt.Errorf("shokoanime: decode managed_folder_map: %w", err)
+			return fmt.Errorf("shokolo: decode managed_folder_map: %w", err)
 		}
 	case map[string]any:
 		raw = typed
 	default:
-		return fmt.Errorf("shokoanime: managed_folder_map must be JSON text or an object")
+		return fmt.Errorf("shokolo: managed_folder_map must be JSON text or an object")
 	}
 
 	if len(raw) == 0 {
-		return errors.New("shokoanime: managed_folder_map must contain at least one folder")
+		return errors.New("shokolo: managed_folder_map must contain at least one folder")
 	}
 	for rawID, rawRoot := range raw {
 		id, err := strconv.Atoi(strings.TrimSpace(rawID))
 		if err != nil || id < 1 {
-			return fmt.Errorf("shokoanime: managed_folder_map key %q is not a positive folder ID", rawID)
+			return fmt.Errorf("shokolo: managed_folder_map key %q is not a positive folder ID", rawID)
 		}
 		root, ok := rawRoot.(string)
 		if !ok || strings.TrimSpace(root) == "" {
-			return fmt.Errorf("shokoanime: managed_folder_map[%q] must be a non-empty path", rawID)
+			return fmt.Errorf("shokolo: managed_folder_map[%q] must be a non-empty path", rawID)
 		}
 		out[id] = strings.TrimSpace(root)
 	}
@@ -207,13 +209,13 @@ type S3 struct {
 
 func (s S3) validate() error {
 	if s.Endpoint == "" || s.Bucket == "" || s.AccessKeyID == "" || s.SecretAccessKey == "" {
-		return errors.New("shokoanime: the S3 image mode needs s3_endpoint, s3_bucket, s3_access_key_id and s3_secret_access_key")
+		return errors.New("shokolo: the S3 image mode needs s3_endpoint, s3_bucket, s3_access_key_id and s3_secret_access_key")
 	}
 	if err := validateServerURL("s3_endpoint", s.Endpoint); err != nil {
 		return err
 	}
 	if u, _ := url.Parse(s.Endpoint); u.Path != "" && u.Path != "/" {
-		return errors.New("shokoanime: s3_endpoint must not have a path; put the bucket in s3_bucket")
+		return errors.New("shokolo: s3_endpoint must not have a path; put the bucket in s3_bucket")
 	}
 	return nil
 }
@@ -230,10 +232,10 @@ func (c Connection) ImageURLBase() string {
 func validateServerURL(key, value string) error {
 	u, err := url.Parse(value)
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		return fmt.Errorf("shokoanime: %s must be an http or https URL", key)
+		return fmt.Errorf("shokolo: %s must be an http or https URL", key)
 	}
 	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return fmt.Errorf("shokoanime: %s must not contain credentials, query, or fragment", key)
+		return fmt.Errorf("shokolo: %s must not contain credentials, query, or fragment", key)
 	}
 	return nil
 }
@@ -243,7 +245,7 @@ func validateServerURL(key, value string) error {
 // plugin manifest could accidentally remove source media.
 func (c Connection) Validate() error {
 	if c.BaseURL == "" {
-		return errors.New("shokoanime: base_url is required")
+		return errors.New("shokolo: base_url is required")
 	}
 	if err := validateServerURL("base_url", c.BaseURL); err != nil {
 		return err
@@ -252,7 +254,7 @@ func (c Connection) Validate() error {
 	case ImageDirect:
 	case ImagePublicURL:
 		if c.ImageBaseURL == "" {
-			return errors.New("shokoanime: image_base_url is required for the public image URL mode")
+			return errors.New("shokolo: image_base_url is required for the public image URL mode")
 		}
 		if err := validateServerURL("image_base_url", c.ImageBaseURL); err != nil {
 			return err
@@ -262,13 +264,13 @@ func (c Connection) Validate() error {
 			return err
 		}
 	default:
-		return fmt.Errorf("shokoanime: unknown image_mode %q", c.ImageMode)
+		return fmt.Errorf("shokolo: unknown image_mode %q", c.ImageMode)
 	}
 	if c.APIKey == "" {
-		return errors.New("shokoanime: api_key is required")
+		return errors.New("shokolo: api_key is required")
 	}
 	if (c.SiloBaseURL == "") != (c.SiloAPIKey == "") {
-		return errors.New("shokoanime: silo_base_url and silo_api_key are needed together to refresh Silo")
+		return errors.New("shokolo: silo_base_url and silo_api_key are needed together to refresh Silo")
 	}
 	if c.SiloBaseURL != "" {
 		if err := validateServerURL("silo_base_url", c.SiloBaseURL); err != nil {
@@ -276,25 +278,31 @@ func (c Connection) Validate() error {
 		}
 	}
 	if c.VFSRoot == "" || !filepath.IsAbs(c.VFSRoot) {
-		return errors.New("shokoanime: vfs_root must be an absolute path")
+		return errors.New("shokolo: vfs_root must be an absolute path")
 	}
 	cRoot := filepath.Clean(c.VFSRoot)
 	if cRoot == string(filepath.Separator) || cRoot == "." {
-		return errors.New("shokoanime: refusing filesystem root as vfs_root")
+		return errors.New("shokolo: refusing filesystem root as vfs_root")
+	}
+	if c.StateDir != "" && (!filepath.IsAbs(c.StateDir) || pathsOverlap(c.StateDir, cRoot)) {
+		return errors.New("shokolo: state_dir must be absolute and separate from vfs_root")
 	}
 	if len(c.ManagedFolderMap) == 0 {
-		return errors.New("shokoanime: at least one managed-folder mapping is required")
+		return errors.New("shokolo: at least one managed-folder mapping is required")
 	}
 	for id, root := range c.ManagedFolderMap {
 		if id < 1 || root == "" || !filepath.IsAbs(root) {
-			return fmt.Errorf("shokoanime: managed-folder %d root must be absolute", id)
+			return fmt.Errorf("shokolo: managed-folder %d root must be absolute", id)
 		}
 		root = filepath.Clean(root)
 		if root == string(filepath.Separator) {
-			return fmt.Errorf("shokoanime: refusing filesystem root as managed-folder %d root", id)
+			return fmt.Errorf("shokolo: refusing filesystem root as managed-folder %d root", id)
+		}
+		if c.StateDir != "" && pathsOverlap(c.StateDir, root) {
+			return fmt.Errorf("shokolo: state_dir overlaps managed-folder %d", id)
 		}
 		if pathsOverlap(cRoot, root) {
-			return fmt.Errorf("shokoanime: vfs_root %q overlaps managed-folder %d root %q", cRoot, id, root)
+			return fmt.Errorf("shokolo: vfs_root %q overlaps managed-folder %d root %q", cRoot, id, root)
 		}
 	}
 	return nil

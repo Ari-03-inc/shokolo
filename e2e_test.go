@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
@@ -73,6 +74,7 @@ func TestEndToEndFixtureReconcileAndScanJournal(t *testing.T) {
 	configValue, err := structpb.NewStruct(map[string]any{
 		"base_url":           server.URL,
 		"api_key":            apiKey,
+		"state_dir":          t.TempDir(),
 		"vfs_root":           outputRoot,
 		"managed_folder_map": fmt.Sprintf(`{"1":%q}`, sourceRoot),
 	})
@@ -86,6 +88,7 @@ func TestEndToEndFixtureReconcileAndScanJournal(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("configure runtime: %v", err)
 	}
+	t.Cleanup(func() { waitForThemeSync(t, runtime); runtime.reconciler.Close() })
 	scheduled := &scheduledTaskServer{runtime: runtime}
 	scanner := &scanSourceServer{runtime: runtime}
 
@@ -99,11 +102,11 @@ func TestEndToEndFixtureReconcileAndScanJournal(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("dry-run reconcile: %v", err)
 	}
-	initial, err := scanner.PollChanges(context.Background(), &pluginv1.PollChangesRequest{CapabilityId: "shoko"})
+	initial, err := scanner.PollChanges(context.Background(), &pluginv1.PollChangesRequest{CapabilityId: "shokolo"})
 	if err != nil {
 		t.Fatalf("initial PollChanges: %v", err)
 	}
-	if len(initial.GetSourcePaths()) != 0 || initial.GetNextMarker() != "0" {
+	if len(initial.GetSourcePaths()) != 0 || !strings.HasSuffix(initial.GetNextMarker(), ":0") {
 		t.Fatalf("dry-run journal state = paths %v, marker %q", initial.GetSourcePaths(), initial.GetNextMarker())
 	}
 
@@ -150,7 +153,7 @@ func TestEndToEndFixtureReconcileAndScanJournal(t *testing.T) {
 	}
 
 	changeResponse, err := scanner.PollChanges(context.Background(), &pluginv1.PollChangesRequest{
-		CapabilityId: "shoko",
+		CapabilityId: "shokolo",
 		Marker:       initial.GetNextMarker(),
 	})
 	if err != nil {
@@ -174,7 +177,7 @@ func TestEndToEndFixtureReconcileAndScanJournal(t *testing.T) {
 	}
 
 	// A fresh runtime/reconciler instance replays the same committed journal
-	// window, proving that the marker is backed by VFS state rather than process
+	// window, proving that the marker is backed by SQLite rather than process
 	// memory.
 	restarted := &runtimeServer{}
 	if _, err := restarted.Configure(context.Background(), &pluginv1.ConfigureRequest{
@@ -182,8 +185,9 @@ func TestEndToEndFixtureReconcileAndScanJournal(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("configure restarted runtime: %v", err)
 	}
+	t.Cleanup(func() { waitForThemeSync(t, restarted); restarted.reconciler.Close() })
 	replayedResponse, err := (&scanSourceServer{runtime: restarted}).PollChanges(context.Background(), &pluginv1.PollChangesRequest{
-		CapabilityId: "shoko",
+		CapabilityId: "shokolo",
 		Marker:       initial.GetNextMarker(),
 	})
 	if err != nil {

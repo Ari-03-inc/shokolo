@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/vfs"
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
-	"github.com/crowquillx/silo-shoko-plugin/internal/shoko"
-	"github.com/crowquillx/silo-shoko-plugin/internal/vfs"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
@@ -42,10 +42,11 @@ func TestMovieGroupGivesEachMovieASeason(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), AllowedSourceRoots: []string{t.TempDir()}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), StateDir: t.TempDir(), AllowedSourceRoots: []string{t.TempDir()}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	providerIDs, err := structpb.NewStruct(map[string]any{"shoko_group": "5"})
 	if err != nil {
 		t.Fatal(err)
@@ -196,10 +197,11 @@ func TestSeasonArtworkGallery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), AllowedSourceRoots: []string{t.TempDir()}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), StateDir: t.TempDir(), AllowedSourceRoots: []string{t.TempDir()}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	metadata := &metadataServer{runtime: &runtimeServer{client: client, reconciler: reconciler}}
 	season := func(number int32) *int32 { return &number }
 	ids := func(values map[string]any) *structpb.Struct {
@@ -312,10 +314,11 @@ func TestSeasonsCarryTheirOwnBackdrop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), AllowedSourceRoots: []string{t.TempDir()}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), StateDir: t.TempDir(), AllowedSourceRoots: []string{t.TempDir()}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	metadata := &metadataServer{runtime: &runtimeServer{client: client, reconciler: reconciler}}
 	lone, err := metadata.GetSeasons(context.Background(), &pluginv1.GetSeasonsRequest{SeriesProviderId: "series:7"})
 	if err != nil {
@@ -333,8 +336,8 @@ func TestGroupSeasonsUseTheSeasonPostersSpecialsPoster(t *testing.T) {
 	group := shoko.Group{IDs: shoko.GroupIDs{ID: 5}, Name: "Group"}
 	special := shoko.Episode{IDs: shoko.IDs{ID: 2}, AniDB: &shoko.AnimeMetadata{Type: "Special", EpisodeNumber: 1}}
 
-	seasons := groupSeasons(group, []shoko.Series{tv}, map[int][]shoko.Episode{10: {special}}, "shoko://image/dddddddd-dddd-4ddd-8ddd-dddddddddddd", false).GetSeasons()
-	if len(seasons) != 2 || seasons[1].GetSeasonNumber() != 0 || seasons[1].GetPosterPath() != "shoko://image/dddddddd-dddd-4ddd-8ddd-dddddddddddd" {
+	seasons := groupSeasons(group, []shoko.Series{tv}, map[int][]shoko.Episode{10: {special}}, "shokolo://image/dddddddd-dddd-4ddd-8ddd-dddddddddddd", false).GetSeasons()
+	if len(seasons) != 2 || seasons[1].GetSeasonNumber() != 0 || seasons[1].GetPosterPath() != "shokolo://image/dddddddd-dddd-4ddd-8ddd-dddddddddddd" {
 		t.Fatalf("seasons = %#v", seasons)
 	}
 	if seasons[0].GetPosterPath() == seasons[1].GetPosterPath() {

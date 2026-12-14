@@ -7,7 +7,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/crowquillx/silo-shoko-plugin/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
 )
 
 // SeasonTitles returns a title for each of a show's seasons, in the order of

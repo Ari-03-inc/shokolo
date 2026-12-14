@@ -5,18 +5,18 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Ari-03-inc/shokolo/internal/animap"
+	"github.com/Ari-03-inc/shokolo/internal/introdb"
+	"github.com/Ari-03-inc/shokolo/internal/reconcile"
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/topology"
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
-	"github.com/crowquillx/silo-shoko-plugin/internal/animap"
-	"github.com/crowquillx/silo-shoko-plugin/internal/introdb"
-	"github.com/crowquillx/silo-shoko-plugin/internal/reconcile"
-	"github.com/crowquillx/silo-shoko-plugin/internal/shoko"
-	"github.com/crowquillx/silo-shoko-plugin/internal/topology"
 )
 
 // animapMarkerAlgorithm names the markers looked up where animap places the
 // episode, so they can be told from those found through Shoko's TMDB link or
 // Silo's numbering.
-const animapMarkerAlgorithm = "introdb:v4:animap"
+const animapMarkerAlgorithm = "introdb:v4:shokolo-animap"
 
 // anidbEpisode is one AniDB episode, numbered as AniDB numbers its kind.
 type anidbEpisode struct {
@@ -44,7 +44,7 @@ func (s *runtimeServer) animapReport() map[string]any {
 // findAniDBEpisodes finds the AniDB episodes of the file a request is for, in
 // the last committed VFS plan and the Shoko data behind it. The file is the
 // one whose size Silo sends; an episode is also matched on the season and
-// number the VFS gives it, which is how Silo numbers a Shoko VFS episode, and
+// number the VFS gives it, which is how Silo numbers a Shokolo VFS episode, and
 // a movie on its series being an AniDB movie. Without a size, an episode is
 // matched on its number and the TMDB or TVDB episode Shoko links it to, which
 // is where Silo got that ID. It returns nothing when any matching episode

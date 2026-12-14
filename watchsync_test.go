@@ -11,10 +11,10 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/Ari-03-inc/shokolo/internal/config"
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/vfs"
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
-	"github.com/crowquillx/silo-shoko-plugin/internal/config"
-	"github.com/crowquillx/silo-shoko-plugin/internal/shoko"
-	"github.com/crowquillx/silo-shoko-plugin/internal/vfs"
 )
 
 const (
@@ -145,10 +145,11 @@ func configuredWatchSync(t *testing.T, baseURL string) *watchSyncServer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), AllowedSourceRoots: []string{t.TempDir()}})
+	reconciler, err := vfs.NewReconciler(vfs.Config{Root: filepath.Join(t.TempDir(), "vfs"), StateDir: t.TempDir(), AllowedSourceRoots: []string{t.TempDir()}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { reconciler.Close() })
 	rt := &runtimeServer{cfg: config.Connection{BaseURL: baseURL, APIKey: "admin-key"}, client: client, reconciler: reconciler}
 	return &watchSyncServer{runtime: rt}
 }

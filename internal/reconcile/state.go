@@ -1,16 +1,15 @@
 package reconcile
 
 import (
-	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"os"
-	"path/filepath"
 	"time"
 
-	"github.com/crowquillx/silo-shoko-plugin/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/state"
+	"github.com/google/uuid"
 )
 
 const (
@@ -35,6 +34,8 @@ const (
 // stopped between any two API calls, the next invocation can resume without
 // asking Shoko to repeat pages that were already committed here.
 type crawlState struct {
+	revision       string
+	hashes         map[state.Record][32]byte
 	Version        int                         `json:"version"`
 	Fingerprint    string                      `json:"fingerprint"`
 	Phase          phase                       `json:"phase"`
@@ -58,137 +59,169 @@ type crawlState struct {
 	UpdatedAt   time.Time             `json:"updated_at"`
 }
 
-// fileStamp identifies one written version of a state file.
-type fileStamp struct {
-	modified int64
-	size     int64
+// Checkpoints are self-contained and used only while a full crawl is pending.
+func loadState(store *state.Store) (*crawlState, error) {
+	data, err := store.Crawl()
+	if err != nil || data == nil {
+		return nil, err
+	}
+	var c crawlState
+	if err := json.Unmarshal(data, &c); err != nil {
+		return nil, fmt.Errorf("reconcile: decode checkpoint: %w", err)
+	}
+	if c.Version != stateVersion {
+		return nil, errStaleState
+	}
+	if c.FolderIndex < 0 || c.FolderIndex > len(c.FolderIDs) || c.ManagedFolders == nil || c.NextFilePage == nil ||
+		c.SeriesDone == nil || c.Series == nil || c.GroupDone == nil || c.Groups == nil || c.GroupSeries == nil ||
+		c.EpisodeDone == nil || c.Episodes == nil {
+		return nil, errors.New("reconcile: incomplete crawl checkpoint")
+	}
+	return &c, nil
 }
 
-func stampOf(info os.FileInfo) fileStamp {
-	return fileStamp{modified: info.ModTime().UnixNano(), size: info.Size()}
-}
-
-// stampFile returns the stamp of the file at path, and false if there is none.
-func stampFile(path string) (fileStamp, bool) {
-	info, err := os.Lstat(path)
+func saveState(store *state.Store, c *crawlState) error {
+	c.Version = stateVersion
+	c.UpdatedAt = time.Now().UTC()
+	data, err := json.Marshal(c)
 	if err != nil {
-		return fileStamp{}, false
-	}
-	return stampOf(info), true
-}
-
-func loadState(path string) (*crawlState, error) {
-	state, _, err := loadStampedState(path)
-	return state, err
-}
-
-// loadStampedState is loadState with the file's stamp from before it was read.
-func loadStampedState(path string) (*crawlState, fileStamp, error) {
-	info, err := os.Lstat(path)
-	if os.IsNotExist(err) {
-		return nil, fileStamp{}, nil
-	}
-	if err != nil {
-		return nil, fileStamp{}, fmt.Errorf("reconcile: inspect crawl state: %w", err)
-	}
-	state, err := readState(path, info)
-	return state, stampOf(info), err
-}
-
-func readState(path string, info os.FileInfo) (*crawlState, error) {
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return nil, errors.New("reconcile: crawl state is not a regular file")
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("reconcile: open crawl state: %w", err)
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, maxStateBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("reconcile: read crawl state: %w", err)
+		return err
 	}
 	if len(data) > maxStateBytes {
-		return nil, errors.New("reconcile: crawl state exceeds 256 MiB")
+		return errors.New("reconcile: checkpoint exceeds 256 MiB")
 	}
-	var state crawlState
-	if err := json.Unmarshal(bytes.TrimSpace(data), &state); err != nil {
-		return nil, fmt.Errorf("reconcile: decode crawl state: %w", err)
-	}
-	if state.Version != stateVersion {
-		return nil, fmt.Errorf("%w: version %d", errStaleState, state.Version)
-	}
-	if state.ManagedFolders == nil {
-		state.ManagedFolders = make(map[int]shoko.ManagedFolder)
-	}
-	if state.NextFilePage == nil {
-		state.NextFilePage = make(map[int]int)
-	}
-	if state.SeriesDone == nil {
-		state.SeriesDone = make(map[int]bool)
-	}
-	if state.Series == nil {
-		state.Series = make(map[int]shoko.Series)
-	}
-	if state.GroupDone == nil {
-		state.GroupDone = make(map[int]bool)
-	}
-	if state.Groups == nil {
-		state.Groups = make(map[int]shoko.Group)
-	}
-	if state.GroupSeries == nil {
-		state.GroupSeries = make(map[int][]int)
-	}
-	if state.EpisodeDone == nil {
-		state.EpisodeDone = make(map[int]bool)
-	}
-	if state.Episodes == nil {
-		state.Episodes = make(map[int]shoko.Episode)
-	}
-	return &state, nil
+	return store.SaveCrawl(data)
 }
 
-func saveState(path string, state *crawlState) error {
-	if state == nil {
-		return errors.New("reconcile: crawl state is nil")
+// Committed snapshots use one record per entity. A live edit only writes
+// records whose contents changed. File order is independent of the row keys.
+type snapshotHeader struct {
+	Version     int
+	Fingerprint string
+	CommittedAt time.Time
+	Folders     map[int]shoko.ManagedFolder
+	FileOrder   []int
+}
+
+func (c *crawlState) snapshotCommit(full bool) (func(*state.Tx) error, error) {
+	hashes := make(map[state.Record][32]byte)
+	changed := make(map[state.Record][]byte)
+	var encodeErr error
+	add := func(kind string, id int, value any) {
+		if encodeErr != nil {
+			return
+		}
+		data, err := json.Marshal(value)
+		if err != nil {
+			encodeErr = err
+			return
+		}
+		k := state.Record{Kind: kind, ID: id}
+		hash := sha256.Sum256(data)
+		if full || hash != c.hashes[k] {
+			changed[k] = data
+		}
+		hashes[k] = hash
 	}
-	state.Version = stateVersion
-	state.UpdatedAt = time.Now().UTC()
-	data, err := json.Marshal(state)
-	if err != nil {
-		return fmt.Errorf("reconcile: encode crawl state: %w", err)
+	header := snapshotHeader{Version: stateVersion, Fingerprint: c.Fingerprint, Folders: c.ManagedFolders}
+	for i, file := range c.Files {
+		key := file.ID
+		// Two managed folders can list the same file. Keep both occurrences.
+		if _, exists := hashes[state.Record{Kind: "file", ID: key}]; exists || key < 1 {
+			key = -i - 1
+		}
+		header.FileOrder = append(header.FileOrder, key)
+		add("file", key, file)
 	}
-	directory := filepath.Dir(path)
-	tmpFile, err := os.CreateTemp(directory, ".shokoanime-crawl-state-*")
-	if err != nil {
-		return fmt.Errorf("reconcile: create crawl state temp file: %w", err)
+	for id, item := range c.Series {
+		add("series", id, item)
 	}
-	tmp := tmpFile.Name()
-	defer os.Remove(tmp)
-	if err := tmpFile.Chmod(0o600); err != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("reconcile: protect crawl state: %w", err)
+	for id, item := range c.Groups {
+		add("group", id, item)
 	}
-	if _, err := tmpFile.Write(append(data, '\n')); err != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("reconcile: write crawl state: %w", err)
+	for id, item := range c.GroupSeries {
+		add("members", id, item)
 	}
-	if err := tmpFile.Sync(); err != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("reconcile: sync crawl state: %w", err)
+	for id, item := range c.Episodes {
+		add("episode", id, item)
 	}
-	if err := tmpFile.Close(); err != nil {
-		return fmt.Errorf("reconcile: close crawl state: %w", err)
+	if encodeErr != nil {
+		return nil, encodeErr
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("reconcile: install crawl state: %w", err)
+	var removed []state.Record
+	for k := range c.hashes {
+		if _, ok := hashes[k]; !ok {
+			removed = append(removed, k)
+		}
 	}
+	return func(tx *state.Tx) error {
+		header.CommittedAt = time.Now().UTC()
+		data, err := json.Marshal(header)
+		if err != nil {
+			return err
+		}
+		changed[state.Record{Kind: "header"}] = data
+		c.UpdatedAt, c.revision, c.hashes = header.CommittedAt, uuid.NewString(), hashes
+		return tx.SaveSnapshot(c.revision, full, changed, removed)
+	}, nil
+}
+
+func decodeRecord[T any](dest map[int]T, id int, data []byte) error {
+	var item T
+	if err := json.Unmarshal(data, &item); err != nil {
+		return err
+	}
+	dest[id] = item
 	return nil
 }
 
-func clearState(path string) error {
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("reconcile: remove completed crawl state: %w", err)
+func (e *Engine) loadSnapshot() (*crawlState, error) {
+	c := e.newState()
+	c.hashes = make(map[state.Record][32]byte)
+	files := make(map[int]shoko.File)
+	var header snapshotHeader
+	revision, err := e.reconciler.Store().ReadSnapshot(func(k state.Record, data []byte) error {
+		if k.Kind == "header" {
+			return json.Unmarshal(data, &header)
+		}
+		c.hashes[k] = sha256.Sum256(data)
+		switch k.Kind {
+		case "file":
+			return decodeRecord(files, k.ID, data)
+		case "series":
+			return decodeRecord(c.Series, k.ID, data)
+		case "group":
+			return decodeRecord(c.Groups, k.ID, data)
+		case "members":
+			return decodeRecord(c.GroupSeries, k.ID, data)
+		case "episode":
+			return decodeRecord(c.Episodes, k.ID, data)
+		default:
+			return fmt.Errorf("reconcile: unknown snapshot record %q", k.Kind)
+		}
+	})
+	if err != nil {
+		return nil, fmt.Errorf("reconcile: read snapshot: %w", err)
 	}
-	return nil
+	if revision == "" || header.Version != stateVersion || header.Fingerprint != e.fingerprint {
+		return nil, ErrNoSnapshot
+	}
+	c.revision, c.UpdatedAt, c.ManagedFolders, c.Phase = revision, header.CommittedAt, header.Folders, phaseReady
+	for _, id := range header.FileOrder {
+		file, ok := files[id]
+		if !ok {
+			return nil, fmt.Errorf("reconcile: missing file record %d", id)
+		}
+		c.Files = append(c.Files, file)
+	}
+	for id := range c.Series {
+		c.SeriesDone[id] = true
+	}
+	for id := range c.Groups {
+		c.GroupDone[id] = true
+	}
+	for id := range c.Episodes {
+		c.EpisodeDone[id] = true
+	}
+	return c, nil
 }

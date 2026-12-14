@@ -3,7 +3,7 @@ package topology
 import (
 	"strings"
 
-	"github.com/crowquillx/silo-shoko-plugin/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
 )
 
 // GroupLayout follows the Shoko group: the group is the show, and each of its

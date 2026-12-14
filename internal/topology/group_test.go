@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/crowquillx/silo-shoko-plugin/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
 )
 
 func member(id int, kind string) shoko.Series {

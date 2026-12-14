@@ -4,7 +4,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/crowquillx/silo-shoko-plugin/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
 )
 
 // season is a series by its Shoko name, with its AniDB main title and air date

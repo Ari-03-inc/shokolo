@@ -1,4 +1,4 @@
-name: CI
+name: Shokolo CI
 
 on:
   push:
@@ -29,7 +29,7 @@ jobs:
         run: |
           go run . manifest > /tmp/manifest.json
           jq -e --arg version "$(jq -r '.version' manifest.json)" \
-            '.pluginId == "silo.shokoanime" and .version == $version' /tmp/manifest.json
+            '.pluginId == "shokolo.shoko" and .version == $version' /tmp/manifest.json
         env:
           CGO_ENABLED: "0"
       - name: Build release binaries
@@ -38,7 +38,7 @@ jobs:
         run: |
           sha256sum dist/plugin-* > dist/checksums.txt
           ./scripts/generate-repository-index.sh "$(jq -r '.version' manifest.json)" dist dist/repository.json
-          jq -e '.plugins[0].manifest.plugin_id == "silo.shokoanime"' dist/repository.json
+          jq -e '.plugins[0].manifest.plugin_id == "shokolo.shoko"' dist/repository.json
       - uses: actions/upload-artifact@v4
         with:
           name: plugin-build-${{ github.sha }}
