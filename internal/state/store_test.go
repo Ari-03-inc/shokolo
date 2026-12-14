@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,15 +24,63 @@ func openTestStore(t *testing.T, dir string) *Store {
 }
 
 func TestDefaultDir(t *testing.T) {
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	t.Setenv("HOME", t.TempDir())
-	cache, err := os.UserCacheDir()
+	xdg := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", xdg)
+	t.Setenv("HOME", home)
+	a, err := DefaultDir("/library")
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := DefaultDir("/library")
-	if a != DefaultDir("/library/movie/..") || a == DefaultDir("/other") || filepath.Dir(a) != filepath.Join(cache, "shokolo") {
-		t.Fatal(a)
+	b, err := DefaultDir("/library/movie/..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := DefaultDir("/other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a != b || a == c || filepath.Dir(a) != filepath.Join(xdg, "shokolo") {
+		t.Fatalf("unexpected default dirs: a=%q b=%q c=%q", a, b, c)
+	}
+
+	t.Setenv("XDG_STATE_HOME", "")
+	fallback, err := DefaultDir("/library")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Dir(fallback) != filepath.Join(home, ".local", "state", "shokolo") {
+		t.Fatalf("unexpected HOME fallback: %q", fallback)
+	}
+
+	t.Setenv("HOME", "")
+	if _, err := DefaultDir("/library"); err == nil {
+		t.Fatal("expected error when no persistent state directory is configured")
+	}
+}
+
+func TestConcurrentFreshOpen(t *testing.T) {
+	for round := 0; round < 100; round++ {
+		dir := filepath.Join(t.TempDir(), "fresh")
+		var wg sync.WaitGroup
+		errs := make(chan error, 2)
+		for i := 0; i < 2; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				s, err := Open(dir, "/library")
+				if err != nil {
+					errs <- err
+					return
+				}
+				_ = s.Close()
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("round %d concurrent open failed: %v", round, err)
+		}
 	}
 }
 

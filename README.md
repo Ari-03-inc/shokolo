@@ -26,7 +26,7 @@ Shokolo supports Linux amd64, Linux arm64 and macOS arm64, and Shoko Server 5.x 
 
 Use a fresh VFS output root for Shokolo, separate from any existing Crowquillx library. Shokolo has its own plugin ID (`shokolo.shoko`), image scheme (`shokolo://image/`), and provider IDs. It reads the original filename markers and leaves the original plugin’s state alone. Theme sync can still write files to the source folders. Review [theme songs](#theme-songs) before sharing media mounts.
 
-Set **Local state directory** (`state_dir`) to a persistent, writable absolute path on a local filesystem outside the VFS and media folders. Use one directory per VFS root, shared by the plugin and any bootstrap runs. By default Shokolo uses `shokolo/<root-hash>` in the service user’s cache directory, falling back to temporary storage when no cache directory is available. In containers, mount a persistent local volume here.
+Set **Local state directory** (`state_dir`) to a persistent, writable absolute path on a local filesystem outside the VFS and media folders. Use one directory per VFS root, shared by the plugin and any bootstrap runs. By default Shokolo uses `$XDG_STATE_HOME/shokolo/<root-hash>` (or `$HOME/.local/state/shokolo/<root-hash>`, and `UserConfigDir/shokolo/state/<root-hash>` on macOS/Windows) and refuses to fall back to temporary storage. In containers, mount a persistent local volume here.
 
 The directory holds `state.db` (SQLite in WAL mode), a reconcile lock and the optional `animap.json` cache. The database tracks owned symlinks, crawl progress, committed Shoko data, Autoscan changes, theme sync, live status and animap metadata. Keep this directory when upgrading. Deleting it loses link ownership and pending work.
 

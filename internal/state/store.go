@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
@@ -21,13 +22,22 @@ import (
 //go:embed schema.sql
 var schema string
 
-func DefaultDir(root string) string {
-	base, err := os.UserCacheDir()
-	if err != nil || !filepath.IsAbs(base) {
-		base = os.TempDir()
-	}
+func DefaultDir(root string) (string, error) {
 	digest := sha256.Sum256([]byte(filepath.Clean(root)))
-	return filepath.Join(base, "shokolo", hex.EncodeToString(digest[:16]))
+	hash := hex.EncodeToString(digest[:16])
+
+	if xdg := os.Getenv("XDG_STATE_HOME"); xdg != "" && filepath.IsAbs(xdg) {
+		return filepath.Join(xdg, "shokolo", hash), nil
+	}
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		if cfg, err := os.UserConfigDir(); err == nil && filepath.IsAbs(cfg) {
+			return filepath.Join(cfg, "shokolo", "state", hash), nil
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
+		return filepath.Join(home, ".local", "state", "shokolo", hash), nil
+	}
+	return "", errors.New("state: cannot determine persistent default state_dir; configure state_dir explicitly or set XDG_STATE_HOME/HOME")
 }
 
 type Store struct {
@@ -42,7 +52,11 @@ func (s *Store) Close() error { return s.db.Close() }
 // accidentally apply another library's ownership records.
 func Open(dir, root string) (*Store, error) {
 	if dir == "" {
-		dir = DefaultDir(root)
+		var err error
+		dir, err = DefaultDir(root)
+		if err != nil {
+			return nil, err
+		}
 	}
 	dir = filepath.Clean(dir)
 	if !filepath.IsAbs(dir) || dir == "/" {
@@ -78,6 +92,12 @@ func Open(dir, root string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(4)
 	s := &Store{db: db, dir: dir}
+	unlock, err := lockInit(dir)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	defer unlock()
 	if err := s.init(filepath.Clean(root)); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("state: initialize %s: %w", path, err)

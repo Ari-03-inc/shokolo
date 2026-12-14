@@ -322,7 +322,7 @@
           {
             "key": "state_dir",
             "label": "Local state directory",
-            "description": "Optional absolute path on local storage outside the VFS and media folders. Defaults to a separate directory per VFS root in the user cache.",
+            "description": "Optional absolute path on local persistent storage outside the VFS and media folders. Defaults to a separate directory per VFS root under XDG_STATE_HOME or ~/.local/state/shokolo.",
             "control": "ADMIN_FORM_CONTROL_TEXT",
             "placeholder": "/var/lib/shokolo"
           },

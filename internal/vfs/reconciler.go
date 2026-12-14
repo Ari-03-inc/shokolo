@@ -104,7 +104,11 @@ func NewReconciler(cfg Config) (*Reconciler, error) {
 	}
 	dir := cfg.StateDir
 	if dir == "" {
-		dir = state.DefaultDir(root)
+		var err error
+		dir, err = state.DefaultDir(root)
+		if err != nil {
+			return nil, err
+		}
 	}
 	dir = filepath.Clean(dir)
 	resolvedDir, err := resolveExistingParents(dir)
