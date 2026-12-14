@@ -9,11 +9,21 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Ari-03-inc/shokolo/internal/config"
 	"github.com/Ari-03-inc/shokolo/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/topology"
 	"github.com/Ari-03-inc/shokolo/internal/vfs"
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"google.golang.org/protobuf/types/known/structpb"
 )
+
+func groupSeasons(group shoko.Group, members []shoko.Series, episodes map[int][]shoko.Episode, poster string, short bool) *pluginv1.GetSeasonsResponse {
+	layout, err := topology.CompileLayout("group:5", members, episodes, nil, nil)
+	if err != nil {
+		panic(err)
+	}
+	return seasonRecords(group, layout, poster, config.Connection{ShortSeasonTitles: short})
+}
 
 func TestFranchiseSkipsMovieInSeasonAndEpisodeMetadata(t *testing.T) {
 	const (
@@ -22,6 +32,8 @@ func TestFranchiseSkipsMovieInSeasonAndEpisodeMetadata(t *testing.T) {
 	)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/api/v3/Init/Version":
+			fmt.Fprint(w, `{"Server":{"Version":"5.2"}}`)
 		case "/api/plugin/season-posters/show-posters":
 			http.NotFound(w, r) // Season Posters is not installed.
 		case "/api/v3/Group/5":
@@ -186,6 +198,8 @@ func TestSeasonArtworkGallery(t *testing.T) {
 	image := func(uid string) string { return fmt.Sprintf(`{"uid":%q,"available":true}`, uid) }
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/api/v3/Init/Version":
+			fmt.Fprint(w, `{"Server":{"Version":"5.2"}}`)
 		case "/api/plugin/season-posters/show-posters":
 			http.NotFound(w, r) // Season Posters is not installed.
 		case "/api/v3/Group/5":
@@ -309,6 +323,8 @@ func TestSeasonsCarryTheirOwnBackdrop(t *testing.T) {
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/api/v3/Init/Version":
+			fmt.Fprint(w, `{"Server":{"Version":"5.2"}}`)
 		case "/api/v3/Series/7":
 			fmt.Fprintf(w, `{"ids":{"id":7},"name":"Lone","images":{"backdrops":[{"uid":%q,"available":true}]}}`, firstBackdrop)
 		case "/api/v3/Series/7/Episode":
@@ -357,6 +373,8 @@ func TestGroupSeasonsUseTheSeasonPostersSpecialsPoster(t *testing.T) {
 func TestMovieIDsAndRestrictedFallback(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/api/v3/Init/Version":
+			fmt.Fprint(w, `{"Server":{"Version":"5.2"}}`)
 		case "/api/v3/Series/7":
 			fmt.Fprint(w, `{"IDs":{"ID":7,"TvDB":[10],"IMDB":["tt1234567"],"TMDB":{"Movie":[11,12],"Show":[13]}},"Name":"Film","AniDB":{"Type":"Movie","AirDate":"2018-01-02","Restricted":true}}`)
 		case "/api/v3/Series/7/TMDB/Movie":

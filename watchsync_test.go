@@ -593,7 +593,7 @@ func TestListRemoteStateIsOffByDefault(t *testing.T) {
 func TestListRemoteStateListsWatchedEpisodes(t *testing.T) {
 	backends, server := newFakeBackends(t)
 	backends.watched["1"] = `{"total":4,"list":[
-		{"IDs":{"ID":42,"ParentSeries":7,"AniDB":900,"TvDB":[5001],"TMDB":{"Episode":[7001,7002]},"IMDB":[]},"Name":"Episode 3","Watched":"2026-11-01T20:15:00Z","WatchCount":2},
+		{"IDs":{"ID":42,"ParentSeries":7,"AniDB":900,"TvDB":[5001,5002],"TMDB":{"Episode":[7001,7002]},"IMDB":["tt42","tt43"]},"Name":"Episode 3","Watched":"2026-11-01T20:15:00Z","WatchCount":2},
 		{"IDs":{"ID":43,"ParentSeries":7,"AniDB":901,"TvDB":[],"TMDB":{"Episode":[]}},"Name":"Unlinked","Watched":"2026-11-02T20:15:00Z","WatchCount":1}
 	]}`
 	backends.watched["2"] = `{"total":4,"list":[
@@ -629,9 +629,8 @@ func TestListRemoteStateListsWatchedEpisodes(t *testing.T) {
 	if item.GetProviderItemKey() != "episode:42" {
 		t.Fatalf("provider item key = %q", item.GetProviderItemKey())
 	}
-	// The same IDs episodeIDs gives the Silo episode, so Silo's matcher finds
-	// it, and no season or episode number for it to misread.
-	if want := map[string]string{"tvdb": "5001", "tmdb": "7001"}; !reflect.DeepEqual(item.GetMedia().GetExternalIds(), want) {
+	// Watch sync uses the first linked episode for each provider.
+	if want := map[string]string{"tvdb": "5001", "tmdb": "7001", "imdb": "tt42"}; !reflect.DeepEqual(item.GetMedia().GetExternalIds(), want) {
 		t.Fatalf("external IDs = %v, want %v", item.GetMedia().GetExternalIds(), want)
 	}
 	if item.GetMedia().GetMediaType() != pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE ||

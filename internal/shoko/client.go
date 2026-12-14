@@ -76,6 +76,9 @@ type Client struct {
 	apiKey      string
 	concurrency int
 
+	versionMu sync.Mutex
+	version   *VersionSet
+
 	folderMu    sync.RWMutex
 	folderRoute string
 }
@@ -271,8 +274,56 @@ func (c *Client) WatchedEpisodesPage(ctx context.Context, page, size int) ([]Epi
 }
 
 func (c *Client) Version(ctx context.Context) (VersionSet, error) {
+	c.versionMu.Lock()
+	defer c.versionMu.Unlock()
+	if c.version != nil {
+		return *c.version, nil
+	}
 	var result VersionSet
-	err := c.get(ctx, "/Init/Version", nil, &result)
+	if err := c.get(ctx, "/Init/Version", nil, &result); err != nil {
+		return VersionSet{}, err
+	}
+	if result.Server.major() < 1 {
+		return VersionSet{}, fmt.Errorf("shoko: invalid server version %q", result.Server.Version)
+	}
+	c.version = &result
+	return result, nil
+}
+
+func (v Version) major() int {
+	major, _, _ := strings.Cut(strings.TrimPrefix(v.Version, "v"), ".")
+	n, err := strconv.Atoi(major)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+// SupportsOrderings only selects AniDB fallback after a successful version probe.
+func (c *Client) SupportsOrderings(ctx context.Context) (bool, error) {
+	v, err := c.Version(ctx)
+	return v.Server.major() >= 6, err
+}
+
+func (c *Client) SeriesPreferredOrdering(ctx context.Context, seriesID int) (SeriesOrdering, error) {
+	if seriesID < 1 {
+		return SeriesOrdering{}, errors.New("shoko: series ID must be positive")
+	}
+	var result SeriesOrdering
+	err := c.get(ctx, "/Series/"+strconv.Itoa(seriesID)+"/Ordering/preferred", nil, &result)
+	if IsNotFound(err) || IsHidden(err) || IsRouteMissing(err) {
+		return SeriesOrdering{}, nil
+	}
+	return result, err
+}
+
+// SeriesTags includes custom tags. The genre-only filter would hide them.
+func (c *Client) SeriesTags(ctx context.Context, seriesID int) ([]Tag, error) {
+	var result []Tag
+	err := c.get(ctx, "/Series/"+strconv.Itoa(seriesID)+"/Tags", url.Values{"filter": {"0"}, "excludeDescriptions": {"true"}}, &result)
+	if IsNotFound(err) || IsHidden(err) {
+		return nil, nil
+	}
 	return result, err
 }
 
@@ -445,44 +496,41 @@ func (c *Client) Episode(ctx context.Context, episodeID int) (Episode, error) {
 		return Episode{}, errors.New("shoko: episode ID must be positive")
 	}
 	var result Episode
-	err := c.get(ctx, "/Episode/"+strconv.Itoa(episodeID), url.Values{"includeDataFrom": {"AniDB"}}, &result)
+	err := c.get(ctx, "/Episode/"+strconv.Itoa(episodeID), url.Values{"includeDataFrom": {"AniDB", "TMDB"}}, &result)
 	return result, err
 }
 
 func (c *Client) Episodes(ctx context.Context, seriesID int) ([]Episode, error) {
-	if seriesID < 1 {
-		return nil, errors.New("shoko: series ID must be positive")
-	}
+	return c.listEpisodes(ctx, seriesID, "AniDB")
+}
+
+// MetadataEpisodes requests TMDB titles and ratings in addition to AniDB.
+func (c *Client) MetadataEpisodes(ctx context.Context, seriesID int) ([]Episode, error) {
+	return c.listEpisodes(ctx, seriesID, "AniDB", "TMDB")
+}
+
+func (c *Client) listEpisodes(ctx context.Context, seriesID int, sources ...string) ([]Episode, error) {
 	var episodes []Episode
 	for page := 1; ; page++ {
-		pageEpisodes, total, err := c.EpisodesPage(ctx, seriesID, page)
+		batch, total, err := c.episodesPage(ctx, seriesID, page, sources...)
 		if err != nil {
 			return nil, err
 		}
-		episodes = append(episodes, pageEpisodes...)
-		if len(pageEpisodes) == 0 || (total > 0 && len(episodes) >= total) || len(pageEpisodes) < pageSize {
+		episodes = append(episodes, batch...)
+		if len(batch) == 0 || (total > 0 && len(episodes) >= total) || (total <= 0 && len(batch) < pageSize) {
 			return episodes, nil
 		}
 	}
 }
 
-// MetadataEpisodes lists a series' episodes with their TMDB data, which holds
-// the TMDB rating. The crawl does not need it and uses Episodes.
-func (c *Client) MetadataEpisodes(ctx context.Context, seriesID int) ([]Episode, error) {
-	if seriesID < 1 {
-		return nil, errors.New("shoko: series ID must be positive")
+// The inline TMDB payload normally contains only the preferred text.
+func (c *Client) EpisodeTranslations(ctx context.Context, id int) ([]TMDBEpisode, error) {
+	var data []TMDBEpisode
+	err := c.get(ctx, "/Episode/"+strconv.Itoa(id)+"/TMDB/Episode", url.Values{"include": {"Titles", "Overviews"}}, &data)
+	if IsNotFound(err) || IsRouteMissing(err) {
+		return nil, nil
 	}
-	var episodes []Episode
-	for page := 1; ; page++ {
-		pageEpisodes, total, err := c.episodesPage(ctx, seriesID, page, "AniDB,TMDB")
-		if err != nil {
-			return nil, err
-		}
-		episodes = append(episodes, pageEpisodes...)
-		if len(pageEpisodes) == 0 || (total > 0 && len(episodes) >= total) || len(pageEpisodes) < pageSize {
-			return episodes, nil
-		}
-	}
+	return data, err
 }
 
 // TMDBEpisode returns the TMDB episode with the given TMDB episode ID, numbered
@@ -534,12 +582,12 @@ func (c *Client) SeriesCast(ctx context.Context, seriesID int) ([]Role, error) {
 
 // SeriesTMDBShows returns the TMDB shows linked to a series, with their
 // content ratings.
-func (c *Client) SeriesTMDBShows(ctx context.Context, seriesID int) ([]TMDBShow, error) {
+func (c *Client) SeriesTMDBShows(ctx context.Context, seriesID int, extra ...string) ([]TMDBShow, error) {
 	if seriesID < 1 {
 		return nil, errors.New("shoko: series ID must be positive")
 	}
 	var result []TMDBShow
-	err := c.get(ctx, "/Series/"+strconv.Itoa(seriesID)+"/TMDB/Show", url.Values{"include": {"ContentRatings"}}, &result)
+	err := c.get(ctx, "/Series/"+strconv.Itoa(seriesID)+"/TMDB/Show", url.Values{"include": append([]string{"ContentRatings"}, extra...)}, &result)
 	return result, err
 }
 
@@ -548,7 +596,7 @@ func (c *Client) EpisodesPage(ctx context.Context, seriesID, page int) ([]Episod
 	return c.episodesPage(ctx, seriesID, page, "AniDB")
 }
 
-func (c *Client) episodesPage(ctx context.Context, seriesID, page int, dataSources string) ([]Episode, int, error) {
+func (c *Client) episodesPage(ctx context.Context, seriesID, page int, dataSources ...string) ([]Episode, int, error) {
 	if seriesID < 1 {
 		return nil, 0, errors.New("shoko: series ID must be positive")
 	}
@@ -556,9 +604,11 @@ func (c *Client) episodesPage(ctx context.Context, seriesID, page int, dataSourc
 		return nil, 0, errors.New("shoko: series page must be positive")
 	}
 	query := url.Values{
-		"page":            {strconv.Itoa(page)},
-		"pageSize":        {strconv.Itoa(pageSize)},
-		"includeDataFrom": {dataSources},
+		"page":     {strconv.Itoa(page)},
+		"pageSize": {strconv.Itoa(pageSize)},
+	}
+	for _, src := range dataSources {
+		query.Add("includeDataFrom", src)
 	}
 	var raw json.RawMessage
 	if err := c.get(ctx, "/Series/"+strconv.Itoa(seriesID)+"/Episode", query, &raw); err != nil {
@@ -614,7 +664,32 @@ func (c *Client) Snapshot(ctx context.Context, folderIDs []int) (Snapshot, error
 	result.GroupSeries = groupSeries
 	result.Series = series
 	result.Episodes = episodes
-	return result, nil
+	orders, err := c.SupportsOrderings(ctx)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if orders {
+		result.SeriesOrderings = make(map[int]SeriesOrdering)
+		var mu sync.Mutex
+		ids := make([]int, 0, len(series))
+		for id, s := range series {
+			if s.AniDB == nil || !strings.EqualFold(s.AniDB.Type, "Movie") {
+				ids = append(ids, id)
+			}
+		}
+		if err := c.parallel(ctx, ids, func(id int) error {
+			order, err := c.SeriesPreferredOrdering(ctx, id)
+			if len(order.Groups) > 0 {
+				mu.Lock()
+				result.SeriesOrderings[id] = order
+				mu.Unlock()
+			}
+			return err
+		}); err != nil {
+			return Snapshot{}, err
+		}
+	}
+	return result, ctx.Err()
 }
 
 // FetchGraph resolves the series/episode graph referenced by files. Requests
@@ -873,12 +948,12 @@ func (c *Client) Image(ctx context.Context, imageID string) ([]byte, string, err
 }
 
 // SeriesTMDBMovies returns no links on servers without this optional route.
-func (c *Client) SeriesTMDBMovies(ctx context.Context, seriesID int) ([]TMDBMovie, error) {
+func (c *Client) SeriesTMDBMovies(ctx context.Context, seriesID int, extra ...string) ([]TMDBMovie, error) {
 	if seriesID < 1 {
 		return nil, errors.New("shoko: series ID must be positive")
 	}
 	var movies []TMDBMovie
-	err := c.get(ctx, "/Series/"+strconv.Itoa(seriesID)+"/TMDB/Movie", url.Values{"include": {"ContentRatings"}}, &movies)
+	err := c.get(ctx, "/Series/"+strconv.Itoa(seriesID)+"/TMDB/Movie", url.Values{"include": append([]string{"ContentRatings"}, extra...)}, &movies)
 	if IsNotFound(err) || IsRouteMissing(err) {
 		return nil, nil
 	}

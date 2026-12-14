@@ -44,7 +44,12 @@ type Connection struct {
 	IntroDBAPIKey string
 	// ShortSeasonTitles names a show's seasons without the part of their
 	// title that repeats the show's.
-	ShortSeasonTitles bool
+	ShortSeasonTitles      bool
+	EmitExternalEpisodeIDs bool
+	TitleLanguage          string
+	OverviewLanguage       string
+	IncludeTags            string
+	ExcludeTags            string
 	// Animap looks a Shoko episode's markers up by where animap places its
 	// AniDB episode, keeping a daily copy of animap's mapping. It is on
 	// unless turned off.
@@ -109,16 +114,21 @@ func decodeRaw(raw map[string]any) (Connection, error) {
 			AccessKeyID:     stringValue(raw, "s3_access_key_id"),
 			SecretAccessKey: stringValue(raw, "s3_secret_access_key"),
 		},
-		APIKey:            stringValue(raw, "api_key"),
-		VFSRoot:           stringValue(raw, "vfs_root"),
-		StateDir:          stringValue(raw, "state_dir"),
-		ManagedFolderMap:  make(map[int]string),
-		LiveUpdates:       boolValue(raw, "live_updates", true),
-		SiloBaseURL:       strings.TrimRight(stringValue(raw, "silo_base_url"), "/"),
-		SiloAPIKey:        stringValue(raw, "silo_api_key"),
-		IntroDBAPIKey:     stringValue(raw, "introdb_api_key"),
-		ShortSeasonTitles: boolValue(raw, "short_season_titles", false),
-		Animap:            boolValue(raw, "animap", true),
+		APIKey:                 stringValue(raw, "api_key"),
+		VFSRoot:                stringValue(raw, "vfs_root"),
+		StateDir:               stringValue(raw, "state_dir"),
+		ManagedFolderMap:       make(map[int]string),
+		LiveUpdates:            boolValue(raw, "live_updates", true),
+		SiloBaseURL:            strings.TrimRight(stringValue(raw, "silo_base_url"), "/"),
+		SiloAPIKey:             stringValue(raw, "silo_api_key"),
+		IntroDBAPIKey:          stringValue(raw, "introdb_api_key"),
+		EmitExternalEpisodeIDs: boolValue(raw, "emit_external_episode_ids", true),
+		TitleLanguage:          stringValue(raw, "title_language"),
+		OverviewLanguage:       stringValue(raw, "overview_language"),
+		IncludeTags:            stringValue(raw, "include_tags"),
+		ExcludeTags:            stringValue(raw, "exclude_tags"),
+		ShortSeasonTitles:      boolValue(raw, "short_season_titles", false),
+		Animap:                 boolValue(raw, "animap", true),
 	}
 	if cfg.ImageMode == "" {
 		cfg.ImageMode = ImageDirect

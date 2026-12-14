@@ -1,82 +1,173 @@
 package topology
 
 import (
+	"cmp"
+	"fmt"
+	"maps"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/Ari-03-inc/shokolo/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/state"
 )
 
-// GroupLayout follows the Shoko group: the group is the show, and each of its
-// non-movie series is one season. Seasons are numbered in the
-// order Shoko lists the group's series, so no ordering is decided here. Regular
-// episodes go in their series' season and everything else in season zero.
+// A layout is the published numbering for one show. A series may own
+// several seasons, and gaps may belong to retired seasons.
 type GroupLayout struct {
 	OrderedMembers []shoko.Series
-	SeasonBySeries map[int]int
+	Seasons        []Season
+	Positions      map[EpisodeKey]Position
 }
 
-// NewGroupLayout takes members in the order Shoko returned them.
+type Season struct {
+	SeriesID, Number int
+	Name             string
+}
+
+// A file can bind an episode to a different series than its reported parent.
+type EpisodeKey struct{ SeriesID, EpisodeID int }
+
+type Position struct{ Season, Number int }
+
+// NewGroupLayout seeds an unpublished show in Shoko order.
 func NewGroupLayout(members []shoko.Series) GroupLayout {
-	layout := GroupLayout{
-		OrderedMembers: SeasonSeries(members),
-		SeasonBySeries: make(map[int]int, len(members)),
-	}
-	for index, series := range layout.OrderedMembers {
-		layout.SeasonBySeries[series.IDs.ID] = index + 1
-	}
-	return layout
+	l, _, _ := reserve(nil).compile("new", members, nil, nil, nil)
+	return l
 }
 
 func (l GroupLayout) SeasonNumber(seriesID int) int {
-	return l.SeasonBySeries[seriesID]
-}
-
-func (l GroupLayout) Position(series shoko.Series, episode shoko.Episode) (int, int) {
-	season := l.SeasonBySeries[series.IDs.ID]
-	if IsRegularEpisode(episode) {
-		return season, naturalNumber(episode)
-	}
-	return 0, specialNumber(max(season-1, 0), episode)
-}
-
-// EpisodeNumbers returns the coordinates of an episode of a series that belongs
-// to no group.
-func EpisodeNumbers(episode shoko.Episode) (int, int) {
-	if IsRegularEpisode(episode) {
-		return 1, naturalNumber(episode)
-	}
-	return 0, specialNumber(0, episode)
-}
-
-// Season-zero numbers must be unique within a show because Silo stores one
-// episode per season and number, yet AniDB restarts numbering for every series
-// and episode type. They are derived from the episode rather than counted, so a
-// number does not move when other files appear and the VFS and metadata always
-// agree. Silo reads at most five digits, which leaves 99 series per group.
-const (
-	seasonZeroMemberBlock = 1000
-	seasonZeroMaxMember   = 99
-	seasonZeroCredits     = 400
-	seasonZeroTrailers    = 600
-	seasonZeroParodies    = 800
-	seasonZeroOther       = 900
-)
-
-func specialNumber(memberIndex int, episode shoko.Episode) int {
-	offset := seasonZeroOther
-	if episode.AniDB != nil {
-		switch strings.ToLower(episode.AniDB.Type) {
-		case "special":
-			offset = 0
-		case "credits":
-			offset = seasonZeroCredits
-		case "trailer":
-			offset = seasonZeroTrailers
-		case "parody":
-			offset = seasonZeroParodies
+	for _, season := range l.Seasons {
+		if season.SeriesID == seriesID {
+			return season.Number
 		}
 	}
-	return min(memberIndex, seasonZeroMaxMember)*seasonZeroMemberBlock + offset + naturalNumber(episode)
+	return 0
+}
+
+func groupKey(group shoko.OrderingGroup) string {
+	return cmp.Or(group.ID, "season:"+strconv.Itoa(group.SeasonNumber))
+}
+
+func (r reservations) compile(scope string, members []shoko.Series, episodes map[int][]shoko.Episode, orders map[int]shoko.SeriesOrdering, local map[EpisodeKey]bool) (GroupLayout, []Diagnostic, error) {
+	layout := GroupLayout{OrderedMembers: SeasonSeries(members), Positions: make(map[EpisodeKey]Position)}
+	var diagnostics []Diagnostic
+	var extras []special
+	first := make(map[int]int)
+	for _, series := range layout.OrderedMembers {
+		id := series.IDs.ID
+		groups := slices.Clone(orders[id].Groups)
+		slices.SortStableFunc(groups, func(a, b shoko.OrderingGroup) int { return cmp.Compare(a.SeasonNumber, b.SeasonNumber) })
+		seasons := r.seasons(scope, id, groups)
+		for _, season := range seasons {
+			layout.Seasons = append(layout.Seasons, season)
+			if first[id] == 0 || season.Number < first[id] {
+				first[id] = season.Number
+			}
+		}
+		ordered := make(map[int]Position)
+		unresolved := 0
+		for _, group := range groups {
+			season := 0
+			if !group.IsSpecial {
+				season = seasons[groupKey(group)].Number
+			}
+			for _, ep := range group.Episodes {
+				if ep.ShokoEpisodeID == nil || *ep.ShokoEpisodeID <= 0 {
+					unresolved++
+					continue
+				}
+				eid := *ep.ShokoEpisodeID
+				if ep.EpisodeNumber <= 0 {
+					continue
+				}
+				// A canonical special wins regardless of the order of the groups.
+				if group.IsSpecial {
+					ordered[eid] = Position{Number: ep.EpisodeNumber}
+					continue
+				}
+				if prev, ok := ordered[eid]; ok && prev.Season == 0 {
+					continue
+				}
+				if ep.IsSpecial {
+					ordered[eid] = Position{Number: ep.EpisodeNumber}
+					continue
+				}
+				ordered[eid] = Position{season, ep.EpisodeNumber}
+			}
+		}
+		if unresolved > 0 {
+			diagnostics = append(diagnostics, Diagnostic{
+				Severity: "warning",
+				Message:  fmt.Sprintf("series %d: skipped %d preferred ordering entries with null ShokoEpisodeID", id, unresolved),
+			})
+		}
+		var fallback []fallbackEpisode
+		for _, ep := range episodes[id] {
+			eid := ep.IDs.ID
+			key := EpisodeKey{id, eid}
+			pos, ok := ordered[eid]
+			if !ok {
+				if len(groups) > 0 && local[key] {
+					diagnostics = append(diagnostics, Diagnostic{
+						Severity: "warning",
+						Message:  fmt.Sprintf("series %d episode %d missing from preferred ordering, using AniDB numbering", id, eid),
+					})
+				}
+				pos.Number = naturalNumber(ep)
+				if IsRegularEpisode(ep) {
+					fallback = append(fallback, fallbackEpisode{eid, pos.Number})
+					continue
+				}
+			}
+			if pos.Season > 0 {
+				layout.Positions[key] = pos
+				continue
+			}
+			rank := specialRank(ep)
+			if ok {
+				rank = 0
+			}
+			extras = append(extras, special{first[id], rank, pos.Number, key})
+		}
+		layout.placeFallback(id, first[id], ordered, fallback)
+	}
+	slices.SortFunc(layout.Seasons, func(a, b Season) int { return cmp.Compare(a.Number, b.Number) })
+	slices.SortFunc(layout.OrderedMembers, func(a, b shoko.Series) int { return cmp.Compare(first[a.IDs.ID], first[b.IDs.ID]) })
+	err := r.specials(scope, extras, layout.Positions)
+	return layout, diagnostics, err
+}
+
+type fallbackEpisode struct{ id, number int }
+
+// Omitted regular episodes belong to the series' first season. Reserve the
+// preferred coordinates there even when the ordered episode has no file.
+func (l GroupLayout) placeFallback(series, season int, ordered map[int]Position, fallback []fallbackEpisode) {
+	if len(fallback) == 0 {
+		return
+	}
+	pool := numbers{taken: make(map[int]bool), next: 1}
+	for _, pos := range ordered {
+		if pos.Season == season {
+			pool.taken[pos.Number] = true
+		}
+	}
+	slices.SortFunc(fallback, func(a, b fallbackEpisode) int {
+		return cmp.Or(cmp.Compare(a.number, b.number), cmp.Compare(a.id, b.id))
+	})
+	for _, ep := range fallback {
+		key := EpisodeKey{series, ep.id}
+		if _, placed := l.Positions[key]; placed {
+			continue
+		}
+		l.Positions[key] = Position{season, pool.take(ep.number)}
+	}
+}
+
+// CompileLayout serves metadata before a show has a committed snapshot.
+func CompileLayout(scope string, members []shoko.Series, episodes map[int][]shoko.Episode, orders map[int]shoko.SeriesOrdering, prior SlotLedger) (GroupLayout, error) {
+	layout, _, err := reserve(prior).compile(scope, members, episodes, orders, nil)
+	return layout, err
 }
 
 func naturalNumber(episode shoko.Episode) int {
@@ -88,26 +179,88 @@ func naturalNumber(episode shoko.Episode) int {
 
 // IsRegularEpisode distinguishes main episodes and film parts from extras.
 func IsRegularEpisode(episode shoko.Episode) bool {
-	if episode.AniDB == nil {
-		return false
-	}
-	switch strings.ToLower(episode.AniDB.Type) {
-	case "episode", "normal", "regular":
-		return true
+	if episode.AniDB != nil {
+		switch strings.ToLower(episode.AniDB.Type) {
+		case "episode", "normal", "regular":
+			return true
+		}
 	}
 	return false
 }
 
-func newSnapshotGroupLayouts(snapshot shoko.Snapshot) map[int]GroupLayout {
-	layouts := make(map[int]GroupLayout, len(snapshot.GroupSeries))
-	for groupID, memberIDs := range snapshot.GroupSeries {
-		members := make([]shoko.Series, 0, len(memberIDs))
-		for _, seriesID := range memberIDs {
-			if series, ok := snapshot.Series[seriesID]; ok {
-				members = append(members, series)
+func (plan *planBuilder) buildGroupLayouts(snapshot shoko.Snapshot, policy Policy) error {
+	r := reserve(policy.PriorSlots)
+	plan.Slots = r.slots
+	plan.Layouts = make(map[string]GroupLayout)
+	episodes := make(map[int][]shoko.Episode)
+	// Keep each distinct file binding, even when two series cite the same episode.
+	local := make(map[EpisodeKey]bool)
+	for _, e := range plan.Entries {
+		key := EpisodeKey{e.ShokoSeriesID, e.ShokoEpisodeID}
+		if e.Kind != KindEpisode || local[key] {
+			continue
+		}
+		if ep, ok := snapshot.Episodes[key.EpisodeID]; ok {
+			local[key] = true
+			ep.IDs.ID = key.EpisodeID
+			episodes[key.SeriesID] = append(episodes[key.SeriesID], ep)
+		}
+	}
+	for id, ep := range snapshot.Episodes {
+		sid := ep.IDs.ParentSeries
+		if sid > 0 && !local[EpisodeKey{sid, id}] {
+			ep.IDs.ID = id
+			episodes[sid] = append(episodes[sid], ep)
+		}
+	}
+	shows := make(map[string][]shoko.Series)
+	for _, gid := range slices.Sorted(maps.Keys(snapshot.GroupSeries)) {
+		scope := ShowScope(gid, 0)
+		for _, id := range snapshot.GroupSeries[gid] {
+			if series, ok := snapshot.Series[id]; ok && plan.seriesGroups[id] == gid && !plan.filtered[id] && !IsMovie(series) {
+				shows[scope] = append(shows[scope], series)
 			}
 		}
-		layouts[groupID] = NewGroupLayout(members)
 	}
-	return layouts
+	for _, id := range slices.Sorted(maps.Keys(snapshot.Series)) {
+		series := snapshot.Series[id]
+		if plan.filtered[id] || IsMovie(series) || plan.seriesGroups[id] != 0 {
+			continue
+		}
+		shows[ShowScope(0, id)] = []shoko.Series{series}
+	}
+	scopes := slices.Sorted(maps.Keys(shows))
+	seeds := make(map[string]string, len(scopes))
+	for _, scope := range scopes {
+		members := shows[scope]
+		layout, diagnostics, err := r.compile(scope, members, episodes, snapshot.SeriesOrderings, local)
+		if err != nil {
+			return err
+		}
+		plan.Layouts[scope] = layout
+		plan.Diagnostics = append(plan.Diagnostics, diagnostics...)
+		gid := plan.seriesGroups[members[0].IDs.ID]
+		title, year := ShowTitleYear(snapshot.Groups[gid], layout.OrderedMembers)
+		seeds[scope] = cleanSegment(rootSegment(title, year))
+	}
+	r.folders(scopes, seeds, policy.PriorSlots)
+	kept := plan.Entries[:0]
+	for _, e := range plan.Entries {
+		if e.Kind == KindEpisode {
+			scope := ShowScope(e.ShokoGroupID, e.ShokoSeriesID)
+			pos, ok := plan.Layouts[scope].Positions[EpisodeKey{e.ShokoSeriesID, e.ShokoEpisodeID}]
+			if !ok {
+				plan.Diagnostics = append(plan.Diagnostics, Diagnostic{
+					FileID: e.ShokoFileID, Severity: "warning",
+					Message: fmt.Sprintf("no position for %s series %d episode %d", scope, e.ShokoSeriesID, e.ShokoEpisodeID),
+				})
+				continue
+			}
+			e.SeasonNumber, e.EpisodeNumber = pos.Season, pos.Number
+			e.ItemDir = SeriesRoot + "/" + r.slots[state.SlotKey{Scope: scope, Kind: state.Folder}].Slug
+		}
+		kept = append(kept, e)
+	}
+	plan.Entries = kept
+	return nil
 }

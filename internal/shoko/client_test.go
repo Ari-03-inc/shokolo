@@ -65,6 +65,8 @@ func TestSnapshotBuildsReferencedGraph(t *testing.T) {
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.URL.Path == "/api/v3/Init/Version":
+			fmt.Fprint(w, `{"Server":{"Version":"5.2"}}`)
 		case r.URL.Path == "/api/v3/ManagedFolder":
 			fmt.Fprint(w, `[{"id":1,"name":"Anime","path":"/media/anime"}]`)
 		case r.URL.Path == "/api/v3/ManagedFolder/1/File":
@@ -118,6 +120,8 @@ func TestSnapshotFetchesDirectGroupMembersWithoutTheirEpisodes(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
+		case "/api/v3/Init/Version":
+			fmt.Fprint(w, `{"Server":{"Version":"5.2"}}`)
 		case "/api/v3/ManagedFolder":
 			fmt.Fprint(w, `[{"id":1,"name":"Anime","path":"/media/anime"}]`)
 		case "/api/v3/ManagedFolder/1/File":
@@ -525,5 +529,97 @@ func TestTMDBMovieRoutes(t *testing.T) {
 	}
 	if _, err := c.SeriesTMDBMovies(t.Context(), 4); err == nil {
 		t.Fatal("permission error swallowed")
+	}
+}
+
+func TestMetadataDataSourcesAndDuration(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.URL.Query()["includeDataFrom"]; !reflect.DeepEqual(got, []string{"AniDB", "TMDB"}) {
+			t.Errorf("%s: %v", r.URL.Path, got)
+		}
+		const item = `{"IDs":{"ID":42},"Duration":"00:24:00","AniDB":{"Titles":[{"Name":"Return","Type":"Official","Language":"en","Default":true,"Preferred":true}]}}`
+		if r.URL.Path == "/api/v3/Episode/42" {
+			fmt.Fprint(w, item)
+			return
+		}
+		fmt.Fprintf(w, "[%s]", item)
+	}))
+	defer server.Close()
+	c, err := NewClient(Config{BaseURL: server.URL, APIKey: "key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := c.MetadataEpisodes(t.Context(), 7)
+	if err != nil || len(list) != 1 {
+		t.Fatal(list, err)
+	}
+	single, err := c.Episode(t.Context(), 42)
+	if err != nil || !reflect.DeepEqual(single, list[0]) || single.RuntimeMinutes() != 24 || !single.AniDB.Titles[0].Preferred || !single.AniDB.Titles[0].Default {
+		t.Fatal(single, err)
+	}
+}
+
+func TestOrderingCapabilityAndMissingRoute(t *testing.T) {
+	for _, version := range []string{"5.1.0", "6.0.1", "invalid", ""} {
+		t.Run("version-"+version, func(t *testing.T) {
+			var probes, orders int
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v3/Init/Version":
+					probes++
+					if version == "" {
+						http.Error(w, "down", 500)
+						return
+					}
+					fmt.Fprintf(w, `{"Server":{"Version":%q}}`, version)
+				case "/api/v3/Series/7/Ordering/preferred":
+					orders++
+					w.WriteHeader(404)
+				default:
+					t.Error(r.URL)
+				}
+			}))
+			defer server.Close()
+			c, err := NewClient(Config{BaseURL: server.URL, APIKey: "key"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantErr := version == "" || version == "invalid"
+			for range 2 {
+				got, err := c.SupportsOrderings(t.Context())
+				if got != (version == "6.0.1") || (err != nil) != wantErr {
+					t.Fatal(version, got, err)
+				}
+			}
+			if (wantErr && probes != 2) || (!wantErr && probes != 1) {
+				t.Fatal(probes)
+			}
+			order, err := c.SeriesPreferredOrdering(t.Context(), 7)
+			if err != nil || len(order.Groups) > 0 || orders != 1 {
+				t.Fatal(order, err, orders)
+			}
+		})
+	}
+}
+
+func TestMissingAndHiddenSeriesLayoutMetadata(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusForbidden, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "series unavailable", status)
+			}))
+			defer server.Close()
+			c, err := NewClient(Config{BaseURL: server.URL, APIKey: "key"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantErr := status == http.StatusInternalServerError
+			if tags, err := c.SeriesTags(t.Context(), 7); (err != nil) != wantErr || len(tags) > 0 {
+				t.Fatal(tags, err)
+			}
+			if order, err := c.SeriesPreferredOrdering(t.Context(), 7); (err != nil) != wantErr || len(order.Groups) > 0 {
+				t.Fatal(order, err)
+			}
+		})
 	}
 }

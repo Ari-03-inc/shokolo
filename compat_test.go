@@ -27,6 +27,7 @@ const (
 // Field names are PascalCase, which is what real Shoko servers send.
 type shokoGeneration struct {
 	name         string
+	version      string
 	folderRoute  string
 	location     string
 	poster       string
@@ -37,6 +38,7 @@ type shokoGeneration struct {
 var shokoGenerations = []shokoGeneration{
 	{
 		name:         "stable",
+		version:      "5.2",
 		folderRoute:  "/ImportFolder",
 		location:     `{"ID":1,"FileID":100,"ImportFolderID":1,"RelativePath":"Show/ep1.mkv","IsAccessible":true}`,
 		poster:       `{"ID":11,"Type":"Poster","Source":"AniDB","RelativeFilepath":"/11","Preferred":true,"Disabled":false}`,
@@ -45,6 +47,7 @@ var shokoGenerations = []shokoGeneration{
 	},
 	{
 		name:         "daily",
+		version:      "6.0",
 		folderRoute:  "/ManagedFolder",
 		location:     `{"ID":1,"FileID":100,"ManagedFolderID":1,"RelativePath":"/Show/ep1.mkv","IsAccessible":true}`,
 		poster:       fmt.Sprintf(`{"ID":11,"UID":%q,"Type":"Poster","Source":"AniDB","Available":true,"Preferred":true,"Disabled":false}`, compatPosterID),
@@ -69,6 +72,7 @@ func (g shokoGeneration) handler(t *testing.T) http.Handler {
 	file := fmt.Sprintf(`{"ID":100,"Size":1,"IsVariation":false,"IsIgnored":false,"Created":"2026-01-01T00:00:00Z","Updated":"2026-01-01T00:00:00Z",`+
 		`"Locations":[%s],"SeriesIDs":[{"SeriesID":{"ID":7,"AniDB":70,"TMDB":{"Movie":[],"Show":[]}},"EpisodeIDs":[%s]}]}`, g.location, xref(42))
 	responses := map[string]string{
+		"/Init/Version":           fmt.Sprintf(`{"Server":{"Version":%q}}`, g.version),
 		g.folderRoute:             `[{"ID":1,"Name":"Anime","Path":"/anime/"}]`,
 		g.folderRoute + "/1/File": fmt.Sprintf(`{"Total":1,"List":[%s]}`, file),
 		"/Series/7":               series,

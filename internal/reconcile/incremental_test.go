@@ -28,8 +28,9 @@ type fakeShoko struct {
 	// seriesGroup maps a series ID to its group.
 	seriesGroup map[int]int
 	// episodes maps an episode ID to its series and number.
-	episodes map[int][2]int
-	requests map[string]int
+	episodes  map[int][2]int
+	requests  map[string]int
+	orderings map[int]shoko.SeriesOrdering
 	// memberOrder lists series in the order groups list them; series not in
 	// it follow by ID.
 	memberOrder []int
@@ -89,6 +90,14 @@ func (f *fakeShoko) handler(w http.ResponseWriter, r *http.Request) {
 	}
 	forbidden := func() { http.Error(w, "Accessing it is not allowed for the current user", http.StatusForbidden) }
 	switch {
+	case path == "/Init/Version":
+		if f.orderings != nil {
+			fmt.Fprint(w, `{"Server":{"Version":"6.0"}}`)
+		} else {
+			fmt.Fprint(w, `{"Server":{"Version":"5.2"}}`)
+		}
+	case parts[0] == "Series" && strings.HasSuffix(path, "/Ordering/preferred"):
+		write(f.orderings[id])
 	case path == "/ManagedFolder":
 		write([]map[string]any{{"id": 1, "name": "a", "path": "/x"}})
 	case path == "/ManagedFolder/1/File":
@@ -322,14 +331,14 @@ func TestApplyUpdatesOnlyWhatShokoReportedChanged(t *testing.T) {
 		}
 	}
 
-	// A renamed group renames its show folder.
+	// A display name edit leaves the published folder alone.
 	fake.update(func() { fake.groupNames = map[int]string{4: "Renamed"} })
 	if _, err := engine.Apply(ctx, Changes{Groups: []int{4}}); err != nil {
 		t.Fatal(err)
 	}
 	for _, link := range vfsLinks(t, outputRoot) {
-		if !strings.HasPrefix(link, "Series/Renamed (2020)/") {
-			t.Fatalf("link not moved to the renamed group's folder: %s", link)
+		if !strings.HasPrefix(link, "Series/Group 4 (2020)/") {
+			t.Fatalf("group rename moved the pinned folder: %s", link)
 		}
 	}
 

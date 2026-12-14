@@ -586,7 +586,7 @@ func TestSeriesMetadataCarriesArtworkPaths(t *testing.T) {
 		item.GetLogoPath() != "shokolo://image/33333333-3333-4333-8333-333333333333" {
 		t.Fatalf("artwork paths = poster %q backdrop %q logo %q", item.GetPosterPath(), item.GetBackdropPath(), item.GetLogoPath())
 	}
-	if result := seriesSearchResult(series, "series"); result.GetImageUrl() != "shokolo://image/11111111-1111-4111-8111-111111111111" {
+	if result := searchResponse(item).Results[0]; result.GetImageUrl() != "shokolo://image/11111111-1111-4111-8111-111111111111" {
 		t.Fatalf("search image URL = %q", result.GetImageUrl())
 	}
 
@@ -603,7 +603,7 @@ func TestSeriesMetadataCarriesArtworkPaths(t *testing.T) {
 	if got := seriesMetadata(series, "series").GetPosterPath(); got != "" {
 		t.Fatalf("invalid poster path = %q, want empty", got)
 	}
-	if got := seriesSearchResult(shoko.Series{}, "series").GetImageUrl(); got != "" {
+	if got := searchResponse(seriesMetadata(shoko.Series{}, "series")).Results[0].GetImageUrl(); got != "" {
 		t.Fatalf("empty series image URL = %q, want empty", got)
 	}
 }
