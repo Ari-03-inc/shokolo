@@ -1,6 +1,8 @@
 package topology
 
 import (
+	"cmp"
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
@@ -9,6 +11,32 @@ import (
 
 	"github.com/Ari-03-inc/shokolo/internal/shoko"
 )
+
+// SeasonTitles indexes names by pinned season number. An explicit arc name
+// belongs to the ordering group, even if several arcs share one series.
+func (l GroupLayout) SeasonTitles(group shoko.Group, shorten bool) map[int]string {
+	bySeries := make(map[int]string, len(l.OrderedMembers))
+	var shortened []string
+	if shorten && group.IDs.ID > 0 {
+		shortened = SeasonTitles(group.Name, group.IDs.MainSeries, l.OrderedMembers)
+	}
+	for i, s := range l.OrderedMembers {
+		name := s.Name
+		if len(shortened) > 0 {
+			name = shortened[i]
+		}
+		bySeries[s.IDs.ID] = name
+	}
+	titles := make(map[int]string, len(l.Seasons))
+	for _, season := range l.Seasons {
+		name := bySeries[season.SeriesID]
+		if group.IDs.ID == 0 {
+			name = fmt.Sprintf("Season %02d", season.Number)
+		}
+		titles[season.Number] = cmp.Or(season.Name, name)
+	}
+	return titles
+}
 
 // SeasonTitles returns a title for each of a show's seasons, in the order of
 // members, without the part that repeats the show's title: under the show

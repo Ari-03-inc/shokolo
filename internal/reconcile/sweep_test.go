@@ -77,8 +77,7 @@ func TestSweepFindsChangesNoEventReported(t *testing.T) {
 		fake.files[11] = fakeFile{path: "c.mkv", series: 7, episode: 44}
 		fake.episodes[44] = [2]int{7, 2}
 		delete(fake.files, 10)
-		// A new series joins the group ahead of series 7, which makes
-		// series 7 the group's third season.
+		// A prequel joins ahead of the existing seasons and takes season 3.
 		fake.files[12] = fakeFile{path: "d.mkv", series: 6, episode: 45}
 		fake.episodes[45] = [2]int{6, 1}
 		fake.seriesGroup[6] = 3
@@ -88,9 +87,9 @@ func TestSweepFindsChangesNoEventReported(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
-		"Series/Renamed (2020)/Season 01/Series 6 - S01E01 [Shoko Group=3] [Shoko Series=6] [Shoko Episode=45] [Shoko File=12].mkv",
-		"Series/Renamed (2020)/Season 02/Series 7 - S02E01 [Shoko Group=3] [Shoko Series=7] [Shoko Episode=42] [Shoko File=9].mkv",
-		"Series/Renamed (2020)/Season 02/Series 7 - S02E02 [Shoko Group=3] [Shoko Series=7] [Shoko Episode=44] [Shoko File=11].mkv",
+		"Series/Group 3 (2020)/Season 01/Series 7 - S01E01 [Shoko Group=3] [Shoko Series=7] [Shoko Episode=42] [Shoko File=9].mkv",
+		"Series/Group 3 (2020)/Season 01/Series 7 - S01E02 [Shoko Group=3] [Shoko Series=7] [Shoko Episode=44] [Shoko File=11].mkv",
+		"Series/Group 3 (2020)/Season 03/Series 6 - S03E01 [Shoko Group=3] [Shoko Series=6] [Shoko Episode=45] [Shoko File=12].mkv",
 	}
 	if got := vfsLinks(t, outputRoot); strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("links after sweep =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))

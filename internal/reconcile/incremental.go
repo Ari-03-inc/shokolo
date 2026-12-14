@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"sort"
 	"sync"
 	"time"
@@ -86,18 +87,34 @@ func (e *Engine) View() (*View, error) {
 	if e.view != nil && e.viewRevision == revision {
 		return e.view, nil
 	}
-	state, err := e.loadSnapshot()
-	if err != nil {
-		return nil, err
+	// The snapshot and ledger are separate WAL reads. A concurrent
+	// publisher can land between them, so validate the revision before use.
+	for range 3 {
+		c, err := e.loadSnapshot()
+		if err != nil {
+			return nil, err
+		}
+		slots, err := e.reconciler.Store().Slots()
+		if err != nil {
+			return nil, err
+		}
+		current, err := e.reconciler.Store().Revision()
+		if err != nil {
+			return nil, err
+		}
+		if c.revision != current {
+			continue
+		}
+		snapshot := stateSnapshot(c)
+		plan, err := e.plan(snapshot, slots)
+		if err != nil {
+			return nil, err
+		}
+		e.view = &View{Snapshot: snapshot, Plan: plan, CommittedAt: c.UpdatedAt}
+		e.viewRevision = c.revision
+		return e.view, nil
 	}
-	snapshot := stateSnapshot(state)
-	plan, err := e.Plan(snapshot)
-	if err != nil {
-		return nil, err
-	}
-	e.view = &View{Snapshot: snapshot, Plan: plan, CommittedAt: state.UpdatedAt}
-	e.viewRevision = state.revision
-	return e.view, nil
+	return nil, errors.New("reconcile: snapshot changed repeatedly while reading season assignments")
 }
 
 // rememberView keeps the view of a snapshot that was just written, so it is
@@ -132,26 +149,6 @@ func (e *Engine) SnapshotData(context.Context) (shoko.Snapshot, error) {
 		return shoko.Snapshot{}, err
 	}
 	return view.Snapshot, nil
-}
-
-// GroupMembers returns a group's series in the order the VFS numbers its
-// seasons, and false when the last commit does not have the group.
-func (e *Engine) GroupMembers(groupID int) ([]shoko.Series, bool) {
-	view, err := e.View()
-	if err != nil {
-		return nil, false
-	}
-	memberIDs, ok := view.Snapshot.GroupSeries[groupID]
-	if !ok {
-		return nil, false
-	}
-	members := make([]shoko.Series, 0, len(memberIDs))
-	for _, id := range memberIDs {
-		if series, known := view.Snapshot.Series[id]; known {
-			members = append(members, series)
-		}
-	}
-	return members, true
 }
 
 // Apply re-reads only what changed from Shoko, updates the snapshot of the
@@ -416,6 +413,7 @@ func sameFile(a, b shoko.File) bool {
 func (e *Engine) refreshGraph(ctx context.Context, state *crawlState, seriesToFetch map[int]struct{}, groups []int) error {
 	// Episodes a file links to that the snapshot lacks are fetched one by one,
 	// and can name a series that is new to the snapshot.
+	layoutIDs := make(map[int]struct{})
 	fetchedSeries := make(map[int]bool)
 	for round := 0; round < 3; round++ {
 		groupsToFetch, err := e.refreshSeries(ctx, state, seriesToFetch, fetchedSeries)
@@ -427,14 +425,27 @@ func (e *Engine) refreshGraph(ctx context.Context, state *crawlState, seriesToFe
 				groupsToFetch[id] = struct{}{}
 			}
 		}
+		previous := make(map[int][]int)
+		for gid := range groupsToFetch {
+			previous[gid] = state.GroupSeries[gid]
+		}
 		if err := e.refreshGroups(ctx, state, groupsToFetch); err != nil {
 			return err
 		}
 		seriesToFetch = make(map[int]struct{})
-		missing := missingEpisodes(state)
-		if len(missing) == 0 {
-			break
+		for gid := range groupsToFetch {
+			// A group-only event may mean a series moved or became restricted.
+			// Recheck its parent before treating the old record as ungrouped.
+			for _, id := range previous[gid] {
+				if !fetchedSeries[id] && !containsID(state.GroupSeries[gid], id) {
+					seriesToFetch[id] = struct{}{}
+				}
+			}
+			for _, id := range state.GroupSeries[gid] {
+				layoutIDs[id] = struct{}{}
+			}
 		}
+		missing := missingEpisodes(state)
 		episodes, err := fetchAll(ctx, e.concurrency, missing, e.client.Episode)
 		if err != nil {
 			return err
@@ -457,7 +468,10 @@ func (e *Engine) refreshGraph(ctx context.Context, state *crawlState, seriesToFe
 	}
 	state.SeriesIDs = sortedSet(seriesSetOf(state))
 	state.GroupIDs = sortedSet(groupSetOf(state))
-	return nil
+	for id := range fetchedSeries {
+		layoutIDs[id] = struct{}{}
+	}
+	return e.refreshLayouts(ctx, state, sortedSet(layoutIDs))
 }
 
 // refreshSeries re-reads each series with its episodes and returns the groups
@@ -485,6 +499,13 @@ func (e *Engine) refreshSeries(ctx context.Context, state *crawlState, ids map[i
 	})
 	if err != nil {
 		return nil, err
+	}
+	// Retire old episode data too, including specials that just disappeared.
+	for eid, ep := range state.Episodes {
+		if _, refreshed := results[ep.IDs.ParentSeries]; refreshed {
+			delete(state.Episodes, eid)
+			delete(state.EpisodeDone, eid)
+		}
 	}
 	for _, id := range sortedKeys(results) {
 		item := results[id]
@@ -548,7 +569,7 @@ func (e *Engine) refreshGroups(ctx context.Context, state *crawlState, ids map[i
 		}
 		state.Groups[id] = item.value.group
 		state.GroupDone[id] = true
-		// Keep Shoko's order: it decides the group's season numbers, so
+		// Keep Shoko's order for newly allocated seasons, so
 		// appendUnique, which sorts, must not be used here.
 		members := make([]int, 0, len(item.value.series))
 		for _, series := range item.value.series {
@@ -619,12 +640,14 @@ func groupSetOf(state *crawlState) map[int]struct{} {
 
 func stateSnapshot(state *crawlState) shoko.Snapshot {
 	return shoko.Snapshot{
-		ManagedFolders: cloneFolders(state.ManagedFolders),
-		Files:          append([]shoko.File(nil), state.Files...),
-		Series:         cloneSeries(state.Series),
-		Groups:         cloneGroups(state.Groups),
-		GroupSeries:    cloneGroupSeries(state.GroupSeries),
-		Episodes:       cloneEpisodes(state.Episodes),
+		SeriesTags:      maps.Clone(state.SeriesTags),
+		SeriesOrderings: maps.Clone(state.SeriesOrderings),
+		ManagedFolders:  cloneFolders(state.ManagedFolders),
+		Files:           append([]shoko.File(nil), state.Files...),
+		Series:          cloneSeries(state.Series),
+		Groups:          cloneGroups(state.Groups),
+		GroupSeries:     cloneGroupSeries(state.GroupSeries),
+		Episodes:        cloneEpisodes(state.Episodes),
 	}
 }
 
@@ -707,7 +730,16 @@ func fetchAll[T any](ctx context.Context, limit int, ids []int, get func(context
 
 // Plan returns the VFS plan for a snapshot, as a commit would build it.
 func (e *Engine) Plan(snapshot shoko.Snapshot) (topology.Plan, error) {
+	prior, err := e.reconciler.Store().Slots()
+	if err != nil {
+		return topology.Plan{}, err
+	}
+	return e.plan(snapshot, prior)
+}
+
+func (e *Engine) plan(snapshot shoko.Snapshot, prior topology.SlotLedger) (topology.Plan, error) {
 	return topology.Build(snapshot, topology.Policy{
+		PriorSlots: prior, IncludeTags: e.includeTags, ExcludeTags: e.excludeTags,
 		Mode:             topology.ModeAniDB,
 		VFSRoot:          e.reconciler.Root(),
 		ManagedFolderMap: e.managedFolderMap,

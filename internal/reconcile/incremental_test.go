@@ -322,14 +322,14 @@ func TestApplyUpdatesOnlyWhatShokoReportedChanged(t *testing.T) {
 		}
 	}
 
-	// A renamed group renames its show folder.
+	// A display name edit leaves the published folder alone.
 	fake.update(func() { fake.groupNames = map[int]string{4: "Renamed"} })
 	if _, err := engine.Apply(ctx, Changes{Groups: []int{4}}); err != nil {
 		t.Fatal(err)
 	}
 	for _, link := range vfsLinks(t, outputRoot) {
-		if !strings.HasPrefix(link, "Series/Renamed (2020)/") {
-			t.Fatalf("link not moved to the renamed group's folder: %s", link)
+		if !strings.HasPrefix(link, "Series/Group 4 (2020)/") {
+			t.Fatalf("group rename moved the pinned folder: %s", link)
 		}
 	}
 

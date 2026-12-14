@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	stateVersion  = 3
+	stateVersion  = 4
 	maxStateBytes = 256 << 20
 )
 
@@ -27,6 +27,7 @@ const (
 	phaseSeries   phase = "series"
 	phaseGroups   phase = "groups"
 	phaseEpisodes phase = "episodes"
+	phaseLayout   phase = "layout"
 	phaseReady    phase = "ready"
 )
 
@@ -34,15 +35,19 @@ const (
 // stopped between any two API calls, the next invocation can resume without
 // asking Shoko to repeat pages that were already committed here.
 type crawlState struct {
-	revision       string
-	hashes         map[state.Record][32]byte
-	Version        int                         `json:"version"`
-	Fingerprint    string                      `json:"fingerprint"`
-	Phase          phase                       `json:"phase"`
-	FolderIDs      []int                       `json:"folder_ids"`
-	FolderIndex    int                         `json:"folder_index"`
-	ManagedFolders map[int]shoko.ManagedFolder `json:"managed_folders"`
-	NextFilePage   map[int]int                 `json:"next_file_page"`
+	revision        string
+	SeriesOrderings map[int]shoko.SeriesOrdering `json:"series_orderings"`
+	SeriesTags      map[int][]shoko.Tag          `json:"series_tags"`
+	LayoutIndex     int                          `json:"layout_index"`
+	LayoutIDs       []int                        `json:"layout_ids"`
+	hashes          map[state.Record][32]byte
+	Version         int                         `json:"version"`
+	Fingerprint     string                      `json:"fingerprint"`
+	Phase           phase                       `json:"phase"`
+	FolderIDs       []int                       `json:"folder_ids"`
+	FolderIndex     int                         `json:"folder_index"`
+	ManagedFolders  map[int]shoko.ManagedFolder `json:"managed_folders"`
+	NextFilePage    map[int]int                 `json:"next_file_page"`
 	// FolderFiles counts the files read from each folder so far.
 	FolderFiles map[int]int           `json:"folder_files,omitempty"`
 	Files       []shoko.File          `json:"files"`
@@ -74,7 +79,8 @@ func loadState(store *state.Store) (*crawlState, error) {
 	}
 	if c.FolderIndex < 0 || c.FolderIndex > len(c.FolderIDs) || c.ManagedFolders == nil || c.NextFilePage == nil ||
 		c.SeriesDone == nil || c.Series == nil || c.GroupDone == nil || c.Groups == nil || c.GroupSeries == nil ||
-		c.EpisodeDone == nil || c.Episodes == nil {
+		c.EpisodeDone == nil || c.Episodes == nil || c.SeriesOrderings == nil || c.SeriesTags == nil ||
+		c.LayoutIndex < 0 || c.LayoutIndex > len(c.LayoutIDs) {
 		return nil, errors.New("reconcile: incomplete crawl checkpoint")
 	}
 	return &c, nil
@@ -103,7 +109,7 @@ type snapshotHeader struct {
 	FileOrder   []int
 }
 
-func (c *crawlState) snapshotCommit(full bool) (func(*state.Tx) error, error) {
+func (c *crawlState) snapshotCommit(full bool, prior, slots state.SlotLedger) (func(*state.Tx) error, error) {
 	hashes := make(map[state.Record][32]byte)
 	changed := make(map[state.Record][]byte)
 	var encodeErr error
@@ -136,6 +142,12 @@ func (c *crawlState) snapshotCommit(full bool) (func(*state.Tx) error, error) {
 	for id, item := range c.Series {
 		add("series", id, item)
 	}
+	for id, item := range c.SeriesOrderings {
+		add("ordering", id, item)
+	}
+	for id, item := range c.SeriesTags {
+		add("tags", id, item)
+	}
 	for id, item := range c.Groups {
 		add("group", id, item)
 	}
@@ -162,6 +174,13 @@ func (c *crawlState) snapshotCommit(full bool) (func(*state.Tx) error, error) {
 		}
 		changed[state.Record{Kind: "header"}] = data
 		c.UpdatedAt, c.revision, c.hashes = header.CommittedAt, uuid.NewString(), hashes
+		for key, slot := range slots {
+			if prior[key] != slot {
+				if err := tx.PutSlot(slot); err != nil {
+					return err
+				}
+			}
+		}
 		return tx.SaveSnapshot(c.revision, full, changed, removed)
 	}, nil
 }
@@ -190,6 +209,10 @@ func (e *Engine) loadSnapshot() (*crawlState, error) {
 			return decodeRecord(files, k.ID, data)
 		case "series":
 			return decodeRecord(c.Series, k.ID, data)
+		case "ordering":
+			return decodeRecord(c.SeriesOrderings, k.ID, data)
+		case "tags":
+			return decodeRecord(c.SeriesTags, k.ID, data)
 		case "group":
 			return decodeRecord(c.Groups, k.ID, data)
 		case "members":

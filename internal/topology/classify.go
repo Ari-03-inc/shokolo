@@ -36,8 +36,10 @@ func IsMovie(series shoko.Series) bool {
 // SeasonSeries keeps Shoko's order while removing films from the TV layout.
 func SeasonSeries(members []shoko.Series) []shoko.Series {
 	seasons := make([]shoko.Series, 0, len(members))
+	seen := make(map[int]bool)
 	for _, series := range members {
-		if !IsMovie(series) {
+		if !IsMovie(series) && (!seen[series.IDs.ID] || series.IDs.ID == 0) {
+			seen[series.IDs.ID] = true
 			seasons = append(seasons, series)
 		}
 	}

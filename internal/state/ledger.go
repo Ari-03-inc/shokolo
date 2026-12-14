@@ -29,6 +29,26 @@ type Slot struct {
 	Tombstone bool
 }
 
+// SlotLedger includes tombstones, which reserve their numbers indefinitely.
+type SlotLedger map[SlotKey]Slot
+
+func (s *Store) Slots() (SlotLedger, error) {
+	rows, err := s.db.Query("SELECT scope,kind,shoko_id,ordering_group,number,slug,tombstone FROM slot_ledger")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	slots := make(SlotLedger)
+	for rows.Next() {
+		var slot Slot
+		if err := rows.Scan(&slot.Scope, &slot.Kind, &slot.ShokoID, &slot.OrderingGroup, &slot.Number, &slot.Slug, &slot.Tombstone); err != nil {
+			return nil, err
+		}
+		slots[slot.SlotKey] = slot
+	}
+	return slots, rows.Err()
+}
+
 func (tx *Tx) Slots(scope string) ([]Slot, error) {
 	rows, err := tx.sql.Query("SELECT scope,kind,shoko_id,ordering_group,number,slug,tombstone FROM slot_ledger WHERE scope=? ORDER BY kind,number", scope)
 	if err != nil {

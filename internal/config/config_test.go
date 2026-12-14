@@ -181,3 +181,15 @@ func TestDecodeLiveUpdatesAndSiloRefresh(t *testing.T) {
 		}
 	}
 }
+
+func TestMetadataPreferences(t *testing.T) {
+	const start = `{"base_url":"http://shoko:8111","api_key":"key","vfs_root":"/out","managed_folder_map":{"1":"/media"}`
+	cfg, err := DecodeJSON([]byte(start + "}"))
+	if err != nil || !cfg.EmitExternalEpisodeIDs {
+		t.Fatal(err, cfg.EmitExternalEpisodeIDs)
+	}
+	cfg, err = DecodeJSON([]byte(start + `,"emit_external_episode_ids":false,"title_language":" ja ","overview_language":"en","include_tags":"Drama, User","exclude_tags":"Hidden"}`))
+	if err != nil || cfg.EmitExternalEpisodeIDs || cfg.TitleLanguage != "ja" || cfg.OverviewLanguage != "en" || cfg.IncludeTags != "Drama, User" || cfg.ExcludeTags != "Hidden" {
+		t.Fatal("configuration did not round trip", err)
+	}
+}

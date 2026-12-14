@@ -527,3 +527,71 @@ func TestTMDBMovieRoutes(t *testing.T) {
 		t.Fatal("permission error swallowed")
 	}
 }
+
+func TestMetadataDataSourcesAndDuration(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.URL.Query()["includeDataFrom"]; !reflect.DeepEqual(got, []string{"AniDB", "TMDB"}) {
+			t.Errorf("%s: %v", r.URL.Path, got)
+		}
+		const item = `{"IDs":{"ID":42},"Duration":"00:24:00","AniDB":{"Titles":[{"Name":"Return","Type":"Official","Language":"en","Default":true,"Preferred":true}]}}`
+		if r.URL.Path == "/api/v3/Episode/42" {
+			fmt.Fprint(w, item)
+			return
+		}
+		fmt.Fprintf(w, "[%s]", item)
+	}))
+	defer server.Close()
+	c, err := NewClient(Config{BaseURL: server.URL, APIKey: "key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := c.MetadataEpisodes(t.Context(), 7)
+	if err != nil || len(list) != 1 {
+		t.Fatal(list, err)
+	}
+	single, err := c.Episode(t.Context(), 42)
+	if err != nil || !reflect.DeepEqual(single, list[0]) || single.RuntimeMinutes() != 24 || !single.AniDB.Titles[0].Preferred || !single.AniDB.Titles[0].Default {
+		t.Fatal(single, err)
+	}
+}
+
+func TestOrderingCapabilityAndMissingRoute(t *testing.T) {
+	for _, version := range []string{"5.1.0", "6.0.1", ""} {
+		t.Run("version-"+version, func(t *testing.T) {
+			var probes, orders int
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v3/Init/Version":
+					probes++
+					if version == "" {
+						http.Error(w, "down", 500)
+						return
+					}
+					fmt.Fprintf(w, `{"Server":{"Version":%q}}`, version)
+				case "/api/v3/Series/7/Ordering/preferred":
+					orders++
+					w.WriteHeader(404)
+				default:
+					t.Error(r.URL)
+				}
+			}))
+			defer server.Close()
+			c, err := NewClient(Config{BaseURL: server.URL, APIKey: "key"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if c.SupportsOrderings(t.Context()) != (version == "6.0.1") {
+					t.Fatal(version)
+				}
+			}
+			if probes != 1 {
+				t.Fatal(probes)
+			}
+			order, err := c.SeriesPreferredOrdering(t.Context(), 7)
+			if err != nil || len(order.Groups) > 0 || orders != 1 {
+				t.Fatal(order, err, orders)
+			}
+		})
+	}
+}

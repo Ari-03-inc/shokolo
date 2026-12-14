@@ -1,7 +1,7 @@
 package topology
 
 import (
-	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/Ari-03-inc/shokolo/internal/shoko"
@@ -15,15 +15,11 @@ func regular(number int) shoko.Episode {
 	return shoko.Episode{AniDB: &shoko.AnimeMetadata{Type: "Episode", EpisodeNumber: number}}
 }
 
-func extra(kind string, number int) shoko.Episode {
-	return shoko.Episode{AniDB: &shoko.AnimeMetadata{Type: kind, EpisodeNumber: number}}
-}
-
 func TestNonMovieSeasonsKeepShokoOrder(t *testing.T) {
 	members := []shoko.Series{
 		member(50, "Movie"),
 		member(10, "TV"),
-		member(40, "OVA"),
+		member(40, "OVA"), member(40, "OVA"),
 		member(20, "Web"),
 		member(30, "Movie"),
 		member(60, "TVSpecial"),
@@ -38,58 +34,72 @@ func TestNonMovieSeasonsKeepShokoOrder(t *testing.T) {
 		if got := layout.SeasonNumber(series.IDs.ID); got != want {
 			t.Errorf("%s series %d season = %d, want %d", series.AniDB.Type, series.IDs.ID, got, want)
 		}
-		if season, number := layout.Position(series, regular(3)); season != want || number != 3 {
-			t.Errorf("%s episode = S%02dE%02d, want S%02dE03", series.AniDB.Type, season, number, want)
-		}
 	}
 }
 
 func TestSeriesWithoutMetadataStillGetsASeason(t *testing.T) {
 	series := shoko.Series{IDs: shoko.IDs{ID: 1}}
 	layout := NewGroupLayout([]shoko.Series{series})
-	if season, number := layout.Position(series, regular(2)); season != 1 || number != 2 {
-		t.Fatalf("episode = S%02dE%02d, want S01E02", season, number)
+	if layout.SeasonNumber(1) != 1 {
+		t.Fatal(layout)
 	}
 }
 
 func TestMovieGroupHasNoSeasons(t *testing.T) {
 	layout := NewGroupLayout([]shoko.Series{member(1, "Movie"), member(2, "MOVIE")})
-	if len(layout.OrderedMembers) != 0 || len(layout.SeasonBySeries) != 0 {
+	if len(layout.OrderedMembers) != 0 || len(layout.Seasons) != 0 {
 		t.Fatal(layout)
 	}
 }
 
-func TestSeasonZeroNumbersAreUniqueAcrossSeriesAndTypes(t *testing.T) {
-	members := []shoko.Series{member(1, "TV"), member(2, "OVA"), member(3, "Web")}
-	layout := NewGroupLayout(members)
-	seen := map[int]string{}
-	for _, series := range members {
-		for _, kind := range []string{"Special", "Credits", "Trailer", "Parody", "Other"} {
-			label := fmt.Sprintf("%s of series %d", kind, series.IDs.ID)
-			season, number := layout.Position(series, extra(kind, 1))
-			if season != 0 {
-				t.Fatalf("%s season = %d, want 0", label, season)
-			}
-			if previous, duplicate := seen[number]; duplicate {
-				t.Fatalf("%s and %s both use S00E%d", label, previous, number)
-			}
-			seen[number] = label
+func TestSeasonZeroAcrossLargeGroups(t *testing.T) {
+	s := shoko.Snapshot{
+		Series: make(map[int]shoko.Series), Episodes: make(map[int]shoko.Episode),
+		Groups: map[int]shoko.Group{1: {Name: "Show"}}, GroupSeries: map[int][]int{1: {}},
+	}
+	for i := 1; i <= 150; i++ {
+		s.Series[i] = member(i, "TV")
+		s.GroupSeries[1] = append(s.GroupSeries[1], i)
+		addBinding(&s, i, i, i, "Special", 1)
+	}
+	addBinding(&s, 401, 1, 401, "Special", 401)
+	for i := 1; i <= 250; i++ {
+		addBinding(&s, 500+i, 1, 500+i, "Credits", i)
+	}
+	for i, k := range []string{"Trailer", "Parody", "Other", "", ""} {
+		addBinding(&s, 800+i, 1, 800+i, k, 1)
+		if k == "" {
+			ep := s.Episodes[800+i]
+			ep.AniDB = nil
+			s.Episodes[800+i] = ep
 		}
 	}
-	// The first series keeps its natural special numbers.
-	if season, number := layout.Position(members[0], extra("Special", 2)); season != 0 || number != 2 {
-		t.Fatalf("special = S%02dE%02d, want S00E02", season, number)
+	p := buildFilms(t, s)
+	if len(p.Entries) != len(s.Files) {
+		t.Fatal(len(p.Entries))
 	}
-}
-
-func TestSeasonZeroNumberStaysInFiveDigitsForHugeGroups(t *testing.T) {
-	members := make([]shoko.Series, 150)
-	for i := range members {
-		members[i] = member(i+1, "TV")
+	seen := map[int]bool{}
+	for _, e := range p.Entries {
+		n := e.EpisodeNumber
+		if e.SeasonNumber != 0 || n < 1 || n > 99999 || seen[n] {
+			t.Fatal(e)
+		}
+		seen[n] = true
 	}
-	layout := NewGroupLayout(members)
-	if _, number := layout.Position(members[149], extra("Other", 99)); number > 99999 {
-		t.Fatalf("number = %d, want at most 99999", number)
+	positions := p.Layouts["group:1"].Positions
+	if positions[401].Number != 401 || positions[1].Number != 1 || positions[501].Number != 2 {
+		t.Fatal(positions)
+	}
+	slices.Reverse(s.Files)
+	slices.Reverse(s.GroupSeries[1])
+	next, err := Build(s, Policy{VFSRoot: "/vfs", ManagedFolderMap: map[int]string{1: "/media"}, PriorSlots: p.Slots})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, position := range positions {
+		if next.Layouts["group:1"].Positions[id] != position {
+			t.Fatal(id, position)
+		}
 	}
 }
 

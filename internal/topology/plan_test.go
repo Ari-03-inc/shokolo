@@ -61,6 +61,13 @@ func TestBuildKeepsMultipleEpisodeBindings(t *testing.T) {
 	if len(plan.Entries) != 2 || plan.Entries[0].TargetPath != plan.Entries[1].TargetPath {
 		t.Fatalf("multiple binding plan = %#v", plan.Entries)
 	}
+	if !slices.Equal(plan.EpisodeSpans[9], []int{42, 43}) {
+		t.Fatal(plan.EpisodeSpans)
+	}
+	plan.Entries[1].EpisodeNumber = 4
+	if len(episodeSpans(plan.Entries)) != 0 {
+		t.Fatal("combined non-contiguous episodes")
+	}
 }
 
 func TestBuildKeepsVariationsOnlyForEpisodesWithoutAnotherFile(t *testing.T) {
@@ -220,16 +227,15 @@ func TestBuildStripsPartTokensFromLinkNames(t *testing.T) {
 }
 
 func TestEpisodeNumbersKeepUngroupedTypesApart(t *testing.T) {
-	seen := map[int]string{}
-	for _, kind := range []string{"Special", "Credits", "Trailer", "Parody", "Other"} {
-		season, number := EpisodeNumbers(shoko.Episode{AniDB: &shoko.AnimeMetadata{Type: kind, EpisodeNumber: 1}})
-		if season != 0 {
-			t.Fatalf("%s season = %d", kind, season)
+	s := singleFileSnapshot("one.mkv", "Show")
+	for i, kind := range []string{"Special", "Credits", "Trailer", "Parody", "Other"} {
+		addBinding(&s, 10+i, 7, 50+i, kind, 1)
+	}
+	p := buildFilms(t, s)
+	for i := 0; i < 5; i++ {
+		if pos := p.Layouts["series:7"].Positions[50+i]; pos != (Position{0, i + 1}) {
+			t.Fatal(i, pos)
 		}
-		if previous, duplicate := seen[number]; duplicate {
-			t.Fatalf("%s and %s both use S00E%d", kind, previous, number)
-		}
-		seen[number] = kind
 	}
 }
 

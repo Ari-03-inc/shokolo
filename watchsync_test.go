@@ -631,7 +631,7 @@ func TestListRemoteStateListsWatchedEpisodes(t *testing.T) {
 	}
 	// The same IDs episodeIDs gives the Silo episode, so Silo's matcher finds
 	// it, and no season or episode number for it to misread.
-	if want := map[string]string{"tvdb": "5001", "tmdb": "7001"}; !reflect.DeepEqual(item.GetMedia().GetExternalIds(), want) {
+	if want := map[string]string{"tvdb": "5001"}; !reflect.DeepEqual(item.GetMedia().GetExternalIds(), want) {
 		t.Fatalf("external IDs = %v, want %v", item.GetMedia().GetExternalIds(), want)
 	}
 	if item.GetMedia().GetMediaType() != pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE ||

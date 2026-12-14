@@ -148,7 +148,7 @@ func TestEndToEndFixtureReconcileAndScanJournal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("metadata from generated path: %v", err)
 	}
-	if metadata.GetItem().GetTitle() != "Fixture episode one" || metadata.GetItem().GetProviderIds().AsMap()["shoko_episode"] != "42" {
+	if metadata.GetItem().GetTitle() != "Fixture episode one / Fixture episode two" || metadata.GetItem().GetProviderIds().AsMap()["shoko_episode"] != "42" {
 		t.Fatalf("metadata from generated path = %#v", metadata.GetItem())
 	}
 
@@ -202,6 +202,8 @@ func TestMovieScanMetadataAndImages(t *testing.T) {
 	const poster = "11111111-1111-4111-8111-111111111111"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/api/v3/Init/Version":
+			fmt.Fprint(w, `{"Server":{"Version":"6.0"}}`)
 		case "/api/v3/ManagedFolder":
 			fmt.Fprint(w, `[{"ID":1}]`)
 		case "/api/v3/ManagedFolder/1/File":
@@ -294,6 +296,8 @@ func TestStackedMoviePlaybackAndMarkers(t *testing.T) {
 	backends, silo := newFakeBackends(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/api/v3/Init/Version":
+			fmt.Fprint(w, `{"Server":{"Version":"6.0"}}`)
 		case "/api/v3/ManagedFolder":
 			fmt.Fprint(w, `[{"ID":1}]`)
 		case "/api/v3/ManagedFolder/1/File":

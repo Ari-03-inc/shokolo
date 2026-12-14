@@ -46,6 +46,7 @@ type IDs struct {
 	ParentGroup   int      `json:"parentGroup"`
 	TopLevelGroup int      `json:"topLevelGroup"`
 	AniDB         int      `json:"aniDB"`
+	MAL           []int    `json:"mal"`
 	TvDB          []int    `json:"tvDB"`
 	IMDB          []string `json:"imDB"`
 	TMDB          TMDBIDs  `json:"tmdb"`
@@ -164,11 +165,12 @@ type Rating struct {
 // Title is one AniDB title. Type is Main, Official, Short, Synonym, TitleCard,
 // KanjiReading or None, and Language is an AniDB code such as x-jat or en.
 type Title struct {
-	Name      string `json:"name"`
-	Language  string `json:"language"`
-	Type      string `json:"type"`
-	Default   bool   `json:"default"`
-	Preferred bool   `json:"preferred"`
+	Name        string `json:"name"`
+	Language    string `json:"language"`
+	Type        string `json:"type"`
+	Default     bool   `json:"default"`
+	Preferred   bool   `json:"preferred"`
+	Synthesized bool   `json:"synthesized,omitempty"`
 }
 
 // Tag is one series tag from /Series/{id}/Tags.
@@ -202,6 +204,10 @@ type Person struct {
 // TMDBEpisode is the part of a TMDB episode the plugin reads: where it sits in
 // its TMDB show. Season 0 holds TMDB's specials.
 type TMDBEpisode struct {
+	Title         string
+	Titles        []Title
+	Overviews     []Overview
+	UserRating    *Rating
 	ID            int `json:"ID"`
 	ShowID        int `json:"ShowID"`
 	SeasonNumber  int `json:"SeasonNumber"`
@@ -210,6 +216,8 @@ type TMDBEpisode struct {
 
 // TMDBShow is the part of a linked TMDB show the plugin reads.
 type TMDBShow struct {
+	Titles         []Title
+	Overviews      []Overview
 	ContentRatings []ContentRating `json:"contentRatings"`
 }
 
@@ -301,7 +309,40 @@ type Group struct {
 	Updated     time.Time `json:"updated"`
 }
 
+type SeriesOrdering struct {
+	ID     string
+	Name   string
+	Groups []OrderingGroup
+}
+
+type OrderingGroup struct {
+	ID           string
+	Name         string
+	SeasonNumber int
+	IsSpecial    bool
+	Episodes     []OrderingEpisode
+}
+
+type OrderingEpisode struct {
+	ID                      string
+	ShokoEpisodeID          *int
+	EpisodeNumber           int
+	IsSpecial               bool
+	AirsBeforeSeasonNumber  *int
+	AirsAfterSeasonNumber   *int
+	AirsBeforeEpisodeNumber *int
+	AirsAfterEpisodeID      *string
+	AirsBeforeEpisodeID     *string
+}
+
+type Overview struct {
+	Language string
+	Value    string
+}
+
 type Episode struct {
+	Duration    string         `json:"duration"`
+	Overviews   []Overview     `json:"overviews,omitempty"`
 	IDs         IDs            `json:"ids"`
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
@@ -337,49 +378,27 @@ func (e Episode) WatchedAt() (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// TMDBTitles returns the titles of the linked TMDB episodes, in Shoko's order.
-func (e Episode) TMDBTitles() []string {
-	if len(e.TMDB) == 0 {
+// TMDBEpisodes tolerates missing or incompatible optional TMDB data.
+func (e Episode) TMDBEpisodes() []TMDBEpisode {
+	var data struct{ Episodes []TMDBEpisode }
+	if json.Unmarshal(e.TMDB, &data) != nil {
 		return nil
 	}
-	var data struct {
-		Episodes []struct {
-			Title string `json:"title"`
-		} `json:"episodes"`
-	}
-	if err := json.Unmarshal(e.TMDB, &data); err != nil {
-		return nil
-	}
-	titles := make([]string, 0, len(data.Episodes))
-	for _, episode := range data.Episodes {
-		titles = append(titles, episode.Title)
-	}
-	return titles
+	return data.Episodes
 }
 
-// TMDBRating returns the community rating of the first linked TMDB episode
-// that has one.
-func (e Episode) TMDBRating() (Rating, bool) {
-	if len(e.TMDB) == 0 {
-		return Rating{}, false
+// RuntimeMinutes converts Shoko's TimeSpan to Silo's whole minutes.
+func (e Episode) RuntimeMinutes() int32 {
+	t, err := time.Parse("15:04:05", e.Duration)
+	if err != nil {
+		return 0
 	}
-	var data struct {
-		Episodes []struct {
-			UserRating *Rating `json:"userRating"`
-		} `json:"episodes"`
-	}
-	if err := json.Unmarshal(e.TMDB, &data); err != nil {
-		return Rating{}, false
-	}
-	for _, episode := range data.Episodes {
-		if rating := episode.UserRating; rating != nil && rating.Value > 0 && rating.MaxValue > 0 {
-			return *rating, true
-		}
-	}
-	return Rating{}, false
+	return int32(t.Hour()*60 + t.Minute())
 }
 
 type Series struct {
+	SortName    string         `json:"sortName"`
+	Overviews   []Overview     `json:"overviews,omitempty"`
 	IDs         IDs            `json:"ids"`
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
@@ -399,17 +418,21 @@ func (s Series) AnimeID() int {
 
 // Snapshot is the graph consumed by the topology planner.
 type Snapshot struct {
-	ManagedFolders map[int]ManagedFolder
-	Files          []File
-	Groups         map[int]Group
-	GroupSeries    map[int][]int
-	Series         map[int]Series
-	Episodes       map[int]Episode
+	SeriesOrderings map[int]SeriesOrdering
+	SeriesTags      map[int][]Tag
+	ManagedFolders  map[int]ManagedFolder
+	Files           []File
+	Groups          map[int]Group
+	GroupSeries     map[int][]int
+	Series          map[int]Series
+	Episodes        map[int]Episode
 }
 
 // TMDBMovie holds the movie fields exposed by Shoko's v3 TMDB routes.
 // Runtime is normalized to minutes for Silo.
 type TMDBMovie struct {
+	Titles         []Title
+	Overviews      []Overview
 	ID             int             `json:"id"`
 	Title          string          `json:"title"`
 	Overview       string          `json:"overview"`

@@ -32,12 +32,13 @@ const (
 var stateSaveInterval = 5 * time.Second
 
 type Engine struct {
-	client           *shoko.Client
-	reconciler       *vfs.Reconciler
-	managedFolderMap map[int]string
-	folderIDs        []int
-	fingerprint      string
-	concurrency      int
+	client                   *shoko.Client
+	reconciler               *vfs.Reconciler
+	managedFolderMap         map[int]string
+	folderIDs                []int
+	fingerprint              string
+	concurrency              int
+	includeTags, excludeTags string
 
 	// Views are immutable. The next Apply can take exclusive ownership of
 	// the mutable state from the last commit when its revision still matches.
@@ -50,10 +51,11 @@ type Engine struct {
 // Config contains the already validated runtime objects. The engine never
 // writes to Shoko. It updates the configured VFS and local state database.
 type Config struct {
-	Client           *shoko.Client
-	Reconciler       *vfs.Reconciler
-	ManagedFolderMap map[int]string
-	Concurrency      int
+	Client                   *shoko.Client
+	Reconciler               *vfs.Reconciler
+	ManagedFolderMap         map[int]string
+	Concurrency              int
+	IncludeTags, ExcludeTags string
 }
 
 type Outcome struct {
@@ -86,15 +88,18 @@ func New(cfg Config) (*Engine, error) {
 		concurrency = defaultConcurrency
 	}
 	fingerprintData, err := json.Marshal(struct {
-		Root    string         `json:"root"`
-		Mapping map[int]string `json:"mapping"`
-	}{Root: cfg.Reconciler.Root(), Mapping: cfg.ManagedFolderMap})
+		IncludeTags, ExcludeTags string
+		Root                     string         `json:"root"`
+		Mapping                  map[int]string `json:"mapping"`
+	}{IncludeTags: cfg.IncludeTags, ExcludeTags: cfg.ExcludeTags, Root: cfg.Reconciler.Root(), Mapping: cfg.ManagedFolderMap})
 	if err != nil {
 		return nil, fmt.Errorf("reconcile: fingerprint config: %w", err)
 	}
 	digest := sha256.Sum256(fingerprintData)
 	return &Engine{
 		client:           cfg.Client,
+		includeTags:      cfg.IncludeTags,
+		excludeTags:      cfg.ExcludeTags,
 		reconciler:       cfg.Reconciler,
 		managedFolderMap: cloneMap(cfg.ManagedFolderMap),
 		folderIDs:        folderIDs,
@@ -164,19 +169,7 @@ func (e *Engine) Step(ctx context.Context, budget time.Duration) (Outcome, error
 				outcome = e.progress(state)
 				return persist()
 			}
-			var fetch func(context.Context, *crawlState) error
-			switch state.Phase {
-			case phaseFolders:
-				fetch = e.fetchFolders
-			case phaseFiles:
-				fetch = e.fetchFilePage
-			case phaseSeries:
-				fetch = e.fetchSeries
-			case phaseGroups:
-				fetch = e.fetchGroups
-			case phaseEpisodes:
-				fetch = e.fetchEpisodes
-			case phaseReady:
+			if state.Phase == phaseReady {
 				// Do not begin a large filesystem commit at the tail end of a
 				// scheduled-task budget. The commit does not stop at the budget,
 				// so the background crawl, which has no deadline, picks it up.
@@ -207,11 +200,9 @@ func (e *Engine) Step(ctx context.Context, budget time.Duration) (Outcome, error
 				outcome.Plan = plan
 				outcome.Result = result
 				return nil
-			default:
-				return fmt.Errorf("reconcile: unsupported crawl phase %q", state.Phase)
 			}
 			before := state.Phase
-			err := fetch(stepCtx, state)
+			err := e.fetch(stepCtx, state)
 			// A failed batch still records the lookups in it that succeeded.
 			dirty = true
 			if err != nil {
@@ -239,26 +230,70 @@ func (e *Engine) Step(ctx context.Context, budget time.Duration) (Outcome, error
 	return outcome, nil
 }
 
+// Preview runs the same crawl in memory, without writing a checkpoint or slots.
+func (e *Engine) Preview(ctx context.Context) (topology.Plan, error) {
+	c := e.newState()
+	for c.Phase != phaseReady {
+		if err := ctx.Err(); err != nil {
+			return topology.Plan{}, err
+		}
+		if err := e.fetch(ctx, c); err != nil {
+			return topology.Plan{}, err
+		}
+	}
+	return e.Plan(stateSnapshot(c))
+}
+
+func (e *Engine) fetch(ctx context.Context, c *crawlState) error {
+	switch c.Phase {
+	case phaseFolders:
+		return e.fetchFolders(ctx, c)
+	case phaseFiles:
+		return e.fetchFilePage(ctx, c)
+	case phaseSeries:
+		return e.fetchSeries(ctx, c)
+	case phaseGroups:
+		return e.fetchGroups(ctx, c)
+	case phaseEpisodes:
+		return e.fetchEpisodes(ctx, c)
+	case phaseLayout:
+		if c.LayoutIndex == len(c.LayoutIDs) {
+			c.Phase = phaseReady
+			return nil
+		}
+		end := min(c.LayoutIndex+e.concurrency, len(c.LayoutIDs))
+		if err := e.refreshLayouts(ctx, c, c.LayoutIDs[c.LayoutIndex:end]); err != nil {
+			return err
+		}
+		c.LayoutIndex = end
+		return nil
+	default:
+		return fmt.Errorf("reconcile: unsupported crawl phase %q", c.Phase)
+	}
+}
+
 func (e *Engine) newState() *crawlState {
 	nextPages := make(map[int]int, len(e.folderIDs))
 	for _, id := range e.folderIDs {
 		nextPages[id] = 1
 	}
 	return &crawlState{
-		Version:        stateVersion,
-		Fingerprint:    e.fingerprint,
-		Phase:          phaseFolders,
-		FolderIDs:      append([]int(nil), e.folderIDs...),
-		ManagedFolders: make(map[int]shoko.ManagedFolder),
-		NextFilePage:   nextPages,
-		Files:          make([]shoko.File, 0),
-		SeriesDone:     make(map[int]bool),
-		Series:         make(map[int]shoko.Series),
-		GroupDone:      make(map[int]bool),
-		Groups:         make(map[int]shoko.Group),
-		GroupSeries:    make(map[int][]int),
-		EpisodeDone:    make(map[int]bool),
-		Episodes:       make(map[int]shoko.Episode),
+		Version:         stateVersion,
+		Fingerprint:     e.fingerprint,
+		Phase:           phaseFolders,
+		FolderIDs:       append([]int(nil), e.folderIDs...),
+		ManagedFolders:  make(map[int]shoko.ManagedFolder),
+		NextFilePage:    nextPages,
+		Files:           make([]shoko.File, 0),
+		SeriesOrderings: make(map[int]shoko.SeriesOrdering),
+		SeriesTags:      make(map[int][]shoko.Tag),
+		SeriesDone:      make(map[int]bool),
+		Series:          make(map[int]shoko.Series),
+		GroupDone:       make(map[int]bool),
+		Groups:          make(map[int]shoko.Group),
+		GroupSeries:     make(map[int][]int),
+		EpisodeDone:     make(map[int]bool),
+		Episodes:        make(map[int]shoko.Episode),
 	}
 }
 
@@ -449,7 +484,7 @@ func (e *Engine) fetchGroups(ctx context.Context, state *crawlState) error {
 			continue
 		}
 		state.Groups[item.id] = item.group
-		// Keep Shoko's order: it decides the group's season numbers.
+		// Shoko order seeds new seasons. Existing assignments take precedence.
 		memberIDs := make([]int, 0, len(item.series))
 		for _, series := range item.series {
 			if series.IDs.ID <= 0 {
@@ -536,7 +571,8 @@ func (e *Engine) fetchEpisodes(ctx context.Context, state *crawlState) error {
 		}
 	}
 	if len(pending) == 0 {
-		state.Phase = phaseReady
+		state.LayoutIDs = sortedKeys(state.Series)
+		state.Phase = phaseLayout
 		return nil
 	}
 	if len(pending) > e.concurrency {
@@ -575,7 +611,7 @@ func (e *Engine) fetchEpisodes(ctx context.Context, state *crawlState) error {
 		return firstErr
 	}
 	// Stay in this phase while episodes remain; the empty-pending check above
-	// advances to phaseReady once every batch has been fetched.
+	// advances to phaseLayout once every batch has been fetched.
 	return ctx.Err()
 }
 
@@ -584,11 +620,15 @@ func (e *Engine) fetchEpisodes(ctx context.Context, state *crawlState) error {
 // Shoko reported, checks only links that change and syncs themes only in the
 // show and season folders they are in.
 func (e *Engine) commit(ctx context.Context, locked *vfs.Reconciler, state *crawlState, incremental bool) (topology.Plan, vfs.Result, error) {
-	plan, err := e.Plan(stateSnapshot(state))
+	prior, err := locked.Store().Slots()
 	if err != nil {
 		return topology.Plan{}, vfs.Result{}, err
 	}
-	publish, err := state.snapshotCommit(!incremental)
+	plan, err := e.plan(stateSnapshot(state), prior)
+	if err != nil {
+		return topology.Plan{}, vfs.Result{}, err
+	}
+	publish, err := state.snapshotCommit(!incremental, prior, plan.Slots)
 	if err != nil {
 		return plan, vfs.Result{}, err
 	}

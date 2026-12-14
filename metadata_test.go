@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Ari-03-inc/shokolo/internal/config"
 	"github.com/Ari-03-inc/shokolo/internal/shoko"
 	"github.com/Ari-03-inc/shokolo/internal/vfs"
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
@@ -141,6 +142,7 @@ func TestPeopleAndStudiosFromCast(t *testing.T) {
 		"2 actor Minor VA/Sidekick ",
 		"3 director A Director/ ",
 		"4 creator Mangaka/ ",
+		"5 character_designer Designer/ ",
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("people =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -205,7 +207,7 @@ func TestEpisodeRecordStillAirDateAndRating(t *testing.T) {
 		Images: shoko.Images{Thumbnails: []shoko.Image{{ID: 9, Type: "Thumbnail", Source: "TMDB", Available: true}}, Backdrops: []shoko.Image{{ID: 3, Type: "Backdrop", Source: "AniDB", Available: true}}},
 		TMDB:   []byte(`{"Episodes":[{"UserRating":{"Value":7.5,"MaxValue":10,"Votes":12}}]}`),
 	}
-	record := episodeRecord(1, 1, stable)
+	record := episodeRecord(1, 1, stable, config.Connection{})
 	if record.GetStillPath() != "shokolo://image/TMDB/Thumbnail/9" || record.GetAirDate() != "2020-04-05" || record.GetRatings().AsMap()["tmdb"] != 7.5 {
 		t.Fatalf("stable record = %#v", record)
 	}
@@ -214,7 +216,7 @@ func TestEpisodeRecordStillAirDateAndRating(t *testing.T) {
 		t.Fatalf("stable backdrop used as still: %q", still)
 	}
 	daily := shoko.Episode{Images: shoko.Images{Backdrops: []shoko.Image{{UID: uid, Available: true}}}, TMDB: []byte(`{"Episodes":"unexpected"}`)}
-	record = episodeRecord(1, 1, daily)
+	record = episodeRecord(1, 1, daily, config.Connection{})
 	if record.GetStillPath() != "shokolo://image/"+uid || record.GetRatings() != nil {
 		t.Fatalf("daily record = %#v", record)
 	}
@@ -234,6 +236,7 @@ func showServer(t *testing.T, stable bool, failCast bool) *httptest.Server {
 			id, name, name, id*10, kind, name, air, end, restricted, rating, name, name)
 	}
 	responses := map[string]string{
+		"/Init/Version":       `{"Server":{"Version":"5.2"}}`,
 		"/Group/5":            `{"IDs":{"ID":5,"MainSeries":7},"Name":"The Group","Description":"[b]Group[/b] overview"}`,
 		"/Group/5/Series":     "[" + series(7, "First", "TV", "2010-01-01", `"2010-03-31"`, 800, false) + "," + series(8, "Second", "OVA", "2012-05-01", `"2012-05-01"`, 600, false) + "]",
 		"/Series/7/Tags":      `[{"ID":1,"Name":"action","Weight":600,"Source":"AniDB"},{"ID":2,"Name":"18 restricted","Source":"AniDB"}]`,
@@ -443,7 +446,7 @@ func TestEpisodeTitleReplacesNamesShokoMadeUp(t *testing.T) {
 		{"made up without a TMDB title", `{"Name":"Folge 3","AniDB":{"Titles":[]}}`, "Folge 3"},
 		{"named by a Shoko user", `{"Name":"Mein Titel","HasCustomName":true,"AniDB":{"Titles":[]},` + tmdb + `}`, "Mein Titel"},
 		{"real AniDB title", `{"Name":"第3話 旅立ち","AniDB":{"Titles":[{"Name":"第3話 旅立ち","Language":"ja","Type":"Official","Source":"AniDB"}]},` + tmdb + `}`, "第3話 旅立ち"},
-		{"no AniDB data asked for", `{"Name":"Folge 3",` + tmdb + `}`, "Folge 3"},
+		{"localized generic without AniDB", `{"Name":"Folge 3",` + tmdb + `}`, "The Return"},
 	}
 	for _, tt := range tests {
 		if got := episodeTitle(decode(tt.raw)); got != tt.want {

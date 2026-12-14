@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/Ari-03-inc/shokolo/internal/config"
 	"github.com/Ari-03-inc/shokolo/internal/identity"
 	"github.com/Ari-03-inc/shokolo/internal/shoko"
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
@@ -38,7 +40,18 @@ type seriesDetails struct {
 
 const detailConcurrency = 8
 
-func fetchSeriesDetails(ctx context.Context, client *shoko.Client, members []shoko.Series) []seriesDetails {
+func translationFields(cfg config.Connection) []string {
+	var fields []string
+	if cfg.TitleLanguage != "" {
+		fields = append(fields, "Titles")
+	}
+	if cfg.OverviewLanguage != "" {
+		fields = append(fields, "Overviews")
+	}
+	return fields
+}
+
+func fetchSeriesDetails(ctx context.Context, client *shoko.Client, members []shoko.Series, cfg config.Connection) []seriesDetails {
 	details := make([]seriesDetails, len(members))
 	limit := make(chan struct{}, detailConcurrency)
 	var wg sync.WaitGroup
@@ -51,28 +64,33 @@ func fetchSeriesDetails(ctx context.Context, client *shoko.Client, members []sho
 			detail := &details[i]
 			detail.genres, detail.genresErr = client.SeriesGenres(ctx, id)
 			detail.cast, detail.castErr = client.SeriesCast(ctx, id)
-			detail.tmdbShows, detail.tmdbErr = client.SeriesTMDBShows(ctx, id)
+			detail.tmdbShows, detail.tmdbErr = client.SeriesTMDBShows(ctx, id, translationFields(cfg)...)
 		}(i, series.IDs.ID)
 	}
 	wg.Wait()
 	return details
 }
 
-// addShowDetails fills the show-level fields of item. A field whose source
-// could not be fetched for every series is left empty rather than sent
-// incomplete, since Silo replaces lists like the cast as a whole.
-func addShowDetails(ctx context.Context, client *shoko.Client, item *pluginv1.MetadataItem, members []shoko.Series, mainSeriesID int, now time.Time) error {
+// Merge each successful source independently across member series.
+func addShowDetails(ctx context.Context, client *shoko.Client, item *pluginv1.MetadataItem, members []shoko.Series, mainSeriesID int, now time.Time, cfg config.Connection) error {
 	if len(members) == 0 {
 		return nil
 	}
-	details := fetchSeriesDetails(ctx, client, members)
+	details := fetchSeriesDetails(ctx, client, members, cfg)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
 	item.FirstAirDate, item.LastAirDate, item.Status = showSchedule(members, now)
 	item.Ratings = anidbRatings(members)
-	item.TitleAliases = titleAliases(mainSeries(members, mainSeriesID))
+	main := mainSeries(members, mainSeriesID)
+	item.TitleAliases = titleAliases(main)
+	for i, member := range members {
+		if member.IDs.ID == main.IDs.ID && len(details[i].tmdbShows) == 1 {
+			show := details[i].tmdbShows[0]
+			applyTranslations(item, show.Titles, show.Overviews, cfg)
+		}
+	}
 	item.TitleAliasesComplete = len(item.TitleAliases) > 0
 
 	addCredits(item, details)
@@ -80,39 +98,25 @@ func addShowDetails(ctx context.Context, client *shoko.Client, item *pluginv1.Me
 	for _, series := range members {
 		restricted = restricted || (series.AniDB != nil && series.AniDB.Restricted)
 	}
-	if err := firstError(details, func(d seriesDetails) error { return d.tmdbErr }); err != nil && !restricted {
-		logDetailError("content rating", err)
-	} else {
-		item.ContentRating = contentRating(details, restricted)
-	}
+	item.ContentRating = contentRating(details, restricted)
 	return nil
 }
 
 func addCredits(item *pluginv1.MetadataItem, details []seriesDetails) {
-	if err := firstError(details, func(d seriesDetails) error { return d.genresErr }); err != nil {
-		logDetailError("genres", err)
-	} else {
-		item.Genres = genres(details)
+	for _, d := range details {
+		logDetailError("genres", d.genresErr)
+		logDetailError("cast and studios", d.castErr)
+		logDetailError("content rating", d.tmdbErr)
 	}
-	if err := firstError(details, func(d seriesDetails) error { return d.castErr }); err != nil {
-		logDetailError("cast and studios", err)
-	} else {
-		item.Studios = studios(details)
-		item.People = people(details)
-	}
-}
-
-func firstError(details []seriesDetails, pick func(seriesDetails) error) error {
-	for _, detail := range details {
-		if err := pick(detail); err != nil {
-			return err
-		}
-	}
-	return nil
+	item.Genres = genres(details)
+	item.Studios = studios(details)
+	item.People = people(details)
 }
 
 func logDetailError(field string, err error) {
-	fmt.Fprintf(os.Stderr, "shokolo: leaving out %s: %v\n", field, err)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "shokolo: failed to fetch %s: %v\n", field, err)
+	}
 }
 
 func mainSeries(members []shoko.Series, mainSeriesID int) shoko.Series {
@@ -248,7 +252,7 @@ func anidbRatings(members []shoko.Series) *structpb.Struct {
 // the library's language, which is often an AniDB synonym or abbreviation such
 // as "AoT". The original title becomes the AniDB main title.
 func setTitleLanguage(item *pluginv1.MetadataItem, language string, series shoko.Series) {
-	if base := baseLanguage(language); base != "" && strings.TrimSpace(item.Title) != "" {
+	if base := baseLanguage(language); base != "" && item.TitleLanguage == "" && strings.TrimSpace(item.Title) != "" {
 		item.TitleLanguage = base
 	}
 	if series.AniDB == nil {
@@ -380,15 +384,19 @@ func studios(details []seriesDetails) []string {
 	return result
 }
 
-// personKinds maps Shoko's credit types to Silo's. Other credits, such as
-// character design and general staff, have no Silo kind and are left out.
+// personKinds maps Shoko staff roles to the credit kinds sent to Silo.
 var personKinds = map[string]string{
-	"Actor":          "actor",
-	"Director":       "director",
-	"SeriesComposer": "writer",
-	"SourceWork":     "creator",
-	"Music":          "composer",
-	"Producer":       "producer",
+	"Actor":             "actor",
+	"Director":          "director",
+	"SeriesComposer":    "writer",
+	"SourceWork":        "creator",
+	"Music":             "composer",
+	"Producer":          "producer",
+	"CharacterDesign":   "character_designer",
+	"AnimationDirector": "director",
+	"ArtDirector":       "art_director",
+	"Screenplay":        "writer",
+	"Staff":             "staff",
 }
 
 // characterRank orders voice actors from main to background characters.
@@ -481,24 +489,74 @@ func strictestUSRating(ratings []shoko.ContentRating) string {
 	return best
 }
 
-func episodeRecord(season, number int, episode shoko.Episode) *pluginv1.EpisodeRecord {
+// Shoko omits alternate TMDB translations from its normal episode list.
+// Ask only for linked episodes that still need a configured language.
+func fillEpisodeTranslations(ctx context.Context, client *shoko.Client, ep shoko.Episode, r *pluginv1.EpisodeRecord, cfg config.Connection) {
+	needTitle := cfg.TitleLanguage != "" && !languageMatches(r.TitleLanguage, cfg.TitleLanguage)
+	needOverview := cfg.OverviewLanguage != "" && r.OverviewLanguage == ""
+	if (!needTitle && !needOverview) || (len(ep.IDs.TMDB.Episode) == 0 && len(ep.TMDBEpisodes()) == 0) {
+		return
+	}
+	translations, err := client.EpisodeTranslations(ctx, ep.IDs.ID)
+	if err != nil {
+		logDetailError("episode translations", err)
+		return
+	}
+	for _, tmdb := range translations {
+		if needTitle {
+			if title, lang := bestTitle(tmdb.Titles, cfg.TitleLanguage); title != "" {
+				r.Title, r.TitleLanguage = title, lang
+				needTitle = false
+			}
+		}
+		if needOverview {
+			if overview, lang := localizedOverview("", tmdb.Overviews, cfg.OverviewLanguage); lang != "" {
+				r.Overview, r.OverviewLanguage = overview, lang
+				needOverview = false
+			}
+		}
+	}
+}
+
+func episodeRecord(season, number int, episode shoko.Episode, cfg config.Connection) *pluginv1.EpisodeRecord {
+	ids := identity.Token{EpisodeID: episode.IDs.ID, SeriesID: episode.IDs.ParentSeries}.ProviderIDs()
+	if cfg.EmitExternalEpisodeIDs {
+		ids = episodeIDs(episode)
+	}
+	linked := episode.TMDBEpisodes()
+	title, language := resolveTitle(episode, linked, cfg.TitleLanguage)
+	overview, overviewLanguage := localizedOverview(episode.Description, episode.Overviews, cfg.OverviewLanguage)
+	for _, tmdb := range linked {
+		if overviewLanguage != "" {
+			break
+		}
+		overview, overviewLanguage = localizedOverview(episode.Description, tmdb.Overviews, cfg.OverviewLanguage)
+	}
 	record := &pluginv1.EpisodeRecord{
-		SeasonNumber:  int32(season),
-		EpisodeNumber: int32(number),
-		Title:         episodeTitle(episode),
-		Overview:      sanitizeDescription(episode.Description),
-		StillPath:     episodeStill(episode.Images),
-		ProviderId:    identity.FormatProviderID("episode", episode.IDs.ID),
-		ProviderIds:   idsStruct(episodeIDs(episode)),
+		SeasonNumber:     int32(season),
+		EpisodeNumber:    int32(number),
+		Title:            title,
+		TitleLanguage:    language,
+		Overview:         overview,
+		OverviewLanguage: overviewLanguage,
+		Runtime:          episode.RuntimeMinutes(),
+		StillPath:        episodeStill(episode.Images),
+		ProviderId:       identity.FormatProviderID("episode", episode.IDs.ID),
+		ProviderIds:      idsStruct(ids),
 	}
 	if episode.AniDB != nil {
 		record.AirDate = startDate(episode.AniDB.AirDate)
 	}
 	// Silo stores TMDB and IMDb scores for episodes, so AniDB's episode score
 	// has nowhere to go.
-	if rating, ok := episode.TMDBRating(); ok {
+	for _, tmdb := range linked {
+		rating := tmdb.UserRating
+		if rating == nil || rating.Value <= 0 || rating.MaxValue <= 0 {
+			continue
+		}
 		if ratings, err := structpb.NewStruct(map[string]any{"tmdb": math.Min(rating.Value/rating.MaxValue, 1) * 10}); err == nil {
 			record.Ratings = ratings
+			break
 		}
 	}
 	return record
@@ -506,7 +564,7 @@ func episodeRecord(season, number int, episode shoko.Episode) *pluginv1.EpisodeR
 
 // placeholderEpisodeTitle matches the names AniDB gives episodes whose real
 // title it does not know yet, such as "Episode 12" or "TBA".
-var placeholderEpisodeTitle = regexp.MustCompile(`(?i)^\s*(episode\s*\d+(\.\d+)?|tba|tbd|to be announced)\s*$`)
+var placeholderEpisodeTitle = regexp.MustCompile(`(?i)^\s*((?:episode|special|ova|credits?|trailer|folge)\s*s?\d+(?:\.\d+)?|第\s*[0-9０-９]+\s*話|tba|tbd|to be announced)\s*$`)
 
 // synthesizedEpisodeName reports whether Shoko made the episode's name up.
 // Daily servers drop AniDB's generic titles, such as "Episode 5", and name an
@@ -515,22 +573,138 @@ var placeholderEpisodeTitle = regexp.MustCompile(`(?i)^\s*(episode\s*\d+(\.\d+)?
 // episode has no AniDB titles at all, unless a Shoko user named it. Stable
 // servers keep AniDB's generic titles, so placeholderEpisodeTitle finds them.
 func synthesizedEpisodeName(episode shoko.Episode) bool {
-	return !episode.HasCustomName && episode.AniDB != nil && len(episode.AniDB.Titles) == 0
-}
-
-// episodeTitle is Shoko's name for the episode, unless that is a placeholder
-// or made up by Shoko, and a linked TMDB episode has a real title.
-func episodeTitle(episode shoko.Episode) string {
-	name := strings.TrimSpace(episode.Name)
-	if name != "" && !placeholderEpisodeTitle.MatchString(name) && !synthesizedEpisodeName(episode) {
-		return name
+	if episode.HasCustomName || episode.AniDB == nil {
+		return false
 	}
-	for _, title := range episode.TMDBTitles() {
-		if title = strings.TrimSpace(title); title != "" && !placeholderEpisodeTitle.MatchString(title) {
-			return title
+	for _, title := range episode.AniDB.Titles {
+		if title.Synthesized && title.Name == episode.Name {
+			return true
 		}
 	}
-	return name
+	return len(episode.AniDB.Titles) == 0
+}
+
+func episodeTitle(episode shoko.Episode) string {
+	title, _ := resolveTitle(episode, episode.TMDBEpisodes(), "")
+	return title
+}
+
+// Combine titles only for file-scoped requests. The individual episodes
+// still have distinct names and identities in GetEpisodes.
+func combinedTitle(span []int, episodes map[int]shoko.Episode, episodeID int, title, language string) string {
+	if len(span) < 2 || !slices.Contains(span, episodeID) {
+		return title
+	}
+	parts := make([]string, 0, len(span))
+	for _, id := range span {
+		name := title
+		if id != episodeID {
+			ep := episodes[id]
+			name, _ = resolveTitle(ep, ep.TMDBEpisodes(), language)
+		}
+		if !usableTitle(name) {
+			return title
+		}
+		parts = append(parts, name)
+	}
+	return strings.Join(slices.Compact(parts), " / ")
+}
+
+func usableTitle(s string) bool {
+	return strings.TrimSpace(s) != "" && !placeholderEpisodeTitle.MatchString(s)
+}
+
+func languageMatches(code, preferred string) bool {
+	return strings.EqualFold(code, preferred) || (baseLanguage(code) != "x" && baseLanguage(code) == baseLanguage(preferred))
+}
+
+// Pick from the requested language first. Within a language Shoko's
+// preferred title takes precedence over official, main and alternate titles.
+func bestTitle(titles []shoko.Title, language string) (string, string) {
+	best, rank := shoko.Title{}, 0
+	for _, t := range titles {
+		if t.Synthesized || !usableTitle(t.Name) || (language != "" && !languageMatches(t.Language, language)) {
+			continue
+		}
+		score := 1
+		switch {
+		case t.Preferred:
+			score = 4
+		case strings.EqualFold(t.Type, "Official"):
+			score = 3
+		case strings.EqualFold(t.Type, "Main"):
+			score = 2
+		}
+		if score > rank {
+			best, rank = t, score
+		}
+	}
+	return strings.TrimSpace(best.Name), baseLanguage(aliasLanguage(best.Language))
+}
+
+func resolveTitle(ep shoko.Episode, linked []shoko.TMDBEpisode, language string) (string, string) {
+	var titles []shoko.Title
+	if ep.AniDB != nil {
+		titles = ep.AniDB.Titles
+	}
+	if language != "" {
+		if title, lang := bestTitle(titles, language); title != "" {
+			return title, lang
+		}
+		for _, tmdb := range linked {
+			if title, lang := bestTitle(tmdb.Titles, language); title != "" {
+				return title, lang
+			}
+		}
+	}
+	name := strings.TrimSpace(ep.Name)
+	if usableTitle(name) && !synthesizedEpisodeName(ep) {
+		return name, ""
+	}
+	for _, tmdb := range linked {
+		if usableTitle(tmdb.Title) {
+			return strings.TrimSpace(tmdb.Title), ""
+		}
+		if title, lang := bestTitle(tmdb.Titles, ""); title != "" {
+			return title, lang
+		}
+	}
+	if title, lang := bestTitle(titles, ""); title != "" {
+		return title, lang
+	}
+	return name, ""
+}
+
+func localizedOverview(fallback string, options []shoko.Overview, language string) (string, string) {
+	if language != "" {
+		for _, o := range options {
+			if languageMatches(o.Language, language) && strings.TrimSpace(o.Value) != "" {
+				return sanitizeDescription(o.Value), baseLanguage(o.Language)
+			}
+		}
+	}
+	return sanitizeDescription(fallback), ""
+}
+
+func localizeSeries(item *pluginv1.MetadataItem, series shoko.Series, cfg config.Connection) {
+	var titles []shoko.Title
+	if series.AniDB != nil {
+		titles = series.AniDB.Titles
+	}
+	applyTranslations(item, titles, series.Overviews, cfg)
+}
+
+func applyTranslations(item *pluginv1.MetadataItem, titles []shoko.Title, overviews []shoko.Overview, cfg config.Connection) {
+	if cfg.TitleLanguage != "" {
+		if title, lang := bestTitle(titles, cfg.TitleLanguage); title != "" {
+			item.Title, item.TitleLanguage = title, lang
+		}
+	}
+	if cfg.OverviewLanguage != "" {
+		if overview, lang := localizedOverview("", overviews, cfg.OverviewLanguage); lang != "" {
+			item.Overview, item.OverviewLanguage = overview, lang
+		}
+	}
 }
 
 // episodeStill picks an episode's still. Stable servers list stills as
@@ -583,6 +757,9 @@ func sanitizeDescription(value string) string {
 // belong to a different catalog item.
 func movieIDs(series shoko.Series) map[string]string {
 	ids := identity.Token{MovieID: series.IDs.ID, SeriesID: series.IDs.ID, AniDBAnimeID: series.AnimeID()}.ProviderIDs()
+	if mal := series.IDs.MAL; len(mal) == 1 && mal[0] > 0 {
+		ids["mal"] = strconv.Itoa(mal[0])
+	}
 	if movies := series.IDs.TMDB.Movie; len(movies) == 1 && movies[0] > 0 {
 		ids["tmdb"] = strconv.Itoa(movies[0])
 	}
@@ -592,7 +769,7 @@ func movieIDs(series shoko.Series) map[string]string {
 	return ids
 }
 
-func movieMetadata(ctx context.Context, client *shoko.Client, series shoko.Series, language string) (*pluginv1.MetadataItem, error) {
+func movieMetadata(ctx context.Context, client *shoko.Client, series shoko.Series, language string, cfg config.Connection) (*pluginv1.MetadataItem, error) {
 	item := seriesMetadata(series, "movie")
 	item.ReleaseDate = seriesAirDate(series)
 	item.Ratings = anidbRatings([]shoko.Series{series})
@@ -604,7 +781,7 @@ func movieMetadata(ctx context.Context, client *shoko.Client, series shoko.Serie
 	d.genres, d.genresErr = client.SeriesGenres(ctx, series.IDs.ID)
 	d.cast, d.castErr = client.SeriesCast(ctx, series.IDs.ID)
 	addCredits(item, []seriesDetails{d})
-	movies, err := client.SeriesTMDBMovies(ctx, series.IDs.ID)
+	movies, err := client.SeriesTMDBMovies(ctx, series.IDs.ID, translationFields(cfg)...)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -625,6 +802,7 @@ func movieMetadata(ctx context.Context, client *shoko.Client, series shoko.Serie
 		item.OriginalTitle = cmp.Or(item.OriginalTitle, item.Title)
 		item.Overview = cmp.Or(item.Overview, sanitizeDescription(movie.Overview))
 		item.Runtime = movie.Runtime
+		applyTranslations(item, movie.Titles, movie.Overviews, cfg)
 		date, _, _ := strings.Cut(movie.ReleasedAt, "T")
 		item.ReleaseDate = cmp.Or(startDate(date), item.ReleaseDate)
 		if item.ReleaseDate != "" {
@@ -632,6 +810,7 @@ func movieMetadata(ctx context.Context, client *shoko.Client, series shoko.Serie
 		}
 		addMovieRating(item, movie.UserRating)
 	}
+	localizeSeries(item, series, cfg)
 	item.ContentRating = strictestUSRating(ratings)
 	if series.AniDB != nil && series.AniDB.Restricted {
 		item.ContentRating = "18+"

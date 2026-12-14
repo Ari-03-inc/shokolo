@@ -7,17 +7,19 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/Ari-03-inc/shokolo/internal/identity"
 	"github.com/Ari-03-inc/shokolo/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/state"
 )
 
 type Mode string
@@ -25,11 +27,13 @@ type Mode string
 const ModeAniDB Mode = "anidb"
 
 type Policy struct {
-	Mode              Mode
-	VFSRoot           string
-	ManagedFolderMap  map[int]string
-	IncludeIgnored    bool
-	IncludeVariations bool
+	PriorSlots               SlotLedger
+	IncludeTags, ExcludeTags string
+	Mode                     Mode
+	VFSRoot                  string
+	ManagedFolderMap         map[int]string
+	IncludeIgnored           bool
+	IncludeVariations        bool
 }
 
 type Kind string
@@ -66,8 +70,11 @@ type Diagnostic struct {
 }
 
 type Plan struct {
-	Entries     []Entry      `json:"entries"`
-	Diagnostics []Diagnostic `json:"diagnostics,omitempty"`
+	EpisodeSpans map[int][]int          `json:"-"`
+	Slots        SlotLedger             `json:"-"`
+	Layouts      map[string]GroupLayout `json:"-"`
+	Entries      []Entry                `json:"entries"`
+	Diagnostics  []Diagnostic           `json:"diagnostics,omitempty"`
 	// ThemePairs links VFS movie, show and season folders to the media folders their
 	// theme songs are kept in sync with.
 	ThemePairs []ThemePair `json:"theme_pairs,omitempty"`
@@ -94,7 +101,7 @@ func (p Policy) Validate() error {
 
 type planBuilder struct {
 	Plan
-	groupLayouts map[int]GroupLayout
+	filtered     map[int]bool
 	seriesGroups map[int]int
 	covered      map[int]bool
 	warned       map[int]bool
@@ -109,12 +116,13 @@ func Build(snapshot shoko.Snapshot, policy Policy) (Plan, error) {
 	}
 	plan := planBuilder{
 		Plan:         Plan{Entries: make([]Entry, 0)},
-		groupLayouts: newSnapshotGroupLayouts(snapshot),
+		filtered:     make(map[int]bool),
 		seriesGroups: newSeriesGroups(snapshot),
 		covered:      make(map[int]bool),
 		warned:       make(map[int]bool),
 		bindings:     make(map[string]movieBinding),
 	}
+	plan.filterTags(snapshot, policy)
 	// A variation is another version of an episode, so it is left out where
 	// another file already gives that episode a link. But Shoko users also
 	// mark the parts of an episode split across files as variations, to clear
@@ -133,7 +141,11 @@ func Build(snapshot shoko.Snapshot, policy Policy) (Plan, error) {
 			plan.addFile(snapshot, policy, file)
 		}
 	}
-	plan.render(snapshot)
+	if err := plan.buildGroupLayouts(snapshot, policy); err != nil {
+		return Plan{}, err
+	}
+	plan.EpisodeSpans = episodeSpans(plan.Entries)
+	plan.render(snapshot, policy.PriorSlots)
 	sort.Slice(plan.Entries, func(i, j int) bool {
 		if plan.Entries[i].LogicalPath == plan.Entries[j].LogicalPath {
 			return plan.Entries[i].StableKey < plan.Entries[j].StableKey
@@ -142,6 +154,70 @@ func Build(snapshot shoko.Snapshot, policy Policy) (Plan, error) {
 	})
 	plan.ThemePairs = ThemePairs(plan.Entries)
 	return plan.Plan, nil
+}
+
+// addFile emits adjacent entries for the same file. Keep an index only
+// for files spanning contiguous episodes in one regular season.
+func episodeSpans(entries []Entry) map[int][]int {
+	spans := make(map[int][]int)
+	for len(entries) > 0 {
+		first := entries[0]
+		end := 1
+		for end < len(entries) && entries[end].ShokoFileID == first.ShokoFileID {
+			end++
+		}
+		file := entries[:end]
+		entries = entries[end:]
+		if len(file) < 2 || first.SeasonNumber == 0 {
+			continue
+		}
+		slices.SortFunc(file, func(a, b Entry) int { return cmp.Compare(a.EpisodeNumber, b.EpisodeNumber) })
+		ids := make([]int, 0, len(file))
+		for i, e := range file {
+			if e.ShokoSeriesID != first.ShokoSeriesID || e.SeasonNumber != first.SeasonNumber || e.EpisodeNumber != file[0].EpisodeNumber+i {
+				break
+			}
+			ids = append(ids, e.ShokoEpisodeID)
+		}
+		if len(ids) == len(file) {
+			spans[first.ShokoFileID] = ids
+		}
+	}
+	return spans
+}
+
+func tagSet(raw string) map[string]bool {
+	set := make(map[string]bool)
+	for tag := range strings.SplitSeq(raw, ",") {
+		if name := strings.ToLower(strings.TrimSpace(tag)); name != "" {
+			set[name] = true
+		}
+	}
+	return set
+}
+
+func (plan *planBuilder) filterTags(snapshot shoko.Snapshot, policy Policy) {
+	include, exclude := tagSet(policy.IncludeTags), tagSet(policy.ExcludeTags)
+	if len(include)+len(exclude) == 0 {
+		return
+	}
+	for _, id := range slices.Sorted(maps.Keys(snapshot.Series)) {
+		matched := len(include) == 0
+		reason := "no include_tags match"
+		for _, tag := range snapshot.SeriesTags[id] {
+			name := strings.ToLower(strings.TrimSpace(tag.Name))
+			if exclude[name] {
+				matched = false
+				reason = "exclude_tags matched " + name
+				break
+			}
+			matched = matched || include[name]
+		}
+		if !matched {
+			plan.filtered[id] = true
+			plan.Diagnostics = append(plan.Diagnostics, Diagnostic{Severity: "info", Message: fmt.Sprintf("filtered series %d: %s", id, reason)})
+		}
+	}
 }
 
 // addFile adds an entry for each episode the file is linked to. Unless the
@@ -169,8 +245,7 @@ func (plan *planBuilder) addFile(snapshot shoko.Snapshot, policy Policy, file sh
 	var movie, tv bool
 	for _, reference := range file.SeriesIDs {
 		for _, episodeReference := range reference.EpisodeIDs {
-			seriesID := pointerValue(reference.SeriesID.ID)
-			episode, episodeID, ok := resolveEpisode(snapshot, seriesID, episodeReference)
+			episode, episodeID, ok := resolveEpisode(snapshot, pointerValue(reference.SeriesID.ID), episodeReference)
 			if !ok {
 				plan.Diagnostics = append(plan.Diagnostics, Diagnostic{
 					FileID:   file.ID,
@@ -179,8 +254,9 @@ func (plan *planBuilder) addFile(snapshot shoko.Snapshot, policy Policy, file sh
 				})
 				continue
 			}
-			if seriesID == 0 {
-				seriesID = episode.IDs.ParentSeries
+			seriesID := cmp.Or(pointerValue(reference.SeriesID.ID), episode.IDs.ParentSeries)
+			if plan.filtered[seriesID] {
+				continue
 			}
 			series, seriesOK := snapshot.Series[seriesID]
 			if !seriesOK {
@@ -225,8 +301,9 @@ func (plan *planBuilder) addFile(snapshot shoko.Snapshot, policy Policy, file sh
 				releaseGroup: pointerValue(episodeReference.ReleaseGroup),
 				skip:         covered && !splitPart(episodeReference.Percentage),
 			}
-			segment := cleanSegment(rootSegment(strings.TrimSpace(series.Name), series.AniDB.AirYear()))
 			if kind == KindMovie {
+				segment := cleanSegment(rootSegment(strings.TrimSpace(series.Name), series.AniDB.AirYear()))
+				entry.ItemDir = filepath.Join(MoviesRoot, segment)
 				entry.MediaRoot = MoviesRoot
 				entry.ShokoGroupID = cmp.Or(groupID, series.IDs.ParentGroup)
 				if !IsRegularEpisode(episode) {
@@ -234,13 +311,7 @@ func (plan *planBuilder) addFile(snapshot shoko.Snapshot, policy Policy, file sh
 				}
 			} else {
 				entry.MediaRoot = SeriesRoot
-				entry.SeasonNumber, entry.EpisodeNumber = EpisodeNumbers(episode)
-				if groupID != 0 {
-					segment = groupRootSegment(snapshot, snapshot.Groups[groupID], groupID, series)
-					entry.SeasonNumber, entry.EpisodeNumber = plan.groupLayouts[groupID].Position(series, episode)
-				}
 			}
-			entry.ItemDir = filepath.Join(entry.MediaRoot, segment)
 			plan.Entries = append(plan.Entries, entry)
 			if !file.IsVariation {
 				plan.covered[episodeID] = true
@@ -273,14 +344,6 @@ func newSeriesGroups(snapshot shoko.Snapshot) map[int]int {
 		}
 	}
 	return groups
-}
-
-func completeAirDate(series shoko.Series) (time.Time, bool) {
-	if series.AniDB == nil {
-		return time.Time{}, false
-	}
-	date, err := time.Parse("2006-01-02", series.AniDB.AirDate)
-	return date, err == nil
 }
 
 // chooseLocation picks the location of a file that its links lead to: one in a
@@ -377,9 +440,17 @@ func splitPart(p shoko.CrossReferencePercentage) bool {
 
 // Resolve collisions and number parts after selecting files, so ignored files
 // and filtered releases cannot create a collision or an extra movie part.
-func (plan *planBuilder) render(snapshot shoko.Snapshot) {
+func (plan *planBuilder) render(snapshot shoko.Snapshot, prior SlotLedger) {
 	plan.mergeMovieFiles()
 	owners := make(map[string]identity.Token)
+	for key, slot := range prior {
+		if key.Kind == state.Folder {
+			token, _, ok := identity.ParseProviderID(key.Scope)
+			if ok {
+				owners[strings.ToLower(filepath.Join(SeriesRoot, slot.Slug))] = token
+			}
+		}
+	}
 	collisions := make(map[string]bool)
 	movies := make(map[int][]*Entry)
 	for i := range plan.Entries {
@@ -398,9 +469,17 @@ func (plan *planBuilder) render(snapshot shoko.Snapshot) {
 		e := &plan.Entries[i]
 		title := filepath.Base(e.ItemDir)
 		token := e.ItemToken()
-		if collisions[strings.ToLower(e.ItemDir)] {
+		folderKey := state.SlotKey{Scope: ShowScope(e.ShokoGroupID, e.ShokoSeriesID), Kind: state.Folder}
+		// An arriving namesake must not move an existing show. Reserve its
+		// disambiguated slug too, so it survives the other show's removal.
+		if collisions[strings.ToLower(e.ItemDir)] && (e.Kind != KindEpisode || prior[folderKey].Slug == "") {
 			suffix := " " + identity.FormatMarkers(token)
 			e.ItemDir = filepath.Join(e.MediaRoot, truncateBytes(title, maxNameBytes-len(suffix))+suffix)
+			if e.Kind == KindEpisode {
+				slot := plan.Slots[folderKey]
+				slot.Slug = filepath.Base(e.ItemDir)
+				plan.Slots[folderKey] = slot
+			}
 		}
 		token.AniDBAnimeID, token.EpisodeID, token.FileID = e.AniDBAnimeID, e.ShokoEpisodeID, e.ShokoFileID
 		dir := e.ItemDir
@@ -418,7 +497,7 @@ func (plan *planBuilder) render(snapshot shoko.Snapshot) {
 			dir = filepath.Join(dir, e.ExtraKind+"s")
 			title = cleanSegment(cmp.Or(snapshot.Episodes[e.ShokoEpisodeID].Name, e.ExtraKind))
 		}
-		suffix += " " + identity.FormatMarkers(token) + filepath.Ext(e.TargetPath)
+		suffix += " " + identity.FormatMarkers(token) + cleanExtension(e.TargetPath)
 		e.LogicalPath = filepath.Join(dir, cleanSegment(truncateBytes(title, maxNameBytes-len(suffix))+suffix))
 	}
 	for _, files := range movies {
@@ -426,39 +505,27 @@ func (plan *planBuilder) render(snapshot shoko.Snapshot) {
 	}
 }
 
-func groupRootSegment(snapshot shoko.Snapshot, group shoko.Group, groupID int, current shoko.Series) string {
-	return rootSegment(cleanSegment(group.Name), groupYear(snapshot, group, groupID, current))
-}
-
-func groupYear(snapshot shoko.Snapshot, group shoko.Group, groupID int, current shoko.Series) int {
-	if group.IDs.MainSeries != 0 {
-		if main, ok := snapshot.Series[group.IDs.MainSeries]; ok && !IsMovie(main) {
-			if year := main.AniDB.AirYear(); year != 0 {
-				return year
+// ShowTitleYear seeds the folder and supplies the year for Silo. Group
+// titles win, with the same series selection as a fallback for blank names.
+func ShowTitleYear(group shoko.Group, members []shoko.Series) (string, int) {
+	title := strings.TrimSpace(group.Name)
+	for _, id := range []int{pointerValue(group.IDs.PreferredSeries), group.IDs.MainSeries} {
+		for _, s := range members {
+			if id > 0 && s.IDs.ID == id {
+				title = cmp.Or(title, strings.TrimSpace(s.Name))
+				if year := s.AniDB.AirYear(); year > 0 {
+					return title, year
+				}
 			}
 		}
 	}
-	earliest := time.Time{}
-	hasEarliest := false
-	seen := make(map[int]struct{}, len(snapshot.GroupSeries[groupID]))
-	for _, memberID := range snapshot.GroupSeries[groupID] {
-		if _, duplicate := seen[memberID]; duplicate {
-			continue
-		}
-		seen[memberID] = struct{}{}
-		member, ok := snapshot.Series[memberID]
-		if !ok || IsMovie(member) {
-			continue
-		}
-		date, complete := completeAirDate(member)
-		if complete && (!hasEarliest || date.Before(earliest)) {
-			earliest, hasEarliest = date, true
+	var first shoko.Series
+	for _, s := range members {
+		if first.IDs.ID == 0 || (s.AniDB.AirYear() > 0 && (first.AniDB.AirYear() == 0 || airedBefore(s, first))) {
+			first = s
 		}
 	}
-	if hasEarliest {
-		return earliest.Year()
-	}
-	return current.AniDB.AirYear()
+	return cmp.Or(title, strings.TrimSpace(first.Name)), first.AniDB.AirYear()
 }
 
 func rootSegment(title string, year int) string {
@@ -535,6 +602,14 @@ func pointerValue(value *int) int {
 		return 0
 	}
 	return *value
+}
+
+func cleanExtension(path string) string {
+	ext := strings.Trim(filepath.Ext(strings.TrimRight(path, ". ")), ". ")
+	if ext == "" {
+		return ""
+	}
+	return "." + truncateBytes(cleanSegment(ext), 32)
 }
 
 func cleanSegment(value string) string {

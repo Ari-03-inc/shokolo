@@ -203,7 +203,7 @@ func renderMovieStack(stack []*Entry, distinguish bool) {
 	limit := maxNameBytes
 	for i, e := range stack {
 		ids = append(ids, e.ShokoEpisodeID)
-		limit = min(limit, maxNameBytes-len(fmt.Sprintf(" - pt%d", i+1))-len(markers)-len(filepath.Ext(e.TargetPath)))
+		limit = min(limit, maxNameBytes-len(fmt.Sprintf(" - pt%d", i+1))-len(markers)-len(cleanExtension(e.TargetPath)))
 	}
 	ids = slices.Compact(ids)
 	base := strings.TrimSuffix(filepath.Base(first.ItemDir), " "+identity.FormatMarkers(first.ItemToken()))
@@ -211,6 +211,6 @@ func renderMovieStack(stack []*Entry, distinguish bool) {
 	for i, e := range stack {
 		e.PartNumber = i + 1
 		e.ShokoEpisodeIDs = ids
-		e.LogicalPath = filepath.Join(e.ItemDir, fmt.Sprintf("%s - pt%d%s%s", title, e.PartNumber, markers, filepath.Ext(e.TargetPath)))
+		e.LogicalPath = filepath.Join(e.ItemDir, fmt.Sprintf("%s - pt%d%s%s", title, e.PartNumber, markers, cleanExtension(e.TargetPath)))
 	}
 }
