@@ -33,8 +33,8 @@ func Scope(t identity.Token) string {
 
 func (p Policy) owner(series shoko.Series, group int) identity.Token {
 	if p.StructureMode == "tmdb" {
-		if ids := series.IDs.TMDB.Show; len(ids) == 1 && ids[0] > 0 {
-			return identity.Token{TMDBShowID: ids[0]}
+		if id := series.SingleTMDBShow(); id > 0 {
+			return identity.Token{TMDBShowID: id}
 		}
 	}
 	if p.StructureMode != "anidb_anime" && group > 0 {

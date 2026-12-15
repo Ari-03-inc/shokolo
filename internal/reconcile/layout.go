@@ -30,13 +30,14 @@ func (e *Engine) refreshLayouts(ctx context.Context, c *crawlState, ids []int) e
 			return d, nil
 		}
 		var err error
-		if orders && !topology.IsMovie(series) {
+		native := e.structureMode == "tmdb" && series.SingleTMDBShow() > 0
+		if orders && !native && !topology.IsMovie(series) {
 			d.order, err = e.client.SeriesPreferredOrdering(ctx, id)
 			if err != nil {
 				return d, err
 			}
 		}
-		if e.seasonOrdering == "chronological" && !topology.IsMovie(series) {
+		if e.seasonOrdering == "chronological" && !native && !topology.IsMovie(series) {
 			d.relations, err = e.client.SeriesRelations(ctx, id)
 			if err != nil {
 				return d, err
@@ -65,6 +66,34 @@ func (e *Engine) refreshLayouts(ctx context.Context, c *crawlState, ids []int) e
 				c.SeriesTags[id] = item.value.tags
 			}
 		}
+	}
+	return ctx.Err()
+}
+
+func linkedShows(c *crawlState, ids []int) []int {
+	set := make(map[int]struct{})
+	for _, id := range ids {
+		s := c.Series[id]
+		if show := s.SingleTMDBShow(); show > 0 && !topology.IsMovie(s) {
+			set[show] = struct{}{}
+		}
+	}
+	return sortedSet(set)
+}
+
+func (e *Engine) refreshTMDB(ctx context.Context, c *crawlState, ids []int) error {
+	bundles, err := fetchAll(ctx, e.concurrency, ids, func(ctx context.Context, id int) (shoko.TMDBBundle, error) {
+		return e.client.TMDBBundle(ctx, id, e.tmdbOrdering)
+	})
+	for id, item := range bundles {
+		b := item.value
+		c.TMDBShows[id] = b.Show
+		c.TMDBSeasons[id] = b.Seasons
+		c.TMDBEpisodes[id] = b.Episodes
+		c.TMDBEpisodeXRefs[id] = b.XRefs
+	}
+	if err != nil {
+		return err
 	}
 	return ctx.Err()
 }

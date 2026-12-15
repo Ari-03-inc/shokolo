@@ -23,10 +23,10 @@ func TestDecodeConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !cfg.SyncSidecars || cfg.MergeSeasons || cfg.StructureMode != "shoko_groups" || cfg.SeasonOrdering != "pinned_preferred" {
+	if !cfg.SyncSidecars || cfg.MergeSeasons || cfg.StructureMode != "tmdb" || cfg.TMDBOrdering != "shoko_preferred" || cfg.SeasonOrdering != "pinned_preferred" {
 		t.Fatal("unexpected structure or sidecar defaults")
 	}
-	for _, field := range []string{"structure_mode", "season_ordering"} {
+	for _, field := range []string{"structure_mode", "season_ordering", "tmdb_ordering"} {
 		value.Fields[field] = structpb.NewStringValue("invalid")
 		if _, err := Decode([]*pluginv1.ConfigEntry{{Key: connectionKey, Value: value}}); err == nil {
 			t.Fatal(field)

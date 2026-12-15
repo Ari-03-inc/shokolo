@@ -55,6 +55,7 @@ func PlanArtwork(client *shoko.Client, snapshot shoko.Snapshot, plan topology.Pl
 		if entry.ItemDir != "" && !seen[entry.ItemDir] {
 			seen[entry.ItemDir] = true
 			if owner.TMDBShowID > 0 {
+				folder(entry.ItemDir, snapshot.TMDBShows[owner.TMDBShowID].Images, "", true)
 				folder(entry.ItemDir, plan.Layouts[topology.Scope(owner)].MainSeries().Images, "", true)
 			}
 			if owner.GroupID > 0 {
@@ -73,8 +74,12 @@ func PlanArtwork(client *shoko.Client, snapshot shoko.Snapshot, plan topology.Pl
 				folder(entry.SeasonDir, group.Images, override.Specials, false)
 			}
 			layout := plan.Layouts[topology.Scope(owner)]
-			if owner.TMDBShowID > 0 && entry.SeasonNumber == 0 {
-				series = layout.MainSeries()
+			if layout.TMDB != nil {
+				season := layout.TMDB.Seasons[entry.SeasonNumber]
+				folder(entry.SeasonDir, season.Images, "", false)
+				for _, sid := range season.SeriesIDs {
+					folder(entry.SeasonDir, snapshot.Series[sid].Images, "", false)
+				}
 			}
 			for _, slot := range layout.Seasons {
 				if slot.Number == entry.SeasonNumber {
@@ -87,6 +92,12 @@ func PlanArtwork(client *shoko.Client, snapshot shoko.Snapshot, plan topology.Pl
 		if entry.Kind == topology.KindEpisode {
 			images := snapshot.Episodes[entry.ShokoEpisodeID].Images
 			base := strings.TrimSuffix(entry.LogicalPath, filepath.Ext(entry.LogicalPath)) + "-thumb"
+			if tmdb := plan.Layouts[topology.Scope(owner)].TMDB; tmdb != nil {
+				if ep := tmdb.Episodes[topology.Position{Season: entry.SeasonNumber, Number: entry.EpisodeNumber}].Episode; ep != nil {
+					put(base, preferredID(ep.Images.Thumbnails))
+					put(base, preferredID(ep.Images.Backdrops))
+				}
+			}
 			put(base, preferredID(images.Thumbnails))
 			put(base, preferredID(images.Backdrops))
 		}

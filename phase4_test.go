@@ -155,14 +155,14 @@ func TestAllStructurePoliciesAgreeWithMetadata(t *testing.T) {
 							scope = "tmdb:100"
 						}
 						first := 8
-						if order == "release_date" {
+						if order == "release_date" || mode == "tmdb" {
 							first = 7
 						}
 						season, number := 1, 1
 						if mode == "anidb_anime" {
 							scope = fmt.Sprintf("series:%d", id)
 						} else if id != first {
-							if merge {
+							if merge && mode != "tmdb" {
 								number = 2
 							} else {
 								season = 2
@@ -184,7 +184,7 @@ func TestAllStructurePoliciesAgreeWithMetadata(t *testing.T) {
 						}
 						seasons, err := metadata.GetSeasons(ctx, &pluginv1.GetSeasonsRequest{SeriesProviderId: scope})
 						count := 2
-						if mode == "anidb_anime" || merge {
+						if mode == "anidb_anime" || (merge && mode != "tmdb") {
 							count = 1
 						}
 						if err != nil || len(seasons.GetSeasons()) != count || int(seasons.Seasons[season-1].SeasonNumber) != season {
@@ -201,7 +201,7 @@ func TestAllStructurePoliciesAgreeWithMetadata(t *testing.T) {
 						}
 					}
 					want := int32(0)
-					if order == "chronological" {
+					if order == "chronological" && mode != "tmdb" {
 						want = 2
 					}
 					if got := f.relations.Load(); got != want {
@@ -217,7 +217,7 @@ func TestAdminRoutesAndReadOnlyPlan(t *testing.T) {
 	f := newLibraryFixture(t)
 	cfg := f.cfg
 	path := filepath.Join(t.TempDir(), "plan.json")
-	raw := fmt.Sprintf(`{"base_url":%q,"api_key":%q,"vfs_root":%q,"state_dir":%q,"managed_folder_map":{"1":%q}}`, cfg.BaseURL, cfg.APIKey, cfg.VFSRoot, cfg.StateDir, cfg.ManagedFolderMap[1])
+	raw := fmt.Sprintf(`{"structure_mode":"shoko_groups","base_url":%q,"api_key":%q,"vfs_root":%q,"state_dir":%q,"managed_folder_map":{"1":%q}}`, cfg.BaseURL, cfg.APIKey, cfg.VFSRoot, cfg.StateDir, cfg.ManagedFolderMap[1])
 	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -349,7 +349,7 @@ func TestPlanPreservesIdleDatabaseAndLinks(t *testing.T) {
 	}
 	cfg := f.cfg
 	path := filepath.Join(t.TempDir(), "config.json")
-	data := fmt.Sprintf(`{"base_url":%q,"api_key":%q,"vfs_root":%q,"state_dir":%q,"managed_folder_map":{"1":%q}}`, cfg.BaseURL, cfg.APIKey, cfg.VFSRoot, cfg.StateDir, cfg.ManagedFolderMap[1])
+	data := fmt.Sprintf(`{"structure_mode":"shoko_groups","base_url":%q,"api_key":%q,"vfs_root":%q,"state_dir":%q,"managed_folder_map":{"1":%q}}`, cfg.BaseURL, cfg.APIKey, cfg.VFSRoot, cfg.StateDir, cfg.ManagedFolderMap[1])
 	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}

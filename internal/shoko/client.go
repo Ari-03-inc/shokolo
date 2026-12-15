@@ -175,7 +175,7 @@ func (c *Client) do(ctx context.Context, method, target, endpoint string, payloa
 		return nil
 	}
 	if trimmed := bytes.TrimSpace(body); len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return fmt.Errorf("shoko: empty or null %s response", endpoint)
+		return fmt.Errorf("%w %s response", errEmptyResponse, endpoint)
 	}
 	if err := json.Unmarshal(body, dst); err != nil {
 		return fmt.Errorf("shoko: decode %s response: %w", endpoint, err)
@@ -1063,4 +1063,139 @@ func (c *Client) TMDBMovie(ctx context.Context, id int) (TMDBMovie, bool, error)
 		return TMDBMovie{}, false, fmt.Errorf("shoko: unexpected TMDB movie ID %d for %d", movie.ID, id)
 	}
 	return movie, true, nil
+}
+
+var errEmptyResponse = errors.New("shoko: empty or null")
+
+func tmdbQuery(ordering, include string) url.Values {
+	q := url.Values{"include": {include}}
+	if ordering == "aired" {
+		q.Set("alternateOrderingID", "default")
+	}
+	return q
+}
+
+// TMDB routes are optional on older servers. Missing data here affects only
+// numbering and metadata, never the set of files in the crawl.
+func (c *Client) tmdbRead(ctx context.Context, id int, suffix string, q url.Values) (json.RawMessage, error) {
+	if id <= 0 {
+		return nil, errors.New("shoko: TMDB show ID must be positive")
+	}
+	var raw json.RawMessage
+	err := c.get(ctx, "/TMDB/Show/"+strconv.Itoa(id)+suffix, q, &raw)
+	if IsNotFound(err) || IsRouteMissing(err) || errors.Is(err, errEmptyResponse) {
+		return nil, nil
+	}
+	return raw, err
+}
+
+func (c *Client) TMDBShow(ctx context.Context, id int, ordering string) (TMDBShow, error) {
+	var show TMDBShow
+	raw, err := c.tmdbRead(ctx, id, "", tmdbQuery(ordering, "Titles,Overviews,Images,ContentRatings,Studios"))
+	if err != nil || len(raw) == 0 || string(raw) == "[]" {
+		return show, err
+	}
+	if err := json.Unmarshal(raw, &show); err != nil {
+		return show, err
+	}
+	if show.ID != 0 && show.ID != id {
+		return TMDBShow{}, fmt.Errorf("shoko: unexpected TMDB show ID %d for %d", show.ID, id)
+	}
+	return show, nil
+}
+
+func tmdbList[T any](ctx context.Context, c *Client, id int, suffix string, q url.Values, size int) ([]T, error) {
+	q.Set("pageSize", strconv.Itoa(size))
+	var result []T
+	expectedTotal := 0
+	for page := 1; ; page++ {
+		q.Set("page", strconv.Itoa(page))
+		raw, err := c.tmdbRead(ctx, id, suffix, q)
+		if err != nil {
+			return nil, err
+		}
+		if len(raw) == 0 {
+			if page > 1 && expectedTotal > 0 && len(result) < expectedTotal {
+				return nil, fmt.Errorf("shoko: TMDB show %d %s truncated at %d of %d", id, suffix, len(result), expectedTotal)
+			}
+			return result, nil
+		}
+		items, total, err := decodePage[T](raw)
+		if err != nil {
+			// Shoko can return a null List on an empty optional route.
+			var empty struct {
+				List  json.RawMessage
+				Total int
+			}
+			if json.Unmarshal(raw, &empty) == nil && empty.Total == 0 && (string(empty.List) == "null" || string(raw) == "{}") {
+				if page > 1 && expectedTotal > 0 && len(result) < expectedTotal {
+					return nil, fmt.Errorf("shoko: TMDB show %d %s truncated at %d of %d", id, suffix, len(result), expectedTotal)
+				}
+				return result, nil
+			}
+			return nil, fmt.Errorf("shoko: TMDB show %d %s page %d: %w", id, suffix, page, err)
+		}
+		if total > 0 && expectedTotal == 0 {
+			expectedTotal = total
+		}
+		result = append(result, items...)
+		if len(items) == 0 {
+			if expectedTotal > 0 && len(result) < expectedTotal {
+				return nil, fmt.Errorf("shoko: TMDB show %d %s truncated at %d of %d", id, suffix, len(result), expectedTotal)
+			}
+			return result, nil
+		}
+		if (expectedTotal > 0 && len(result) >= expectedTotal) || (expectedTotal == 0 && len(items) < size) {
+			return result, nil
+		}
+	}
+}
+
+func (c *Client) TMDBShowSeasons(ctx context.Context, id int, ordering string) ([]TMDBSeason, error) {
+	return tmdbList[TMDBSeason](ctx, c, id, "/Season", tmdbQuery(ordering, "Titles,Overviews,Images"), 100)
+}
+
+func (c *Client) TMDBShowEpisodes(ctx context.Context, id int, ordering string) ([]TMDBEpisode, error) {
+	q := tmdbQuery(ordering, "Titles,Overviews,Images")
+	q.Set("includeHidden", "false")
+	q.Set("includeSpecialsInSeasons", "false")
+	return tmdbList[TMDBEpisode](ctx, c, id, "/Episode", q, 1000)
+}
+
+func (c *Client) TMDBShowEpisodeXRefs(ctx context.Context, id int) ([]TMDBEpisodeXRef, error) {
+	return tmdbList[TMDBEpisodeXRef](ctx, c, id, "/Episode/CrossReferences", url.Values{}, 1000)
+}
+
+type TMDBBundle struct {
+	Show     TMDBShow
+	Seasons  []TMDBSeason
+	Episodes []TMDBEpisode
+	XRefs    []TMDBEpisodeXRef
+}
+
+func (c *Client) TMDBBundle(ctx context.Context, id int, ordering string) (TMDBBundle, error) {
+	var b TMDBBundle
+	var err error
+	if b.Show, err = c.TMDBShow(ctx, id, ordering); err != nil {
+		return b, err
+	}
+	if b.Seasons, err = c.TMDBShowSeasons(ctx, id, ordering); err != nil {
+		return b, err
+	}
+	if b.Episodes, err = c.TMDBShowEpisodes(ctx, id, ordering); err != nil {
+		return b, err
+	}
+	b.XRefs, err = c.TMDBShowEpisodeXRefs(ctx, id)
+	return b, err
+}
+
+// TMDBShowSeries is used only before a committed library view is available.
+func (c *Client) TMDBShowSeries(ctx context.Context, id int) ([]Series, error) {
+	raw, err := c.tmdbRead(ctx, id, "/Shoko/Series", url.Values{"includeDataFrom": {"AniDB"}})
+	if err != nil || len(raw) == 0 {
+		return nil, err
+	}
+	var series []Series
+	err = json.Unmarshal(raw, &series)
+	return series, err
 }

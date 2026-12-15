@@ -27,6 +27,7 @@ const ModeAniDB Mode = "anidb"
 
 type Policy struct {
 	StructureMode, SeasonOrdering string
+	TitleLanguage                 string
 	MergeSeasons                  bool
 	PriorSlots                    SlotLedger
 	IncludeTags, ExcludeTags      string
@@ -183,6 +184,10 @@ func episodeSpans(entries []Entry) map[int][]int {
 		ids := make([]int, 0, len(file))
 		for i, e := range file {
 			if e.ShokoSeriesID != first.ShokoSeriesID || e.SeasonNumber != first.SeasonNumber || e.EpisodeNumber != file[0].EpisodeNumber+i {
+				break
+			}
+			// A split TMDB mapping has only one source title.
+			if strings.Contains(e.StableKey, "/tmdb:") {
 				break
 			}
 			ids = append(ids, e.ShokoEpisodeID)
@@ -487,7 +492,11 @@ func (plan *planBuilder) render(snapshot shoko.Snapshot) {
 			token.SeriesID = e.ShokoSeriesID
 			e.SeasonDir = filepath.Join(dir, fmt.Sprintf("Season %02d", e.SeasonNumber))
 			dir = e.SeasonDir
-			title = fileTitle(snapshot.Series[e.ShokoSeriesID].Name)
+			if e.TMDBShowID > 0 {
+				title = fileTitle(plan.Layouts[Scope(token)].TMDB.Title)
+			} else {
+				title = fileTitle(snapshot.Series[e.ShokoSeriesID].Name)
+			}
 			suffix = fmt.Sprintf(" - S%02dE%02d", e.SeasonNumber, e.EpisodeNumber)
 		case KindMovie:
 			title = fileTitle(title)

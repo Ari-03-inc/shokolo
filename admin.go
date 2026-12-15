@@ -113,6 +113,34 @@ func (s *adminServer) Handle(ctx context.Context, req *pluginv1.HandleHTTPReques
 			return cmp.Or(cmp.Compare(a.Scope, b.Scope), cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Number, b.Number))
 		})
 		return adminJSON(200, map[string]any{"slots": items})
+	case "POST /slots/reseed":
+		scope := ""
+		body := struct {
+			Scope *string `json:"scope"`
+		}{Scope: &scope}
+		if data := bytes.TrimSpace(req.GetBody()); len(data) > 0 {
+			decoder := json.NewDecoder(bytes.NewReader(data))
+			decoder.DisallowUnknownFields()
+			if data[0] != '{' || decoder.Decode(&body) != nil || decoder.Decode(new(any)) != io.EOF || body.Scope == nil || !reconcile.ValidReseedScope(scope) {
+				return adminJSON(400, map[string]string{"error": "expected an optional slot scope"})
+			}
+		}
+		if rt.backgroundCrawlRunning() {
+			return adminJSON(409, map[string]string{"error": reconcile.ErrCrawlPending.Error()})
+		}
+		var out reconcile.Outcome
+		out, err = engine.StepWithReseed(ctx, scheduledStepBudget, false, &scope)
+		if errors.Is(err, reconcile.ErrCrawlPending) {
+			return adminJSON(409, map[string]string{"error": err.Error()})
+		}
+		if err == nil {
+			status := int32(200)
+			if !out.Complete {
+				rt.continueCrawl(engine, false)
+				status = 202
+			}
+			return adminJSON(status, map[string]any{"complete": out.Complete, "scope": scope})
+		}
 	case "PUT /slots":
 		var edit state.SlotEdit
 		decoder := json.NewDecoder(bytes.NewReader(req.GetBody()))

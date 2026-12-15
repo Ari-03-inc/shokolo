@@ -22,10 +22,7 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
-// A show is a Shoko group, so its details are built from the TV seasons in the
-// group, the way Shokofin builds a show: dates, status, genres, studios, cast
-// and rating are combined across the series, and title aliases come from the
-// main series.
+// A show combines its member credits and ratings, with aliases from the main series.
 
 // seriesDetails is what one series contributes beyond its own record. Each part
 // is fetched separately, so a failed part is left out without losing the rest.
@@ -51,7 +48,7 @@ func translationFields(cfg config.Connection) []string {
 	return fields
 }
 
-func fetchSeriesDetails(ctx context.Context, client *shoko.Client, members []shoko.Series, cfg config.Connection) []seriesDetails {
+func fetchSeriesDetails(ctx context.Context, client *shoko.Client, members []shoko.Series, cfg config.Connection, fetchShows bool) []seriesDetails {
 	details := make([]seriesDetails, len(members))
 	limit := make(chan struct{}, detailConcurrency)
 	var wg sync.WaitGroup
@@ -64,7 +61,9 @@ func fetchSeriesDetails(ctx context.Context, client *shoko.Client, members []sho
 			detail := &details[i]
 			detail.genres, detail.genresErr = client.SeriesGenres(ctx, id)
 			detail.cast, detail.castErr = client.SeriesCast(ctx, id)
-			detail.tmdbShows, detail.tmdbErr = client.SeriesTMDBShows(ctx, id, translationFields(cfg)...)
+			if fetchShows {
+				detail.tmdbShows, detail.tmdbErr = client.SeriesTMDBShows(ctx, id, translationFields(cfg)...)
+			}
 		}(i, series.IDs.ID)
 	}
 	wg.Wait()
@@ -76,7 +75,7 @@ func addShowDetails(ctx context.Context, client *shoko.Client, item *pluginv1.Me
 	if len(members) == 0 {
 		return nil
 	}
-	details := fetchSeriesDetails(ctx, client, members, cfg)
+	details := fetchSeriesDetails(ctx, client, members, cfg, !strings.HasPrefix(item.ProviderId, "tmdb:"))
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -808,7 +807,7 @@ func movieMetadata(ctx context.Context, client *shoko.Client, series shoko.Serie
 		if item.ReleaseDate != "" {
 			item.Year = int32(positiveID(item.ReleaseDate[:4]))
 		}
-		addMovieRating(item, movie.UserRating)
+		addTMDBRating(item, movie.UserRating)
 	}
 	localizeSeries(item, series, cfg)
 	item.ContentRating = strictestUSRating(ratings)
@@ -819,7 +818,7 @@ func movieMetadata(ctx context.Context, client *shoko.Client, series shoko.Serie
 }
 
 // Silo stores the top-level TMDB rating out of ten and source scores out of 100.
-func addMovieRating(item *pluginv1.MetadataItem, rating *shoko.Rating) {
+func addTMDBRating(item *pluginv1.MetadataItem, rating *shoko.Rating) {
 	if rating == nil || rating.MaxValue <= 0 || rating.Value <= 0 {
 		return
 	}

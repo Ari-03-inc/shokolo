@@ -24,6 +24,7 @@ const connectionKey = "connection"
 // APIKey is never included in diagnostics or serialized back to the host.
 type Connection struct {
 	StructureMode, SeasonOrdering string
+	TMDBOrdering                  string
 	MergeSeasons, SyncSidecars    bool
 	BaseURL                       string
 	// ImageMode decides where Silo downloads Shoko images from. Silo only
@@ -157,7 +158,8 @@ func decodeRaw(raw map[string]any) (Connection, error) {
 		vfsRoot = DefaultVFSRoot()
 	}
 	cfg := Connection{
-		StructureMode:  cmp.Or(stringValue(raw, "structure_mode"), "shoko_groups"),
+		StructureMode:  cmp.Or(stringValue(raw, "structure_mode"), "tmdb"),
+		TMDBOrdering:   cmp.Or(stringValue(raw, "tmdb_ordering"), "shoko_preferred"),
 		SeasonOrdering: cmp.Or(stringValue(raw, "season_ordering"), "pinned_preferred"),
 		MergeSeasons:   boolValue(raw, "merge_seasons", false),
 		SyncSidecars:   boolValue(raw, "sync_sidecars", true),
@@ -315,6 +317,9 @@ func validateServerURL(key, value string) error {
 // The output root must not overlap a read-only source root; otherwise a stale
 // plugin manifest could accidentally remove source media.
 func (c Connection) Validate() error {
+	if c.TMDBOrdering != "" && c.TMDBOrdering != "shoko_preferred" && c.TMDBOrdering != "aired" {
+		return fmt.Errorf("unsupported tmdb_ordering %q", c.TMDBOrdering)
+	}
 	if err := topology.ValidateStructure(c.StructureMode, c.SeasonOrdering); err != nil {
 		return err
 	}

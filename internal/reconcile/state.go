@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	stateVersion  = 4
+	stateVersion  = 5
 	maxStateBytes = 256 << 20
 )
 
@@ -29,6 +29,7 @@ const (
 	phaseSeries   phase = "series"
 	phaseGroups   phase = "groups"
 	phaseEpisodes phase = "episodes"
+	phaseTMDB     phase = "tmdb"
 	phaseLayout   phase = "layout"
 	phaseReady    phase = "ready"
 )
@@ -37,6 +38,13 @@ const (
 // stopped between any two API calls, the next invocation can resume without
 // asking Shoko to repeat pages that were already committed here.
 type crawlState struct {
+	ReseedScope      *string
+	TMDBPending      []int
+	TMDBShows        map[int]shoko.TMDBShow
+	TMDBSeasons      map[int][]shoko.TMDBSeason
+	TMDBEpisodes     map[int][]shoko.TMDBEpisode
+	TMDBEpisodeXRefs map[int][]shoko.TMDBEpisodeXRef
+
 	revision          string
 	ConsecutiveErrors int
 	Unlisted          []int
@@ -85,7 +93,7 @@ func loadState(store *state.Store) (*crawlState, error) {
 	if c.FolderIndex < 0 || c.FolderIndex > len(c.FolderIDs) || c.ManagedFolders == nil || c.NextFilePage == nil ||
 		c.SeriesDone == nil || c.Series == nil || c.GroupDone == nil || c.Groups == nil || c.GroupSeries == nil ||
 		c.EpisodeDone == nil || c.Episodes == nil || c.SeriesOrderings == nil || c.SeriesTags == nil ||
-		c.LayoutIndex < 0 || c.LayoutIndex > len(c.LayoutIDs) {
+		c.TMDBShows == nil || c.TMDBSeasons == nil || c.TMDBEpisodes == nil || c.TMDBEpisodeXRefs == nil || c.LayoutIndex < 0 || c.LayoutIndex > len(c.LayoutIDs) {
 		return nil, errInvalidCheckpoint
 	}
 	return &c, nil
@@ -143,6 +151,18 @@ func (c *crawlState) snapshotCommit(full bool, prior, slots state.SlotLedger) (f
 		}
 		header.FileOrder = append(header.FileOrder, key)
 		add("file", key, file)
+	}
+	for id, item := range c.TMDBShows {
+		add("tmdb_show", id, item)
+	}
+	for id, item := range c.TMDBSeasons {
+		add("tmdb_seasons", id, item)
+	}
+	for id, item := range c.TMDBEpisodes {
+		add("tmdb_episodes", id, item)
+	}
+	for id, item := range c.TMDBEpisodeXRefs {
+		add("tmdb_xrefs", id, item)
 	}
 	for id, item := range c.Series {
 		add("series", id, item)
@@ -206,6 +226,14 @@ func (e *Engine) loadSnapshot(preview bool) (*crawlState, error) {
 		}
 		c.hashes[k] = sha256.Sum256(data)
 		switch k.Kind {
+		case "tmdb_show":
+			return decodeRecord(c.TMDBShows, k.ID, data)
+		case "tmdb_seasons":
+			return decodeRecord(c.TMDBSeasons, k.ID, data)
+		case "tmdb_episodes":
+			return decodeRecord(c.TMDBEpisodes, k.ID, data)
+		case "tmdb_xrefs":
+			return decodeRecord(c.TMDBEpisodeXRefs, k.ID, data)
 		case "file":
 			return decodeRecord(files, k.ID, data)
 		case "series":

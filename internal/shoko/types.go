@@ -205,24 +205,85 @@ type Person struct {
 	Image *Image `json:"image"`
 }
 
-// TMDBEpisode is the part of a TMDB episode the plugin reads: where it sits in
-// its TMDB show. Season 0 holds TMDB's specials.
-type TMDBEpisode struct {
-	Title         string
-	Titles        []Title
-	Overviews     []Overview
-	UserRating    *Rating
-	ID            int `json:"ID"`
-	ShowID        int `json:"ShowID"`
-	SeasonNumber  int `json:"SeasonNumber"`
-	EpisodeNumber int `json:"EpisodeNumber"`
+// Season IDs can be opaque strings in a TMDB Episode Group.
+type TMDBSeason struct {
+	ID                  string
+	ShowID              int
+	AlternateOrderingID string
+	SeasonNumber        int
+	Title               string
+	Titles              []Title
+	Overview            string
+	Overviews           []Overview
+	Images              Images
+	EpisodeCount        int
 }
 
-// TMDBShow is the part of a linked TMDB show the plugin reads.
+type TMDBEpisode struct {
+	ID            int
+	SeasonID      string
+	ShowID        int
+	TvdbEpisodeID *int
+	SeasonNumber  int
+	EpisodeNumber int
+	Title         string
+	Titles        []Title
+	Overview      string
+	Overviews     []Overview
+	AiredAt       string
+	Runtime       int32
+	UserRating    *Rating
+	Images        Images
+	IsHidden      bool
+}
+
+func (e *TMDBEpisode) UnmarshalJSON(data []byte) error {
+	type plain TMDBEpisode
+	var raw struct {
+		plain
+		Runtime json.RawMessage
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*e = TMDBEpisode(raw.plain)
+	e.Runtime = runtimeMinutes(raw.Runtime)
+	return nil
+}
+
+type TMDBEpisodeXRef struct {
+	AnidbAnimeID   int
+	AnidbEpisodeID int
+	TmdbShowID     int
+	TmdbEpisodeID  int
+	Index          int
+	Rating         string
+}
+
 type TMDBShow struct {
-	Titles         []Title
-	Overviews      []Overview
-	ContentRatings []ContentRating `json:"contentRatings"`
+	ID                  int
+	TvdbID              *int
+	AlternateOrderingID string
+	Title               string
+	Titles              []Title
+	Overview            string
+	Overviews           []Overview
+	OriginalLanguage    string
+	IsRestricted        bool
+	UserRating          *Rating
+	Genres              []string
+	ContentRatings      []ContentRating
+	Studios             []Studio
+	Images              Images
+	FirstAiredAt        string
+	LastAiredAt         string
+	SeasonCount         int
+	EpisodeCount        int
+}
+
+type Studio struct {
+	ID   int
+	Name string
 }
 
 // ContentRating is one country's rating, such as TV-14 for US.
@@ -231,18 +292,21 @@ type ContentRating struct {
 	Country string `json:"country"`
 }
 
-// AirYear returns the AniDB release year when AirDate is a complete ISO date.
-// Invalid or unavailable dates deliberately remain unknown instead of
-// manufacturing a year that could make Silo trust the wrong metadata match.
+// AirYear accepts the partial release dates returned by Shoko 6.
 func (m *AnimeMetadata) AirYear() int {
 	if m == nil {
 		return 0
 	}
-	date, err := time.Parse("2006-01-02", m.AirDate)
-	if err != nil {
-		return 0
+	return DateYear(m.AirDate)
+}
+
+func DateYear(value string) int {
+	for _, format := range []string{"2006-01-02", "2006-01", "2006"} {
+		if d, err := time.Parse(format, strings.TrimSpace(value)); err == nil {
+			return d.Year()
+		}
 	}
-	return date.Year()
+	return 0
 }
 
 type Image struct {
@@ -457,14 +521,22 @@ func (s Series) AnimeID() int {
 
 // Snapshot is the graph consumed by the topology planner.
 type Snapshot struct {
-	SeriesOrderings map[int]SeriesOrdering
-	SeriesTags      map[int][]Tag
-	ManagedFolders  map[int]ManagedFolder
-	Files           []File
-	Groups          map[int]Group
-	GroupSeries     map[int][]int
-	Series          map[int]Series
-	Episodes        map[int]Episode
+	TMDBShows        map[int]TMDBShow
+	TMDBSeasons      map[int][]TMDBSeason
+	TMDBEpisodes     map[int][]TMDBEpisode
+	TMDBEpisodeXRefs map[int][]TMDBEpisodeXRef
+	SeriesOrderings  map[int]SeriesOrdering
+	SeriesTags       map[int][]Tag
+	ManagedFolders   map[int]ManagedFolder
+	Files            []File
+	Groups           map[int]Group
+	GroupSeries      map[int][]int
+	Series           map[int]Series
+	Episodes         map[int]Episode
+}
+
+func (s Snapshot) TMDBBundle(id int) TMDBBundle {
+	return TMDBBundle{Show: s.TMDBShows[id], Seasons: s.TMDBSeasons[id], Episodes: s.TMDBEpisodes[id], XRefs: s.TMDBEpisodeXRefs[id]}
 }
 
 // TMDBMovie holds the movie fields exposed by Shoko's v3 TMDB routes.
@@ -491,14 +563,25 @@ func (m *TMDBMovie) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*m = TMDBMovie(raw.plain)
-	// Shoko 6 serializes TimeSpan as HH:mm:ss. Also accept numeric minutes.
-	var duration string
-	if json.Unmarshal(raw.Runtime, &duration) == nil {
-		if t, err := time.Parse("15:04:05", duration); err == nil {
-			m.Runtime = int32(t.Hour()*60 + t.Minute())
-		}
-	} else {
-		_ = json.Unmarshal(raw.Runtime, &m.Runtime)
-	}
+	m.Runtime = runtimeMinutes(raw.Runtime)
 	return nil
+}
+
+// Shoko 6 serializes TimeSpan as HH:mm:ss. Also accept numeric minutes.
+func runtimeMinutes(raw json.RawMessage) int32 {
+	var duration string
+	if json.Unmarshal(raw, &duration) == nil {
+		return (Episode{Duration: duration}).RuntimeMinutes()
+	}
+	var minutes int32
+	_ = json.Unmarshal(raw, &minutes)
+	return minutes
+}
+
+// SingleTMDBShow excludes ambiguous series from TMDB grouping.
+func (s Series) SingleTMDBShow() int {
+	if ids := s.IDs.TMDB.Show; len(ids) == 1 && ids[0] > 0 {
+		return ids[0]
+	}
+	return 0
 }

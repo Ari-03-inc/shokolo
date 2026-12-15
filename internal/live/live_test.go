@@ -95,7 +95,7 @@ func TestTranslate(t *testing.T) {
 		},
 		{
 			"TMDB link change", "metadata:links.changed", `{"Reason":"Linked","ShokoSeriesIDs":[3,4],"Changes":[]}`,
-			Batch{Refresh: Refresh{Series: []int{3, 4}}}, true,
+			Batch{VFS: reconcile.Changes{Series: []int{3, 4}}, Refresh: Refresh{Series: []int{3, 4}}}, true,
 		},
 		{
 			"group renamed", "group:group.updated", `{"Reason":"Updated","GroupID":9}`,

@@ -33,7 +33,7 @@ func TestShokoloCatalogManifest(t *testing.T) {
 		"watch_sync_provider.v1": "shokolo",
 		"http_routes.v1":         "shokolo",
 	}
-	if len(m.HttpRoutes) != 5 {
+	if len(m.HttpRoutes) != 6 {
 		t.Fatal(m.HttpRoutes)
 	}
 	for _, route := range m.HttpRoutes {

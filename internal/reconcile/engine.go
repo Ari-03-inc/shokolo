@@ -9,13 +9,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/Ari-03-inc/shokolo/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/state"
 	"github.com/Ari-03-inc/shokolo/internal/topology"
 	"github.com/Ari-03-inc/shokolo/internal/vfs"
 )
@@ -34,6 +38,7 @@ var stateSaveInterval = 5 * time.Second
 
 type Engine struct {
 	structureMode, seasonOrdering string
+	tmdbOrdering, titleLanguage   string
 	mergeSeasons                  bool
 	client                        *shoko.Client
 	reconciler                    *vfs.Reconciler
@@ -56,6 +61,7 @@ type Engine struct {
 // writes to Shoko. It updates the configured VFS and local state database.
 type Config struct {
 	StructureMode, SeasonOrdering string
+	TMDBOrdering, TitleLanguage   string
 	MergeSeasons                  bool
 	Client                        *shoko.Client
 	Reconciler                    *vfs.Reconciler
@@ -99,12 +105,14 @@ func New(cfg Config) (*Engine, error) {
 	}
 	fingerprintData, err := json.Marshal(struct {
 		StructureMode, SeasonOrdering string
+		TMDBOrdering, TitleLanguage   string
 		MergeSeasons                  bool
 		IncludeTags, ExcludeTags      string
 		Root                          string         `json:"root"`
 		Mapping                       map[int]string `json:"mapping"`
 	}{
-		StructureMode: cfg.StructureMode, SeasonOrdering: cfg.SeasonOrdering, MergeSeasons: cfg.MergeSeasons,
+		StructureMode: cfg.StructureMode, TMDBOrdering: cfg.TMDBOrdering, TitleLanguage: cfg.TitleLanguage,
+		SeasonOrdering: cfg.SeasonOrdering, MergeSeasons: cfg.MergeSeasons,
 		IncludeTags: cfg.IncludeTags, ExcludeTags: cfg.ExcludeTags,
 		Root: cfg.Reconciler.Root(), Mapping: cfg.ManagedFolderMap,
 	})
@@ -113,7 +121,8 @@ func New(cfg Config) (*Engine, error) {
 	}
 	digest := sha256.Sum256(fingerprintData)
 	return &Engine{
-		structureMode: cfg.StructureMode, seasonOrdering: cfg.SeasonOrdering, mergeSeasons: cfg.MergeSeasons,
+		structureMode: cfg.StructureMode, tmdbOrdering: cfg.TMDBOrdering, titleLanguage: cfg.TitleLanguage,
+		seasonOrdering: cfg.SeasonOrdering, mergeSeasons: cfg.MergeSeasons,
 		client:           cfg.Client,
 		localArtwork:     cfg.LocalArtwork,
 		refreshMetadata:  cfg.RefreshMetadata,
@@ -145,6 +154,12 @@ func (e *Engine) Step(ctx context.Context, budget time.Duration) (Outcome, error
 
 // StepWith scopes the deletion override to this invocation and its explicit continuations.
 func (e *Engine) StepWith(ctx context.Context, budget time.Duration, forceMassDelete bool) (Outcome, error) {
+	return e.StepWithReseed(ctx, budget, forceMassDelete, nil)
+}
+
+// A non-nil scope survives budget boundaries in the checkpoint. An empty
+// scope explicitly requests all pins. The ledger stays intact until commit.
+func (e *Engine) StepWithReseed(ctx context.Context, budget time.Duration, forceMassDelete bool, scope *string) (Outcome, error) {
 	if e == nil || e.client == nil || e.reconciler == nil {
 		return Outcome{}, errors.New("reconcile: engine is not configured")
 	}
@@ -173,8 +188,17 @@ func (e *Engine) StepWith(ctx context.Context, budget time.Duration, forceMassDe
 		if err != nil {
 			return err
 		}
-		if state == nil || state.Fingerprint != e.fingerprint {
+		fresh := state == nil || state.Fingerprint != e.fingerprint
+		if fresh {
 			state = e.newState()
+		}
+		if scope != nil {
+			if state.ReseedScope != nil && *scope != *state.ReseedScope {
+				return ErrCrawlPending
+			}
+			state.ReseedScope = scope
+		}
+		if fresh || scope != nil {
 			if err := saveState(locked.Store(), state); err != nil {
 				return err
 			}
@@ -259,7 +283,7 @@ func (e *Engine) StepWith(ctx context.Context, budget time.Duration, forceMassDe
 		}
 	})
 	if err != nil {
-		if isBudgetExpiry(stepCtx, ctx, err) {
+		if scope == nil && isBudgetExpiry(stepCtx, ctx, err) {
 			return outcome, nil
 		}
 		return outcome, err
@@ -269,11 +293,15 @@ func (e *Engine) StepWith(ctx context.Context, budget time.Duration, forceMassDe
 
 // Preview runs the same crawl in memory, without writing a checkpoint or slots.
 func (e *Engine) Preview(ctx context.Context) (topology.Plan, error) {
+	return e.PreviewWithReseed(ctx, nil)
+}
+
+func (e *Engine) PreviewWithReseed(ctx context.Context, scope *string) (topology.Plan, error) {
 	snapshot, err := e.previewSnapshot(ctx)
 	if err != nil {
 		return topology.Plan{}, err
 	}
-	return e.Plan(snapshot)
+	return e.planWithReseed(snapshot, scope)
 }
 
 func (e *Engine) previewSnapshot(ctx context.Context) (shoko.Snapshot, error) {
@@ -303,9 +331,32 @@ func (e *Engine) fetch(ctx context.Context, c *crawlState) error {
 		return e.fetchGroups(ctx, c)
 	case phaseEpisodes:
 		return e.fetchEpisodes(ctx, c)
+	case phaseTMDB:
+		if len(c.TMDBPending) == 0 {
+			c.Phase = phaseReady
+			return nil
+		}
+		n := min(e.concurrency, len(c.TMDBPending))
+		if err := e.refreshTMDB(ctx, c, c.TMDBPending[:n]); err != nil {
+			// Retry only unfinished shows, even if the budget expired mid-batch.
+			pending := c.TMDBPending[:0]
+			for _, id := range c.TMDBPending {
+				if _, done := c.TMDBShows[id]; !done {
+					pending = append(pending, id)
+				}
+			}
+			c.TMDBPending = pending
+			return err
+		}
+		c.TMDBPending = c.TMDBPending[n:]
+		return nil
 	case phaseLayout:
 		if c.LayoutIndex == len(c.LayoutIDs) {
 			c.Phase = phaseReady
+			if e.structureMode == "tmdb" {
+				c.TMDBPending = linkedShows(c, c.LayoutIDs)
+				c.Phase = phaseTMDB
+			}
 			return nil
 		}
 		end := min(c.LayoutIndex+e.concurrency, len(c.LayoutIDs))
@@ -325,22 +376,26 @@ func (e *Engine) newState() *crawlState {
 		nextPages[id] = 1
 	}
 	return &crawlState{
-		Version:         stateVersion,
-		Fingerprint:     e.fingerprint,
-		Phase:           phaseFolders,
-		FolderIDs:       append([]int(nil), e.folderIDs...),
-		ManagedFolders:  make(map[int]shoko.ManagedFolder),
-		NextFilePage:    nextPages,
-		Files:           make([]shoko.File, 0),
-		SeriesOrderings: make(map[int]shoko.SeriesOrdering),
-		SeriesTags:      make(map[int][]shoko.Tag),
-		SeriesDone:      make(map[int]bool),
-		Series:          make(map[int]shoko.Series),
-		GroupDone:       make(map[int]bool),
-		Groups:          make(map[int]shoko.Group),
-		GroupSeries:     make(map[int][]int),
-		EpisodeDone:     make(map[int]bool),
-		Episodes:        make(map[int]shoko.Episode),
+		TMDBShows:        make(map[int]shoko.TMDBShow),
+		TMDBSeasons:      make(map[int][]shoko.TMDBSeason),
+		TMDBEpisodes:     make(map[int][]shoko.TMDBEpisode),
+		TMDBEpisodeXRefs: make(map[int][]shoko.TMDBEpisodeXRef),
+		Version:          stateVersion,
+		Fingerprint:      e.fingerprint,
+		Phase:            phaseFolders,
+		FolderIDs:        append([]int(nil), e.folderIDs...),
+		ManagedFolders:   make(map[int]shoko.ManagedFolder),
+		NextFilePage:     nextPages,
+		Files:            make([]shoko.File, 0),
+		SeriesOrderings:  make(map[int]shoko.SeriesOrdering),
+		SeriesTags:       make(map[int][]shoko.Tag),
+		SeriesDone:       make(map[int]bool),
+		Series:           make(map[int]shoko.Series),
+		GroupDone:        make(map[int]bool),
+		Groups:           make(map[int]shoko.Group),
+		GroupSeries:      make(map[int][]int),
+		EpisodeDone:      make(map[int]bool),
+		Episodes:         make(map[int]shoko.Episode),
 	}
 }
 
@@ -728,15 +783,31 @@ func (e *Engine) commit(ctx context.Context, locked *vfs.Reconciler, state *craw
 		return topology.Plan{}, vfs.Result{}, err
 	}
 	snapshot := stateSnapshot(state)
-	plan, err := e.plan(snapshot, prior)
+	effectivePrior, migrate, err := e.effectivePrior(prior, state.ReseedScope)
 	if err != nil {
 		return topology.Plan{}, vfs.Result{}, err
+	}
+	plan, err := e.plan(snapshot, effectivePrior)
+	if err != nil {
+		return topology.Plan{}, vfs.Result{}, err
+	}
+	// Migrating TMDB pins should leave unrelated, inactive libraries
+	// exactly as they were, including their tombstone flags.
+	if migrate || state.ReseedScope != nil {
+		for k, slot := range effectivePrior {
+			if _, active := plan.Layouts[k.Scope]; !active {
+				plan.Slots[k] = slot
+			}
+		}
 	}
 	publish, err := state.snapshotCommit(!incremental, prior, plan.Slots)
 	if err != nil {
 		return plan, vfs.Result{}, err
 	}
 	opts.Commit = publish
+	if migrate {
+		opts.Commit = publishLayoutVersion(publish)
+	}
 	if e.localArtwork || e.refreshMetadata {
 		if err := e.prepareMetadata(ctx, snapshot, &plan, &opts); err != nil {
 			return plan, vfs.Result{}, err
@@ -746,6 +817,7 @@ func (e *Engine) commit(ctx context.Context, locked *vfs.Reconciler, state *craw
 	if err != nil {
 		return plan, result, err
 	}
+	state.ReseedScope = nil
 	if afterReconcileHook != nil {
 		afterReconcileHook()
 	}
@@ -890,4 +962,52 @@ func cloneEpisodes(values map[int]shoko.Episode) map[int]shoko.Episode {
 		result[key] = value
 	}
 	return result
+}
+
+const layoutVersionKey = "tmdb_layout_version"
+
+func ValidReseedScope(scope string) bool {
+	if scope == "" {
+		return true
+	}
+	kind, id, ok := strings.Cut(scope, ":")
+	if !ok || (kind != "tmdb" && kind != "group" && kind != "series") {
+		return false
+	}
+	n, err := strconv.Atoi(id)
+	return id == "" || (err == nil && n > 0 && strconv.Itoa(n) == id)
+}
+
+// Compare against the full ledger at publication, even when planning from
+// fewer pins. UpdateSlots then removes retired keys in the same transaction.
+func (e *Engine) effectivePrior(prior state.SlotLedger, scope *string) (state.SlotLedger, bool, error) {
+	migrate := false
+	if e.structureMode == "tmdb" {
+		var version string
+		if _, err := e.reconciler.Store().Get(layoutVersionKey, &version); err != nil {
+			return nil, false, err
+		}
+		n, _ := strconv.Atoi(version)
+		migrate = n < 2
+	}
+	if !migrate && scope == nil {
+		return prior, false, nil
+	}
+	filtered := maps.Clone(prior)
+	maps.DeleteFunc(filtered, func(k state.SlotKey, _ state.Slot) bool {
+		if migrate && strings.HasPrefix(k.Scope, "tmdb:") {
+			return true
+		}
+		return scope != nil && (*scope == "" || k.Scope == *scope || (strings.HasSuffix(*scope, ":") && strings.HasPrefix(k.Scope, *scope)))
+	})
+	return filtered, migrate, nil
+}
+
+func publishLayoutVersion(publish func(*state.Tx) error) func(*state.Tx) error {
+	return func(tx *state.Tx) error {
+		if err := publish(tx); err != nil {
+			return err
+		}
+		return tx.Put(layoutVersionKey, "2")
+	}
 }
