@@ -178,7 +178,7 @@ func (s *metadataServer) tmdbMetadata(ctx context.Context, client *shoko.Client,
 	if show.IsRestricted || item.ContentRating == "18+" {
 		item.ContentRating = "18+"
 	} else {
-		item.ContentRating = cmp.Or(strictestUSRating(show.ContentRatings), item.ContentRating)
+		item.ContentRating = strictestUSRating(item.ContentRating, show.ContentRatings)
 	}
 	item.Genres = mergeNames(item.Genres, show.Genres...)
 	for _, studio := range show.Studios {
@@ -221,6 +221,9 @@ func (v *tmdbView) images(number *int) shoko.Images {
 				fallback(m.Images)
 			}
 		}
+		if *number == 0 {
+			fallback(v.layout.MainSeries().Images)
+		}
 	}
 	return images
 }
@@ -242,33 +245,66 @@ func withSeriesOverview(text, lang string, series shoko.Series, preferred string
 func (v *tmdbView) seasons(cfg config.Connection) *pluginv1.GetSeasonsResponse {
 	out := &pluginv1.GetSeasonsResponse{}
 	for _, n := range slices.Sorted(maps.Keys(v.layout.TMDB.Seasons)) {
-		season := v.layout.TMDB.Seasons[n]
-		title, titleLanguage := topology.LocalizedTitle(season.Title, season.Titles, cfg.TitleLanguage)
-		if title == "" {
-			title = fmt.Sprintf("Season %02d", n)
-			if n == 0 {
-				title = "Specials"
-			}
-		}
-		overview, overviewLanguage := localizedOverview(season.Overview, season.Overviews, cfg.OverviewLanguage)
-		air := startDate(season.AirDate)
-		for _, m := range v.layout.OrderedMembers {
-			if !slices.Contains(season.SeriesIDs, m.IDs.ID) {
-				continue
-			}
-			air = cmp.Or(air, seriesAirDate(m))
-			overview, overviewLanguage = withSeriesOverview(overview, overviewLanguage, m, cfg.OverviewLanguage)
-		}
-		images := v.images(&n)
-		out.Seasons = append(out.Seasons, &pluginv1.SeasonRecord{
-			SeasonNumber: int32(n), Title: title, TitleLanguage: titleLanguage,
-			Overview: overview, OverviewLanguage: overviewLanguage, AirDate: air,
-			PosterPath: selectedPosterPath(images), BackdropPath: selectedBackdropPath(images),
-			ProviderId:  identity.FormatProviderID("tmdb", v.id, n),
-			ProviderIds: idsStruct(map[string]string{"shoko_tmdb": strconv.Itoa(v.id), "shoko_season": strconv.Itoa(n)}),
-		})
+		out.Seasons = append(out.Seasons, v.seasonRecord(n, cfg))
 	}
 	return out
+}
+
+// Both forms of season identity come from GetSeasons. A bare show ID
+// cannot distinguish Specials from a request with no season number.
+func tmdbSeasonNumber(season *int, ids map[string]string) *int {
+	if season != nil {
+		return season
+	}
+	n, err := strconv.Atoi(ids["shoko_season"])
+	if err != nil || n < 0 {
+		return nil
+	}
+	return &n
+}
+
+func (v *tmdbView) seasonMetadata(cfg config.Connection, providerID string, ids map[string]string) *pluginv1.MetadataItem {
+	_, season, _ := identity.ParseProviderID(providerID)
+	season = tmdbSeasonNumber(season, ids)
+	if season == nil || v.layout.TMDB.Seasons[*season] == nil {
+		return nil
+	}
+	r := v.seasonRecord(*season, cfg)
+	return &pluginv1.MetadataItem{
+		ItemType: "season", ProviderId: r.ProviderId, ProviderIds: r.ProviderIds,
+		Title: r.Title, SortTitle: r.Title, TitleLanguage: r.TitleLanguage,
+		Overview: r.Overview, OverviewLanguage: r.OverviewLanguage,
+		FirstAirDate: r.AirDate, Year: int32(shoko.DateYear(r.AirDate)),
+		PosterPath: r.PosterPath, BackdropPath: r.BackdropPath,
+	}
+}
+
+func (v *tmdbView) seasonRecord(n int, cfg config.Connection) *pluginv1.SeasonRecord {
+	season := v.layout.TMDB.Seasons[n]
+	title, titleLanguage := topology.LocalizedTitle(season.Title, season.Titles, cfg.TitleLanguage)
+	if title == "" {
+		title = fmt.Sprintf("Season %02d", n)
+		if n == 0 {
+			title = "Specials"
+		}
+	}
+	overview, overviewLanguage := localizedOverview(season.Overview, season.Overviews, cfg.OverviewLanguage)
+	air := startDate(season.AirDate)
+	for _, m := range v.layout.OrderedMembers {
+		if !slices.Contains(season.SeriesIDs, m.IDs.ID) {
+			continue
+		}
+		air = cmp.Or(air, seriesAirDate(m))
+		overview, overviewLanguage = withSeriesOverview(overview, overviewLanguage, m, cfg.OverviewLanguage)
+	}
+	images := v.images(&n)
+	return &pluginv1.SeasonRecord{
+		SeasonNumber: int32(n), Title: title, TitleLanguage: titleLanguage,
+		Overview: overview, OverviewLanguage: overviewLanguage, AirDate: air,
+		PosterPath: selectedPosterPath(images), BackdropPath: selectedBackdropPath(images),
+		ProviderId:  identity.FormatProviderID("tmdb", v.id, n),
+		ProviderIds: idsStruct(map[string]string{"shoko_tmdb": strconv.Itoa(v.id), "shoko_season": strconv.Itoa(n)}),
+	}
 }
 
 func (v *tmdbView) episode(pos topology.Position, cfg config.Connection) *pluginv1.EpisodeRecord {
@@ -294,7 +330,8 @@ func (v *tmdbView) episode(pos topology.Position, cfg config.Connection) *plugin
 	title, lang := topology.LocalizedTitle(target.Title, target.Titles, cfg.TitleLanguage)
 	// bestTitle reports AniDB's private codes (such as x-jat) as base languages.
 	matched := r.TitleLanguage != "" && languageMatches(r.TitleLanguage, aliasLanguage(cfg.TitleLanguage))
-	preferTMDB := usableTitle(title) && (lang != "" || !matched)
+	custom := ep.HasCustomName && cfg.TitleLanguage == "" && usableTitle(ep.Name)
+	preferTMDB := !custom && usableTitle(title) && (lang != "" || !matched)
 	if preferTMDB || (title != "" && !usableTitle(r.Title)) {
 		r.Title, r.TitleLanguage = title, lang
 	}
@@ -340,12 +377,23 @@ func (s *metadataServer) publishedEpisode(ctx context.Context, client *shoko.Cli
 		}
 	}
 	v := tmdbView{id, layout, view.Snapshot.Episodes}
-	r := v.episode(pos, cfg)
-	if layout.TMDB.Episodes[pos].Episode == nil {
-		fillEpisodeTranslations(ctx, client, ep, r, cfg)
-		if token.FileID > 0 {
-			r.Title = combinedTitle(view.Plan.EpisodeSpans[token.FileID], view.Snapshot.Episodes, ep.IDs.ID, r.Title, cfg.TitleLanguage)
+	record := func(p topology.Position, cfg config.Connection) *pluginv1.EpisodeRecord {
+		r := v.episode(p, cfg)
+		if binding := layout.TMDB.Episodes[p]; binding.Episode == nil {
+			fillEpisodeTranslations(ctx, client, v.episodes[binding.Key.EpisodeID], r, cfg)
 		}
+		return r
+	}
+	r := record(pos, cfg)
+	if token.FileID > 0 {
+		r.Title = combinedTitle(view.Plan.EpisodeSpans[token.FileID], ep.IDs.ID, r.Title, func(otherID int) string {
+			if other, ok := layout.Positions[topology.EpisodeKey{SeriesID: sid, EpisodeID: otherID}]; ok {
+				return record(other, config.Connection{TitleLanguage: cfg.TitleLanguage}).Title
+			}
+			sibling := v.episodes[otherID]
+			title, _ := resolveTitle(sibling, sibling.TMDBEpisodes(), cfg.TitleLanguage)
+			return title
+		})
 	}
 	return episodeItem(r, ep.Name)
 }

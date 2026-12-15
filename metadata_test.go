@@ -176,6 +176,7 @@ func TestContentRatingOnlyUsesRatingsSiloCanRead(t *testing.T) {
 		{"other countries ignored", shows(shoko.ContentRating{Rating: "16", Country: "DE"}), false, ""},
 		{"unreadable rating ignored", shows(shoko.ContentRating{Rating: "NR", Country: "US"}, shoko.ContentRating{Rating: "TV-Y7", Country: "us"}), false, "TV-Y7"},
 		{"restricted wins", shows(shoko.ContentRating{Rating: "TV-14", Country: "US"}), true, "18+"},
+		{"restricted linked show wins", append(shows(shoko.ContentRating{Rating: "TV-14", Country: "US"}), seriesDetails{tmdbShows: []shoko.TMDBShow{{IsRestricted: true}}}), false, "18+"},
 		{"unlinked", nil, false, ""},
 	}
 	for _, tt := range tests {

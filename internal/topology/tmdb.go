@@ -144,9 +144,13 @@ func (r reservations) compileTMDB(scope string, members []shoko.Series, episodes
 		return r.claim(key, 0)
 	}
 
-	// All series sharing a season must contribute to its high-water mark
-	// before the first series can append its unmapped regular episodes.
-	mapped, last := mappedEpisodes(l.OrderedMembers, episodes, b.XRefs, byID)
+	// Append after the entire catalog, even when a link arrives later.
+	// Only mapped targets count toward a series' dominant season.
+	last := make(map[int]int)
+	for _, ep := range byID {
+		last[ep.SeasonNumber] = max(last[ep.SeasonNumber], ep.EpisodeNumber)
+	}
+	mapped := mappedEpisodes(l.OrderedMembers, episodes, b.XRefs, byID)
 	var diagnostics []Diagnostic
 	for _, series := range l.OrderedMembers {
 		sid := series.IDs.ID
@@ -201,7 +205,7 @@ func (r reservations) compileTMDB(scope string, members []shoko.Series, episodes
 			key := EpisodeKey{sid, ep.IDs.ID}
 			var pos Position
 			switch {
-			case IsRegularEpisode(ep) && dominant > 0:
+			case IsRegularEpisode(ep) && dominant > 0 && !specialSeries(series):
 				last[dominant]++
 				pos = Position{dominant, last[dominant]}
 			case IsRegularEpisode(ep) && !regularMappedToSpecial && !specialSeries(series):
@@ -227,7 +231,7 @@ func (r reservations) compileTMDB(scope string, members []shoko.Series, episodes
 }
 
 // Shoko cross-references carry the playback order for split episodes.
-func mappedEpisodes(members []shoko.Series, episodes map[int][]shoko.Episode, xrefs []shoko.TMDBEpisodeXRef, byID map[int]*shoko.TMDBEpisode) (map[EpisodeKey][]*shoko.TMDBEpisode, map[int]int) {
+func mappedEpisodes(members []shoko.Series, episodes map[int][]shoko.Episode, xrefs []shoko.TMDBEpisodeXRef, byID map[int]*shoko.TMDBEpisode) map[EpisodeKey][]*shoko.TMDBEpisode {
 	refs := make(map[int][]int)
 	ordered := slices.Clone(xrefs)
 	slices.SortFunc(ordered, func(a, b shoko.TMDBEpisodeXRef) int {
@@ -240,7 +244,6 @@ func mappedEpisodes(members []shoko.Series, episodes map[int][]shoko.Episode, xr
 	}
 
 	mapped := make(map[EpisodeKey][]*shoko.TMDBEpisode)
-	last := make(map[int]int)
 	for _, m := range members {
 		for _, ep := range episodes[m.IDs.ID] {
 			aid := ep.IDs.AniDB
@@ -258,9 +261,8 @@ func mappedEpisodes(members []shoko.Series, episodes map[int][]shoko.Episode, xr
 					continue
 				}
 				mapped[key] = append(mapped[key], target)
-				last[target.SeasonNumber] = max(last[target.SeasonNumber], target.EpisodeNumber)
 			}
 		}
 	}
-	return mapped, last
+	return mapped
 }

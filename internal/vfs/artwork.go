@@ -80,6 +80,9 @@ func PlanArtwork(client *shoko.Client, snapshot shoko.Snapshot, plan topology.Pl
 				for _, sid := range season.SeriesIDs {
 					folder(entry.SeasonDir, snapshot.Series[sid].Images, "", false)
 				}
+				if entry.SeasonNumber == 0 {
+					folder(entry.SeasonDir, layout.MainSeries().Images, "", false)
+				}
 			}
 			for _, slot := range layout.Seasons {
 				if slot.Number == entry.SeasonNumber {

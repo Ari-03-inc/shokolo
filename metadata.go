@@ -48,7 +48,7 @@ func translationFields(cfg config.Connection) []string {
 	return fields
 }
 
-func fetchSeriesDetails(ctx context.Context, client *shoko.Client, members []shoko.Series, cfg config.Connection, fetchShows bool) []seriesDetails {
+func fetchSeriesDetails(ctx context.Context, client *shoko.Client, members []shoko.Series, fields []string) []seriesDetails {
 	details := make([]seriesDetails, len(members))
 	limit := make(chan struct{}, detailConcurrency)
 	var wg sync.WaitGroup
@@ -61,9 +61,7 @@ func fetchSeriesDetails(ctx context.Context, client *shoko.Client, members []sho
 			detail := &details[i]
 			detail.genres, detail.genresErr = client.SeriesGenres(ctx, id)
 			detail.cast, detail.castErr = client.SeriesCast(ctx, id)
-			if fetchShows {
-				detail.tmdbShows, detail.tmdbErr = client.SeriesTMDBShows(ctx, id, translationFields(cfg)...)
-			}
+			detail.tmdbShows, detail.tmdbErr = client.SeriesTMDBShows(ctx, id, fields...)
 		}(i, series.IDs.ID)
 	}
 	wg.Wait()
@@ -75,7 +73,13 @@ func addShowDetails(ctx context.Context, client *shoko.Client, item *pluginv1.Me
 	if len(members) == 0 {
 		return nil
 	}
-	details := fetchSeriesDetails(ctx, client, members, cfg, !strings.HasPrefix(item.ProviderId, "tmdb:"))
+	// Native layouts already have the show's translations, but each
+	// member can still supply a stricter content rating.
+	var fields []string
+	if !strings.HasPrefix(item.ProviderId, "tmdb:") {
+		fields = translationFields(cfg)
+	}
+	details := fetchSeriesDetails(ctx, client, members, fields)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -85,7 +89,7 @@ func addShowDetails(ctx context.Context, client *shoko.Client, item *pluginv1.Me
 	main := mainSeries(members, mainSeriesID)
 	item.TitleAliases = titleAliases(main)
 	for i, member := range members {
-		if member.IDs.ID == main.IDs.ID && len(details[i].tmdbShows) == 1 {
+		if len(fields) > 0 && member.IDs.ID == main.IDs.ID && len(details[i].tmdbShows) == 1 {
 			show := details[i].tmdbShows[0]
 			applyTranslations(item, show.Titles, show.Overviews, cfg)
 		}
@@ -461,23 +465,28 @@ var usContentRatingAge = map[string]int{
 	"PG-13": 13, "TV-14": 14, "R": 17, "TV-MA": 17, "NC-17": 18,
 }
 
-// contentRating is the strictest US rating of the show's linked TMDB shows. A
-// series AniDB marks restricted makes the whole show 18+.
+// A restriction on any AniDB series or linked TMDB show overrides US ratings.
 func contentRating(details []seriesDetails, restricted bool) string {
 	if restricted {
 		return "18+"
 	}
-	var ratings []shoko.ContentRating
+	var best string
 	for _, detail := range details {
 		for _, show := range detail.tmdbShows {
-			ratings = append(ratings, show.ContentRatings...)
+			if show.IsRestricted {
+				return "18+"
+			}
+			best = strictestUSRating(best, show.ContentRatings)
 		}
 	}
-	return strictestUSRating(ratings)
+	return best
 }
 
-func strictestUSRating(ratings []shoko.ContentRating) string {
-	best, bestAge := "", -1
+func strictestUSRating(best string, ratings []shoko.ContentRating) string {
+	bestAge, known := usContentRatingAge[best]
+	if !known {
+		best, bestAge = "", -1
+	}
 	for _, rating := range ratings {
 		value := strings.ToUpper(strings.TrimSpace(rating.Rating))
 		age, known := usContentRatingAge[value]
@@ -590,7 +599,7 @@ func episodeTitle(episode shoko.Episode) string {
 
 // Combine titles only for file-scoped requests. The individual episodes
 // still have distinct names and identities in GetEpisodes.
-func combinedTitle(span []int, episodes map[int]shoko.Episode, episodeID int, title, language string) string {
+func combinedTitle(span []int, episodeID int, title string, siblingTitle func(int) string) string {
 	if len(span) < 2 || !slices.Contains(span, episodeID) {
 		return title
 	}
@@ -598,8 +607,7 @@ func combinedTitle(span []int, episodes map[int]shoko.Episode, episodeID int, ti
 	for _, id := range span {
 		name := title
 		if id != episodeID {
-			ep := episodes[id]
-			name, _ = resolveTitle(ep, ep.TMDBEpisodes(), language)
+			name = siblingTitle(id)
 		}
 		if !usableTitle(name) {
 			return title
@@ -810,7 +818,7 @@ func movieMetadata(ctx context.Context, client *shoko.Client, series shoko.Serie
 		addTMDBRating(item, movie.UserRating)
 	}
 	localizeSeries(item, series, cfg)
-	item.ContentRating = strictestUSRating(ratings)
+	item.ContentRating = strictestUSRating("", ratings)
 	if series.AniDB != nil && series.AniDB.Restricted {
 		item.ContentRating = "18+"
 	}

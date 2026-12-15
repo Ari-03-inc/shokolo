@@ -82,6 +82,12 @@ func apothecaryFixture(t *testing.T) (config.Connection, *atomic.Int32, *atomic.
 			Images:        shoko.Images{Backdrops: []shoko.Image{{Available: true, Type: "Backdrop", Source: "TMDB", ID: eid}}},
 		})
 	}
+	// The last release contains two consecutive mapped episodes.
+	files[46].SeriesIDs[0].EpisodeIDs = append(files[46].SeriesIDs[0].EpisodeIDs, files[47].SeriesIDs[0].EpisodeIDs...)
+	files = files[:47]
+	episodes[46][22].Name = "Episode 23"
+	episodes[46][22].AniDB.Titles = en("Episode 23")
+	episodes[46][23].AniDB.Titles = en("Finale")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimPrefix(r.URL.Path, "/api/v3")
 		seriesID, _ := strconv.Atoi(strings.SplitN(strings.TrimPrefix(path, "/Series/"), "/", 2)[0])
@@ -110,6 +116,10 @@ func apothecaryFixture(t *testing.T) (config.Connection, *atomic.Int32, *atomic.
 			fmt.Fprint(w, `[{"Name":"drama"}]`)
 		case "/Series/46/Cast", "/Series/47/Cast":
 			fmt.Fprint(w, `[{"RoleName":"Studio","Staff":{"Name":"Studio A"}}]`)
+		case "/Series/46/TMDB/Show":
+			fmt.Fprint(w, `[{"ContentRatings":[{"Country":"US","Rating":"TV-MA"}]}]`)
+		case "/Series/47/TMDB/Show":
+			fmt.Fprint(w, `[{"ContentRatings":[{"Country":"US","Rating":"TV-PG"}]}]`)
 		case "/TMDB/Show/123":
 			calls.Add(1)
 			tvdb := 789
@@ -220,7 +230,7 @@ func TestApothecaryTMDBAndLegacyMetadata(t *testing.T) {
 			item := meta.GetItem()
 			if err != nil || item.GetProviderId() != "tmdb:123" || item.Title != apothecary || item.Year != 2023 ||
 				item.FirstAirDate != "2023-01-01" || item.LastAirDate != "2025-01-24" || item.Overview != "Synopsis" ||
-				item.ContentRating != "TV-14" || item.PosterPath != "shokolo://image/TMDB/Poster/123" ||
+				item.ContentRating != "TV-MA" || item.PosterPath != "shokolo://image/TMDB/Poster/123" ||
 				stringMap(item.ProviderIds)["tvdb"] != "789" || item.Ratings.AsMap()["tmdb"] != float64(8) ||
 				len(item.Studios) != 2 || len(item.Genres) != 2 {
 				t.Fatal(item, err)
@@ -263,6 +273,12 @@ func TestApothecaryTMDBAndLegacyMetadata(t *testing.T) {
 		if err != nil || episode.GetItem().GetTitle() != "Chapter 1" {
 			t.Fatal(episode, err)
 		}
+		for _, entry := range view.Plan.Entries[46:] {
+			combined, err := server.GetMetadata(ctx, &pluginv1.GetMetadataRequest{FilePath: entry.LogicalPath, ItemType: "episode"})
+			if err != nil || combined.GetItem().GetTitle() != "Chapter 47 / Chapter 48" {
+				t.Errorf("mapped file title for %s: %v, %v", entry.LogicalPath, combined, err)
+			}
+		}
 		if order == "aired" {
 			// Discard the refresh caused by the ordering change so that
 			// the following assertion only covers the rename.
@@ -280,6 +296,136 @@ func TestApothecaryTMDBAndLegacyMetadata(t *testing.T) {
 			}
 		}
 		inst.reconciler.Close()
+	}
+}
+
+func TestTMDBRestrictedShowOrMemberWins(t *testing.T) {
+	cfg, _, _ := apothecaryFixture(t)
+	client, err := shoko.NewClient(shoko.Config{BaseURL: cfg.BaseURL, APIKey: cfg.APIKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := metadataServer{}
+	for _, restricted := range []bool{true, false} {
+		member := shoko.Series{IDs: shoko.IDs{ID: 46}, AniDB: &shoko.AnimeMetadata{Restricted: !restricted}}
+		show := shoko.TMDBShow{ID: 123, IsRestricted: restricted, ContentRatings: []shoko.ContentRating{{Country: "US", Rating: "TV-14"}}}
+		v := tmdbView{id: 123, layout: topology.GroupLayout{
+			OrderedMembers: []shoko.Series{member},
+			TMDB:           &topology.TMDBLayout{Show: show},
+		}}
+		item, err := srv.tmdbMetadata(t.Context(), client, cfg, &v, "", true)
+		if err != nil || item.GetContentRating() != "18+" {
+			t.Errorf("show restricted=%t, member restricted=%t: %v, %v", restricted, !restricted, item, err)
+		}
+	}
+}
+
+func TestTMDBSpecialsArtwork(t *testing.T) {
+	images := func(id int) shoko.Images {
+		return shoko.Images{
+			Posters:   []shoko.Image{{ID: id, Type: "Poster", Source: "TMDB", Available: true}},
+			Backdrops: []shoko.Image{{ID: id, Type: "Backdrop", Source: "TMDB", Available: true}},
+		}
+	}
+	main := shoko.Series{IDs: shoko.IDs{ID: 1}, Images: images(1)}
+	ova := shoko.Series{IDs: shoko.IDs{ID: 2}, AniDB: &shoko.AnimeMetadata{Type: "OVA"}}
+	season := &topology.TMDBSeason{SeriesIDs: []int{2}}
+	layout := topology.GroupLayout{
+		OrderedMembers: []shoko.Series{main, ova},
+		TMDB:           &topology.TMDBLayout{Seasons: map[int]*topology.TMDBSeason{0: season}},
+	}
+	plan := topology.Plan{
+		Entries: []topology.Entry{{TMDBShowID: 55, ShokoSeriesID: 2, SeasonDir: "Season 00"}},
+		Layouts: map[string]topology.GroupLayout{"tmdb:55": layout},
+	}
+	check := func(poster, fanart string) {
+		t.Helper()
+		snapshot := shoko.Snapshot{Series: map[int]shoko.Series{1: main, 2: layout.OrderedMembers[1]}}
+		art := vfs.PlanArtwork(nil, snapshot, plan, nil)
+		v := tmdbView{layout: layout}
+		images := v.seasons(config.Connection{}).Seasons[0]
+		if art.Images["Season 00/poster"] != poster || art.Images["Season 00/fanart"] != fanart ||
+			images.PosterPath != "shokolo://image/"+poster || images.BackdropPath != "shokolo://image/"+fanart {
+			t.Fatalf("unexpected Specials artwork: %v, %v", art.Images, images)
+		}
+	}
+	check("TMDB/Poster/1", "TMDB/Backdrop/1")
+	layout.OrderedMembers[1].Images = images(2)
+	check("TMDB/Poster/2", "TMDB/Backdrop/2")
+	season.Images.Posters = images(3).Posters
+	check("TMDB/Poster/3", "TMDB/Backdrop/2")
+}
+
+func TestTMDBSeasonMetadata(t *testing.T) {
+	cfg, _, _ := apothecaryFixture(t)
+	inst, err := openConfiguredState(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.reconciler.Close()
+	ctx := t.Context()
+	if _, err := inst.engine.Step(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	srv := metadataServer{runtime: &runtimeServer{engine: inst.engine, client: inst.client, reconciler: inst.reconciler, cfg: cfg}}
+	seasons, err := srv.GetSeasons(ctx, &pluginv1.GetSeasonsRequest{SeriesProviderId: "tmdb:123"})
+	if err != nil || len(seasons.GetSeasons()) != 2 {
+		t.Fatal(seasons, err)
+	}
+	first, second := seasons.Seasons[0], seasons.Seasons[1]
+	for _, tc := range []struct {
+		req  *pluginv1.GetImagesRequest
+		want *pluginv1.SeasonRecord
+	}{
+		{&pluginv1.GetImagesRequest{ItemType: "season", ProviderIds: second.ProviderIds}, second},
+		{&pluginv1.GetImagesRequest{ProviderIds: second.ProviderIds}, second},
+		{&pluginv1.GetImagesRequest{ProviderId: first.ProviderId, ProviderIds: second.ProviderIds}, first},
+		{&pluginv1.GetImagesRequest{SeasonNumber: &first.SeasonNumber, ProviderId: second.ProviderId, ProviderIds: second.ProviderIds}, first},
+		{&pluginv1.GetImagesRequest{ItemType: "season", ProviderId: "tmdb:123"}, nil},
+		{&pluginv1.GetImagesRequest{ItemType: "season", ProviderId: "tmdb:123", ProviderIds: idsStruct(map[string]string{"shoko_season": "invalid"})}, nil},
+	} {
+		resp, err := srv.GetImages(ctx, tc.req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		images := resp.GetImages()
+		if tc.want == nil {
+			if len(images) != 0 {
+				t.Errorf("unexpected season images for %v: %v", tc.req, images)
+			}
+		} else if len(images) != 1 || images[0].Url != tc.want.PosterPath || images[0].GetSeasonNumber() != tc.want.SeasonNumber {
+			t.Errorf("images for %v: got %v, want season %d poster", tc.req, images, tc.want.SeasonNumber)
+		}
+	}
+	for _, tc := range []struct{ id, number, want string }{
+		{"tmdb:123:season:2", "", "Arc 2"},
+		{"series:46", "2", "Arc 2"},
+		{"tmdb:123", "", ""},
+		{"tmdb:123", "invalid", ""},
+		{"tmdb:123:season:3", "", ""},
+	} {
+		ids := idsStruct(map[string]string{"shoko_season": tc.number})
+		search, err := srv.Search(ctx, &pluginv1.SearchMetadataRequest{ItemType: "season", Query: tc.id, ProviderIds: ids})
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta, err := srv.GetMetadata(ctx, &pluginv1.GetMetadataRequest{ItemType: "season", ProviderId: tc.id, ProviderIds: ids})
+		if err != nil {
+			t.Fatal(err)
+		}
+		item := meta.GetItem()
+		if tc.want == "" {
+			if len(search.Results) != 0 || item != nil {
+				t.Errorf("unexpected match for %+v: %v %v", tc, search, item)
+			}
+			continue
+		}
+		if len(search.Results) != 1 || search.Results[0].ItemType != "season" || search.Results[0].Title != tc.want ||
+			item.GetItemType() != "season" || item.Title != tc.want || item.Overview != "Second" || item.Year != 2025 ||
+			item.ProviderId != "tmdb:123:season:2" || search.Results[0].ProviderId != item.ProviderId ||
+			item.PosterPath != "shokolo://image/TMDB/Poster/2" || search.Results[0].ImageUrl != item.PosterPath {
+			t.Errorf("season %+v: %v %v", tc, search, item)
+		}
 	}
 }
 
@@ -376,21 +522,41 @@ func TestTMDBMigrationAndReseed(t *testing.T) {
 		t.Fatal(slots)
 	}
 	admin := adminServer{runtime: rt}
-	post := func(body string, status int32) {
+	post := func(body string, status int32) map[string]any {
 		t.Helper()
 		res, err := admin.Handle(ctx, &pluginv1.HandleHTTPRequest{Method: "POST", Path: "/slots/reseed", Body: []byte(body)})
 		if err != nil || res.GetStatusCode() != status {
 			t.Fatal(res, err)
 		}
+		var reply map[string]any
+		if err := json.Unmarshal(res.Body, &reply); err != nil {
+			t.Fatal(err)
+		}
+		return reply
 	}
 	post(`{"scope":"bad"}`, 400)
 	post(`{"scope":null}`, 400)
 	post(`{"scpoe":"tmdb:"}`, 400)
+	post(`{"scope":null,"scope":"bad"}`, 400)
+	reply := post(`{"scope":null,"scope":"tmdb:123"}`, 200)
+	if slots, _ = store.Slots(); reply["scope"] != "tmdb:123" || reply["failures"] != float64(0) || slots[other].Number != 44 || slots[group] != old[group] {
+		t.Fatal(reply, slots)
+	}
 	post(`{"scope":"tmdb:"}`, 200)
 	if slots, _ = store.Slots(); slots[other].Number != 0 || slots[group] != old[group] || slots[series] != old[series] {
 		t.Fatal(slots)
 	}
-	post("", 200)
+	// A file blocking one link must be visible even though the rest can commit.
+	blocked := filepath.Join(cfg.VFSRoot, after["file:1/episode:1"].LogicalPath)
+	if err := os.Remove(blocked); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(blocked, []byte("unmanaged"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if reply := post("", 200); reply["failures"] != float64(1) || reply["complete"] != true {
+		t.Fatal(reply)
+	}
 	if slots, _ = store.Slots(); len(slots) != 1 || slots[oldFolder].Slug == "" {
 		t.Fatal(slots)
 	}
@@ -418,12 +584,25 @@ func TestTMDBLiveResolutionAndResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	scope := key.Scope
-	out, err := inst.engine.StepWithReseed(ctx, time.Second, false, &scope)
-	if err != nil || out.Complete {
-		t.Fatal(out.Phase, err)
+	var out reconcile.Outcome
+	for range 10 {
+		out, err = inst.engine.StepWithReseed(ctx, time.Second, false, &scope)
+		if err != nil || out.Complete {
+			t.Fatal(out.Phase, err)
+		}
+		if out.Phase == "ready" {
+			break
+		}
+	}
+	if out.Phase != "ready" {
+		t.Fatalf("reseed did not reach the ready checkpoint, last phase %q", out.Phase)
 	}
 	if pins, err := store.Slots(); err != nil || pins[key].Slug != "Pinned" {
 		t.Fatal(pins, err)
+	}
+	beforeClose := calls.Load()
+	if beforeClose != 3 {
+		t.Fatalf("expected live, initial and checkpointed show reads, got %d", beforeClose)
 	}
 	if err := inst.reconciler.Close(); err != nil {
 		t.Fatal(err)
@@ -436,7 +615,7 @@ func TestTMDBLiveResolutionAndResume(t *testing.T) {
 	}
 	defer inst.reconciler.Close()
 	out, err = inst.engine.Step(ctx, 0)
-	if err != nil || !out.Complete || out.Plan.Slots[key].Slug != apothecary+" (2023)" || calls.Load() != 3 {
+	if err != nil || !out.Complete || out.Plan.Slots[key].Slug != apothecary+" (2023)" || calls.Load() != beforeClose {
 		t.Fatal(out.Phase, err, out.Plan.Slots, calls.Load())
 	}
 }
@@ -479,6 +658,18 @@ func TestTMDBEpisodeTranslations(t *testing.T) {
 		cfg.TitleLanguage, cfg.OverviewLanguage = language, language
 		if r := v.episode(pos, cfg); r.Title != "Maomao" || r.TitleLanguage != "" || r.Overview != "Story" || r.OverviewLanguage != "" {
 			t.Fatalf("incorrect fallback for %q: %v", language, r)
+		}
+	}
+	for _, tc := range []struct{ name, language, want string }{
+		{"My title", "", "My title"},
+		{"Episode 1", "", "Maomao"},
+		{"My title", "ja", "猫猫"},
+	} {
+		ep := v.episodes[1]
+		ep.HasCustomName, ep.Name = true, tc.name
+		v.episodes[1] = ep
+		if r := v.episode(pos, config.Connection{TitleLanguage: tc.language}); r.Title != tc.want {
+			t.Errorf("custom name %q, language %q: got %q, want %q", tc.name, tc.language, r.Title, tc.want)
 		}
 	}
 }
@@ -552,6 +743,8 @@ func TestTMDBReviewRegressions(t *testing.T) {
 			write([]shoko.Episode{ep3})
 		case "/Series/1/Tags", "/Series/2/Tags", "/Series/1/Cast", "/Series/2/Cast":
 			fmt.Fprint(w, `[]`)
+		case "/Series/1/TMDB/Show":
+			fmt.Fprint(w, `[{"ContentRatings":[{"Country":"US","Rating":"TV-PG"}]}]`)
 		case "/TMDB/Show/55":
 			// English Title, OriginalLanguage "ja", NO "ja" entry in Titles.
 			write(shoko.TMDBShow{
@@ -560,6 +753,7 @@ func TestTMDBReviewRegressions(t *testing.T) {
 				Overview:         "Show overview",
 				OriginalLanguage: "ja",
 				FirstAiredAt:     "2023-10-22",
+				ContentRatings:   []shoko.ContentRating{{Country: "US", Rating: "TV-14"}},
 			})
 		case "/TMDB/Show/55/Season":
 			write([]shoko.TMDBSeason{{SeasonNumber: 1, Title: "Season 1", Overview: "Season overview"}})
@@ -603,13 +797,17 @@ func TestTMDBReviewRegressions(t *testing.T) {
 	if err != nil || meta.GetItem().GetOriginalTitle() != "Kusuriya no Hitorigoto" {
 		t.Fatalf("OriginalTitle clobbered: got %q err=%v", meta.GetItem().GetOriginalTitle(), err)
 	}
-	if item := meta.GetItem(); item.Title != apothecary || item.TitleLanguage != "" || item.Overview != "あらすじ" || item.OverviewLanguage != "ja" {
-		t.Errorf("unexpected show translations: %v", item)
+	if item := meta.GetItem(); item.Title != apothecary || item.TitleLanguage != "" || item.Overview != "あらすじ" || item.OverviewLanguage != "ja" || item.ContentRating != "TV-14" {
+		t.Errorf("unexpected show metadata: %v", item)
 	}
 	seasons, err := srv.GetSeasons(ctx, &pluginv1.GetSeasonsRequest{SeriesProviderId: "tmdb:55"})
 	if err != nil || len(seasons.GetSeasons()) != 2 || seasons.Seasons[1].SeasonNumber != 1 ||
 		seasons.Seasons[1].Overview != "あらすじ" || seasons.Seasons[1].OverviewLanguage != "ja" {
-		t.Errorf("unexpected season translations: %v, %v", seasons, err)
+		t.Fatalf("unexpected season translations: %v, %v", seasons, err)
+	}
+	specials, err := srv.GetMetadata(ctx, &pluginv1.GetMetadataRequest{ItemType: "season", ProviderIds: seasons.Seasons[0].ProviderIds})
+	if err != nil || specials.GetItem().GetTitle() != "Specials" || specials.Item.ProviderId != "tmdb:55:season:0" {
+		t.Fatalf("season zero: %v, %v", specials, err)
 	}
 
 	// Finding #6: TMDB placeholder "Episode 1" must not overwrite real AniDB title or wipe TitleLanguage.

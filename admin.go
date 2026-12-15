@@ -114,16 +114,19 @@ func (s *adminServer) Handle(ctx context.Context, req *pluginv1.HandleHTTPReques
 		})
 		return adminJSON(200, map[string]any{"slots": items})
 	case "POST /slots/reseed":
-		scope := ""
 		body := struct {
 			Scope *string `json:"scope"`
-		}{Scope: &scope}
+		}{Scope: new(string)}
 		if data := bytes.TrimSpace(req.GetBody()); len(data) > 0 {
 			decoder := json.NewDecoder(bytes.NewReader(data))
 			decoder.DisallowUnknownFields()
-			if data[0] != '{' || decoder.Decode(&body) != nil || decoder.Decode(new(any)) != io.EOF || body.Scope == nil || !reconcile.ValidReseedScope(scope) {
+			if data[0] != '{' || decoder.Decode(&body) != nil || decoder.Decode(new(any)) != io.EOF || body.Scope == nil {
 				return adminJSON(400, map[string]string{"error": "expected an optional slot scope"})
 			}
+		}
+		scope := *body.Scope
+		if !reconcile.ValidReseedScope(scope) {
+			return adminJSON(400, map[string]string{"error": "expected an optional slot scope"})
 		}
 		if rt.backgroundCrawlRunning() {
 			return adminJSON(409, map[string]string{"error": reconcile.ErrCrawlPending.Error()})
@@ -134,12 +137,11 @@ func (s *adminServer) Handle(ctx context.Context, req *pluginv1.HandleHTTPReques
 			return adminJSON(409, map[string]string{"error": err.Error()})
 		}
 		if err == nil {
-			status := int32(200)
 			if !out.Complete {
 				rt.continueCrawl(engine, false)
-				status = 202
+				return adminJSON(202, map[string]any{"complete": false, "scope": scope})
 			}
-			return adminJSON(status, map[string]any{"complete": out.Complete, "scope": scope})
+			return adminJSON(200, map[string]any{"complete": true, "scope": scope, "failures": len(out.Result.Failures)})
 		}
 	case "PUT /slots":
 		var edit state.SlotEdit
