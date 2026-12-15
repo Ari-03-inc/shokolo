@@ -119,7 +119,9 @@ func (r reservations) compileTMDB(scope string, members []shoko.Series, episodes
 		if ep.ID <= 0 || ep.IsHidden || n < 0 || num <= 0 {
 			continue
 		}
-		byID[ep.ID] = ep
+		if existing := byID[ep.ID]; existing == nil || (ep.SeasonNumber == 0 && existing.SeasonNumber != 0) {
+			byID[ep.ID] = ep
+		}
 		if n == 0 {
 			realSpecials[num] = true
 		} else {
@@ -155,27 +157,33 @@ func (r reservations) compileTMDB(scope string, members []shoko.Series, episodes
 		var unmapped []shoko.Episode
 		counts := make(map[int]int)
 		dominant := 0
+		regularMappedToSpecial := false
 		for _, ep := range eps {
 			key := EpisodeKey{sid, ep.IDs.ID}
 			targets := mapped[key]
 			for index, target := range targets {
 				pos := Position{target.SeasonNumber, target.EpisodeNumber}
-				counts[pos.Season]++
-				if counts[pos.Season] > counts[dominant] || (counts[pos.Season] == counts[dominant] && pos.Season < dominant) {
-					dominant = pos.Season
+				if pos.Season > 0 {
+					counts[pos.Season]++
+					if dominant == 0 || counts[pos.Season] > counts[dominant] || (counts[pos.Season] == counts[dominant] && pos.Season < dominant) {
+						dominant = pos.Season
+					}
+				} else if IsRegularEpisode(ep) {
+					regularMappedToSpecial = true
 				}
 				if _, occupied := t.Episodes[pos]; occupied {
 					diagnostics = append(diagnostics, Diagnostic{
 						Code: "tmdb_episode_collision", SeriesID: sid, EpisodeID: key.EpisodeID, Severity: "warning",
 						Message: fmt.Sprintf("%s S%02dE%02d already assigned, placing episode %d in Specials", scope, pos.Season, pos.Number, key.EpisodeID),
 					})
-					// Only the first binding owns the external episode IDs.
-					if index == 0 {
-						pos = Position{Number: claim(state.SlotKey{Scope: scope, Kind: state.Special, ShokoID: key.EpisodeID}, realSpecials)}
-						target = nil
-					} else {
-						pos = Position{Number: specials.take(0)}
+					if index > 0 {
+						// The episode is already linked via its primary slot;
+						// skip emitting a colliding secondary symlink.
+						continue
 					}
+					// Only the first binding owns the external episode IDs.
+					pos = Position{Number: claim(state.SlotKey{Scope: scope, Kind: state.Special, ShokoID: key.EpisodeID}, realSpecials)}
+					target = nil
 				}
 				if _, placed := l.Positions[key]; placed {
 					t.Additional[key] = append(t.Additional[key], pos)
@@ -196,7 +204,7 @@ func (r reservations) compileTMDB(scope string, members []shoko.Series, episodes
 			case IsRegularEpisode(ep) && dominant > 0:
 				last[dominant]++
 				pos = Position{dominant, last[dominant]}
-			case IsRegularEpisode(ep) && len(counts) == 0 && !specialSeries(series):
+			case IsRegularEpisode(ep) && !regularMappedToSpecial && !specialSeries(series):
 				n := claim(state.SlotKey{Scope: scope, Kind: state.Season, ShokoID: sid, OrderingGroup: "default"}, realSeasons)
 				pos = Position{n, regular.take(naturalNumber(ep))}
 			default:

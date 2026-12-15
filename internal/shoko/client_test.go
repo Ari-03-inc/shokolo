@@ -718,7 +718,7 @@ func TestTMDBBundleQueriesAndPagination(t *testing.T) {
 					size = "100"
 					item = fmt.Sprintf(`{"ID":"opaque%s","SeasonNumber":%s}`, page, page)
 				case "/Episode":
-					if q.Get("includeHidden") != "false" {
+					if q.Get("includeHidden") != "false" || q.Get("includeSpecialsInSeasons") != "false" {
 						t.Error(r.URL)
 					}
 					item = fmt.Sprintf(`{"ID":%s,"SeasonID":"opaque%s","TvdbEpisodeID":99,"Runtime":"00:23:30"}`, page, page)
@@ -766,5 +766,28 @@ func TestMissingTMDBBundle(t *testing.T) {
 	}
 	if _, err := c.TMDBBundle(t.Context(), 43, "aired"); err == nil {
 		t.Fatal("server outage mistaken for a missing show")
+	}
+}
+
+func TestTMDBListTruncatedPage(t *testing.T) {
+	for _, mode := range []string{"empty_list", "empty_body"} {
+		t.Run(mode, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("page") == "1" {
+					fmt.Fprint(w, `{"List":[{"ID":1,"SeasonNumber":1,"EpisodeNumber":1}],"Total":2}`)
+					return
+				}
+				if mode == "empty_list" {
+					fmt.Fprint(w, `{"List":[],"Total":2}`)
+				} else {
+					w.WriteHeader(http.StatusNoContent)
+				}
+			}))
+			defer server.Close()
+			c, _ := NewClient(Config{BaseURL: server.URL, APIKey: "test"})
+			if _, err := c.TMDBShowEpisodes(t.Context(), 12, "shoko_preferred"); err == nil {
+				t.Fatalf("expected truncated pagination error for %s", mode)
+			}
+		})
 	}
 }

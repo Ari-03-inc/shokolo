@@ -288,7 +288,11 @@ func (plan *planBuilder) buildGroupLayouts(snapshot shoko.Snapshot, policy Polic
 				for _, extra := range layout.TMDB.Additional[key] {
 					copy := e
 					copy.SeasonNumber, copy.EpisodeNumber = extra.Season, extra.Number
-					copy.StableKey += fmt.Sprintf("/tmdb:%d", layout.TMDB.Episodes[extra].Episode.ID)
+					if target := layout.TMDB.Episodes[extra].Episode; target != nil {
+						copy.StableKey += fmt.Sprintf("/tmdb:%d", target.ID)
+					} else {
+						copy.StableKey += fmt.Sprintf("/s%02de%02d", extra.Season, extra.Number)
+					}
 					kept = append(kept, copy)
 				}
 			}

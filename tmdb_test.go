@@ -437,3 +437,159 @@ func TestTMDBLiveResolutionAndResume(t *testing.T) {
 		t.Fatal(out.Phase, err, out.Plan.Slots, calls.Load())
 	}
 }
+
+func TestTMDBReviewRegressions(t *testing.T) {
+	ctx := t.Context()
+	source := t.TempDir()
+	for _, name := range []string{"a.mkv", "b.mkv", "c.mkv"} {
+		if err := os.WriteFile(filepath.Join(source, name), []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s1 := shoko.Series{
+		IDs:  shoko.IDs{ID: 1, ParentGroup: 9, TMDB: shoko.TMDBIDs{Show: []int{55}}},
+		Name: "Show S1",
+		AniDB: &shoko.AnimeMetadata{
+			Type:    "TV",
+			AirDate: "2023-10-22",
+			Titles:  []shoko.Title{{Name: "Kusuriya no Hitorigoto", Language: "x-jat", Type: "Main"}},
+		},
+	}
+	// Unlinked sibling in the same Shoko group 9 so group:9 remains an active layout.
+	s2 := shoko.Series{
+		IDs:   shoko.IDs{ID: 2, ParentGroup: 9},
+		Name:  "Unlinked Bonus",
+		AniDB: &shoko.AnimeMetadata{Type: "TV", AirDate: "2024-01-01"},
+	}
+	ep1 := shoko.Episode{
+		IDs:   shoko.IDs{ID: 101, ParentSeries: 1, AniDB: 1001, TvDB: []int{9001}, TMDB: shoko.TMDBIDs{Episode: []int{5001}}},
+		AniDB: &shoko.AnimeMetadata{Type: "Normal", EpisodeNumber: 1, Titles: []shoko.Title{{Name: "Real AniDB Title", Language: "en", Type: "Official"}}},
+	}
+	// Collides N:1 with ep1 on TMDB episode 5001.
+	ep2 := shoko.Episode{
+		IDs:   shoko.IDs{ID: 102, ParentSeries: 1, AniDB: 1002, TvDB: []int{9001}, TMDB: shoko.TMDBIDs{Episode: []int{5001}}},
+		Name:  "Colliding Part",
+		AniDB: &shoko.AnimeMetadata{Type: "Normal", EpisodeNumber: 2, Titles: []shoko.Title{{Name: "Colliding Part", Language: "en", Type: "Official"}}},
+	}
+	ep3 := shoko.Episode{
+		IDs:   shoko.IDs{ID: 201, ParentSeries: 2, AniDB: 2001},
+		Name:  "Bonus Ep",
+		AniDB: &shoko.AnimeMetadata{Type: "Normal", EpisodeNumber: 1},
+	}
+	s1ID, s2ID, e1ID, e2ID, e3ID := 1, 2, 101, 102, 201
+	files := []shoko.File{
+		{ID: 1, Locations: []shoko.Location{{ManagedFolderID: 1, IsAccessible: true, RelativePath: "a.mkv"}}, SeriesIDs: []shoko.FileCrossReference{{SeriesID: shoko.SeriesCrossReferenceIDs{ID: &s1ID}, EpisodeIDs: []shoko.EpisodeCrossReferenceIDs{{ID: &e1ID}}}}},
+		{ID: 2, Locations: []shoko.Location{{ManagedFolderID: 1, IsAccessible: true, RelativePath: "b.mkv"}}, SeriesIDs: []shoko.FileCrossReference{{SeriesID: shoko.SeriesCrossReferenceIDs{ID: &s1ID}, EpisodeIDs: []shoko.EpisodeCrossReferenceIDs{{ID: &e2ID}}}}},
+		{ID: 3, Locations: []shoko.Location{{ManagedFolderID: 1, IsAccessible: true, RelativePath: "c.mkv"}}, SeriesIDs: []shoko.FileCrossReference{{SeriesID: shoko.SeriesCrossReferenceIDs{ID: &s2ID}, EpisodeIDs: []shoko.EpisodeCrossReferenceIDs{{ID: &e3ID}}}}},
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, "/api/v3")
+		write := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+		switch path {
+		case "/Init/Version":
+			fmt.Fprint(w, `{"Server":{"Version":"6.0"}}`)
+		case "/ManagedFolder":
+			fmt.Fprint(w, `[{"ID":1}]`)
+		case "/ManagedFolder/1/File":
+			write(files)
+		case "/Group/9":
+			fmt.Fprint(w, `{"IDs":{"ID":9},"Name":"Mixed Group"}`)
+		case "/Group/9/Series":
+			write([]shoko.Series{s1, s2})
+		case "/Series/1":
+			write(s1)
+		case "/Series/2":
+			write(s2)
+		case "/Series/1/Episode":
+			write([]shoko.Episode{ep1, ep2})
+		case "/Series/2/Episode":
+			write([]shoko.Episode{ep3})
+		case "/Series/1/Tags", "/Series/2/Tags", "/Series/1/Cast", "/Series/2/Cast":
+			fmt.Fprint(w, `[]`)
+		case "/TMDB/Show/55":
+			// English Title, OriginalLanguage "ja", NO "ja" entry in Titles.
+			write(shoko.TMDBShow{
+				ID:               55,
+				Title:            "The Apothecary Diaries",
+				OriginalLanguage: "ja",
+				FirstAiredAt:     "2023-10-22",
+			})
+		case "/TMDB/Show/55/Season":
+			write([]shoko.TMDBSeason{{SeasonNumber: 1, Title: "Season 1"}})
+		case "/TMDB/Show/55/Episode":
+			// Placeholder title "Episode 1" must NOT overwrite real AniDB title.
+			write([]shoko.TMDBEpisode{{ID: 5001, ShowID: 55, SeasonNumber: 1, EpisodeNumber: 1, Title: "Episode 1"}})
+		case "/TMDB/Show/55/Episode/CrossReferences":
+			write([]shoko.TMDBEpisodeXRef{
+				{AnidbEpisodeID: 1001, TmdbShowID: 55, TmdbEpisodeID: 5001},
+				{AnidbEpisodeID: 1002, TmdbShowID: 55, TmdbEpisodeID: 5001},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	cfg := config.Connection{
+		BaseURL:                server.URL,
+		APIKey:                 "test",
+		VFSRoot:                filepath.Join(t.TempDir(), "vfs"),
+		StateDir:               t.TempDir(),
+		ManagedFolderMap:       map[int]string{1: source},
+		StructureMode:          "tmdb",
+		TMDBOrdering:           "shoko_preferred",
+		EmitExternalEpisodeIDs: true,
+	}
+	inst, err := openConfiguredState(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.reconciler.Close()
+	if out, err := inst.engine.Step(ctx, 0); err != nil || !out.Complete {
+		t.Fatal(out, err)
+	}
+	rt := &runtimeServer{engine: inst.engine, client: inst.client, reconciler: inst.reconciler, cfg: cfg}
+	srv := metadataServer{runtime: rt}
+
+	// Finding #5: OriginalTitle must stay AniDB main title when show.Titles lacks OriginalLanguage.
+	meta, err := srv.GetMetadata(ctx, &pluginv1.GetMetadataRequest{ProviderId: "tmdb:55", ItemType: "series", Language: "en"})
+	if err != nil || meta.GetItem().GetOriginalTitle() != "Kusuriya no Hitorigoto" {
+		t.Fatalf("OriginalTitle clobbered: got %q err=%v", meta.GetItem().GetOriginalTitle(), err)
+	}
+
+	// Finding #6: TMDB placeholder "Episode 1" must not overwrite real AniDB title or wipe TitleLanguage.
+	eps, err := srv.GetEpisodes(ctx, &pluginv1.GetEpisodesRequest{SeriesProviderId: "tmdb:55", SeasonNumber: 1})
+	if err != nil || len(eps.GetEpisodes()) != 1 || eps.Episodes[0].Title != "Real AniDB Title" || eps.Episodes[0].TitleLanguage != "en" {
+		t.Fatalf("placeholder overwrote title/lang: %+v err=%v", eps.GetEpisodes(), err)
+	}
+
+	// Finding #4: Search/GetMetadata on colliding episode (binding.Episode == nil) must NOT leak tmdb/tvdb IDs.
+	searchRes, err := srv.Search(ctx, &pluginv1.SearchMetadataRequest{
+		ItemType:    "episode",
+		ProviderIds: idsStruct(map[string]string{"shoko_episode": "102", "shoko_series": "1"}),
+	})
+	if err != nil || len(searchRes.GetResults()) != 1 {
+		t.Fatalf("search colliding episode: %v %v", searchRes, err)
+	}
+	if ids := stringMap(searchRes.Results[0].ProviderIds); ids["tmdb"] != "" || ids["tvdb"] != "" || searchRes.Results[0].Title != "Colliding Part" {
+		t.Fatalf("search leaked external IDs or lost title: title=%q ids=%v", searchRes.Results[0].Title, ids)
+	}
+	getRes, err := srv.GetMetadata(ctx, &pluginv1.GetMetadataRequest{
+		ItemType:    "episode",
+		ProviderIds: idsStruct(map[string]string{"shoko_episode": "102", "shoko_series": "1"}),
+	})
+	if err != nil || getRes.GetItem() == nil {
+		t.Fatalf("get colliding episode: %v %v", getRes, err)
+	}
+	if ids := stringMap(getRes.GetItem().ProviderIds); ids["tmdb"] != "" || ids["tvdb"] != "" || getRes.GetItem().Title != "Colliding Part" {
+		t.Fatalf("get leaked external IDs or lost title: title=%q ids=%v", getRes.GetItem().Title, ids)
+	}
+
+	// Finding #9: Legacy request with active mixed group:9 AND linked series:1 must still redirect to tmdb:55.
+	redir, err := srv.GetMetadata(ctx, &pluginv1.GetMetadataRequest{
+		ItemType:    "series",
+		ProviderIds: idsStruct(map[string]string{"shoko_group": "9", "shoko_series": "1"}),
+	})
+	if err != nil || redir.GetItem().GetProviderId() != "tmdb:55" {
+		t.Fatalf("mixed group + series did not redirect to tmdb:55: got %+v err=%v", redir.GetItem(), err)
+	}
+}

@@ -155,3 +155,82 @@ func TestTMDBSpansCollisionsAndFallbacks(t *testing.T) {
 		t.Fatal("import order changed placement")
 	}
 }
+
+func TestTMDBSpecialDoesNotHijackDominantSeason(t *testing.T) {
+	s := tmdbFixture()
+	// Series 1: 1 Special mapped to S00E05, 1 Normal mapped to S01E01, 2 unmapped Normal -> must continue S01E02, S01E03.
+	// Series 2: newly airing TV with 1 Special mapped to S00E06, 2 unmapped Normal -> must get fallback Season 02, NOT Season 00.
+	// Series 3: TV mini-series whose Normal ep mapped to S00E01 + 1 unmapped Normal -> unmapped stays in Season 00.
+	// Series 4: 1:N episode whose secondary target collides with S01E01 -> skip ghost extra symlink, emit diagnostic.
+	for _, id := range []int{1, 2, 3, 4} {
+		series := member(id, "TV")
+		series.IDs.TMDB.Show = []int{77}
+		series.AniDB.AirDate = fmt.Sprintf("202%d-01-01", id)
+		s.Series[id] = series
+	}
+	// Series 1
+	addBinding(&s, 10, 1, 10, "Special", 1)
+	s.Episodes[10].AniDB.ID = 10
+	addBinding(&s, 11, 1, 11, "Normal", 1)
+	s.Episodes[11].AniDB.ID = 11
+	addBinding(&s, 12, 1, 12, "Normal", 2)
+	s.Episodes[12].AniDB.ID = 12
+	addBinding(&s, 13, 1, 13, "Normal", 3)
+	s.Episodes[13].AniDB.ID = 13
+	// Series 2
+	addBinding(&s, 20, 2, 20, "Special", 1)
+	s.Episodes[20].AniDB.ID = 20
+	addBinding(&s, 21, 2, 21, "Normal", 1)
+	s.Episodes[21].AniDB.ID = 21
+	addBinding(&s, 22, 2, 22, "Normal", 2)
+	s.Episodes[22].AniDB.ID = 22
+	// Series 3
+	addBinding(&s, 30, 3, 30, "Normal", 1)
+	s.Episodes[30].AniDB.ID = 30
+	addBinding(&s, 31, 3, 31, "Normal", 2)
+	s.Episodes[31].AniDB.ID = 31
+	// Series 4 (primary -> S01E10, secondary -> colliding S01E01)
+	addBinding(&s, 40, 4, 40, "Normal", 1)
+	s.Episodes[40].AniDB.ID = 40
+
+	s.TMDBEpisodes[77] = []shoko.TMDBEpisode{
+		// Duplicate ID 500: regular season entry followed by Season 0 entry must resolve to Season 0.
+		{ID: 500, SeasonNumber: 1, EpisodeNumber: 99},
+		{ID: 500, SeasonNumber: 0, EpisodeNumber: 5},
+		{ID: 501, SeasonNumber: 1, EpisodeNumber: 1},
+		{ID: 502, SeasonNumber: 0, EpisodeNumber: 6},
+		{ID: 503, SeasonNumber: 0, EpisodeNumber: 1},
+		{ID: 504, SeasonNumber: 1, EpisodeNumber: 10},
+	}
+	s.TMDBEpisodeXRefs[77] = []shoko.TMDBEpisodeXRef{
+		{AnidbEpisodeID: 10, TmdbEpisodeID: 500},
+		{AnidbEpisodeID: 11, TmdbEpisodeID: 501},
+		{AnidbEpisodeID: 20, TmdbEpisodeID: 502},
+		{AnidbEpisodeID: 30, TmdbEpisodeID: 503},
+		{AnidbEpisodeID: 40, TmdbEpisodeID: 504, Index: 1},
+		{AnidbEpisodeID: 40, TmdbEpisodeID: 501, Index: 2},
+	}
+	p := buildTMDB(t, s, nil)
+	byEp := map[int][]Position{}
+	for _, e := range p.Entries {
+		byEp[e.ShokoEpisodeID] = append(byEp[e.ShokoEpisodeID], Position{e.SeasonNumber, e.EpisodeNumber})
+	}
+	if !slices.Equal(byEp[10], []Position{{0, 5}}) {
+		t.Fatalf("duplicate TMDB ID 500 did not resolve to S00E05: %v", byEp[10])
+	}
+	if !slices.Equal(byEp[12], []Position{{1, 11}}) || !slices.Equal(byEp[13], []Position{{1, 12}}) {
+		t.Fatalf("unmapped regular eps of series 1 dumped out of Season 1: %v %v", byEp[12], byEp[13])
+	}
+	if !slices.Equal(byEp[21], []Position{{2, 1}}) || !slices.Equal(byEp[22], []Position{{2, 2}}) {
+		t.Fatalf("unmapped regular eps of series 2 did not get fallback Season 2: %v %v", byEp[21], byEp[22])
+	}
+	if len(byEp[31]) != 1 || byEp[31][0].Season != 0 {
+		t.Fatalf("unmapped regular ep of special-mapped series 3 did not stay in Specials: %v", byEp[31])
+	}
+	if !slices.Equal(byEp[40], []Position{{1, 10}}) {
+		t.Fatalf("colliding secondary 1:N target emitted ghost symlink: %v", byEp[40])
+	}
+	if len(p.Diagnostics) != 1 || p.Diagnostics[0].Code != "tmdb_episode_collision" {
+		t.Fatalf("expected 1 collision diagnostic, got %v", p.Diagnostics)
+	}
+}

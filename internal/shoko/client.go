@@ -1107,6 +1107,7 @@ func (c *Client) TMDBShow(ctx context.Context, id int, ordering string) (TMDBSho
 func tmdbList[T any](ctx context.Context, c *Client, id int, suffix string, q url.Values, size int) ([]T, error) {
 	q.Set("pageSize", strconv.Itoa(size))
 	var result []T
+	expectedTotal := 0
 	for page := 1; ; page++ {
 		q.Set("page", strconv.Itoa(page))
 		raw, err := c.tmdbRead(ctx, id, suffix, q)
@@ -1114,6 +1115,9 @@ func tmdbList[T any](ctx context.Context, c *Client, id int, suffix string, q ur
 			return nil, err
 		}
 		if len(raw) == 0 {
+			if page > 1 && expectedTotal > 0 && len(result) < expectedTotal {
+				return nil, fmt.Errorf("shoko: TMDB show %d %s truncated at %d of %d", id, suffix, len(result), expectedTotal)
+			}
 			return result, nil
 		}
 		items, total, err := decodePage[T](raw)
@@ -1124,12 +1128,24 @@ func tmdbList[T any](ctx context.Context, c *Client, id int, suffix string, q ur
 				Total int
 			}
 			if json.Unmarshal(raw, &empty) == nil && empty.Total == 0 && (string(empty.List) == "null" || string(raw) == "{}") {
+				if page > 1 && expectedTotal > 0 && len(result) < expectedTotal {
+					return nil, fmt.Errorf("shoko: TMDB show %d %s truncated at %d of %d", id, suffix, len(result), expectedTotal)
+				}
 				return result, nil
 			}
 			return nil, fmt.Errorf("shoko: TMDB show %d %s page %d: %w", id, suffix, page, err)
 		}
+		if total > 0 && expectedTotal == 0 {
+			expectedTotal = total
+		}
 		result = append(result, items...)
-		if len(items) == 0 || (total > 0 && len(result) >= total) || (total == 0 && len(items) < size) {
+		if len(items) == 0 {
+			if expectedTotal > 0 && len(result) < expectedTotal {
+				return nil, fmt.Errorf("shoko: TMDB show %d %s truncated at %d of %d", id, suffix, len(result), expectedTotal)
+			}
+			return result, nil
+		}
+		if (expectedTotal > 0 && len(result) >= expectedTotal) || (expectedTotal == 0 && len(items) < size) {
 			return result, nil
 		}
 	}
@@ -1142,6 +1158,7 @@ func (c *Client) TMDBShowSeasons(ctx context.Context, id int, ordering string) (
 func (c *Client) TMDBShowEpisodes(ctx context.Context, id int, ordering string) ([]TMDBEpisode, error) {
 	q := tmdbQuery(ordering, "Titles,Overviews,Images")
 	q.Set("includeHidden", "false")
+	q.Set("includeSpecialsInSeasons", "false")
 	return tmdbList[TMDBEpisode](ctx, c, id, "/Episode", q, 1000)
 }
 

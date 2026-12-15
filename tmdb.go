@@ -57,27 +57,30 @@ func (s *runtimeServer) resolveTMDB(ctx context.Context, client *shoko.Client, c
 	id := token.TMDBShowID
 	var members []shoko.Series
 	if view != nil && id == 0 {
-		if _, active := view.Plan.Layouts[topology.Scope(token)]; active {
-			return nil, nil
-		}
 		if token.SeriesID > 0 {
 			if m, ok := view.Snapshot.Series[token.SeriesID]; ok {
 				members = []shoko.Series{m}
 				id = linkedShow(members)
 			}
-		} else {
-			for _, sid := range view.Snapshot.GroupSeries[token.GroupID] {
-				members = append(members, view.Snapshot.Series[sid])
+		}
+		if id == 0 {
+			if _, active := view.Plan.Layouts[topology.Scope(token)]; active {
+				return nil, nil
 			}
-			// A removed group may still be named by its member series.
-			if len(members) == 0 {
-				for _, m := range view.Snapshot.Series {
-					if m.IDs.ParentGroup == token.GroupID {
-						members = append(members, m)
+			if token.SeriesID == 0 {
+				for _, sid := range view.Snapshot.GroupSeries[token.GroupID] {
+					members = append(members, view.Snapshot.Series[sid])
+				}
+				// A removed group may still be named by its member series.
+				if len(members) == 0 {
+					for _, m := range view.Snapshot.Series {
+						if m.IDs.ParentGroup == token.GroupID {
+							members = append(members, m)
+						}
 					}
 				}
+				id = linkedShow(members)
 			}
-			id = linkedShow(members)
 		}
 	}
 	if id == 0 && len(members) == 0 {
@@ -161,8 +164,9 @@ func (s *metadataServer) tmdbMetadata(ctx context.Context, client *shoko.Client,
 	if _, lang := topology.LocalizedTitle(show.Title, show.Titles, cfg.TitleLanguage); lang != "" {
 		item.TitleLanguage = lang
 	}
-	original, _ := topology.LocalizedTitle(show.Title, show.Titles, show.OriginalLanguage)
-	item.OriginalTitle = cmp.Or(original, item.OriginalTitle)
+	if original, lang := topology.LocalizedTitle("", show.Titles, show.OriginalLanguage); lang != "" {
+		item.OriginalTitle = original
+	}
 	item.OriginalLanguage = cmp.Or(show.OriginalLanguage, item.OriginalLanguage)
 	item.FirstAirDate = cmp.Or(startDate(show.FirstAiredAt), item.FirstAirDate)
 	item.LastAirDate = cmp.Or(endDate(show.LastAiredAt), item.LastAirDate)
@@ -274,8 +278,11 @@ func (v *tmdbView) episode(pos topology.Position, cfg config.Connection) *plugin
 	if target == nil {
 		return r
 	}
-	if title, lang := topology.LocalizedTitle(target.Title, target.Titles, cfg.TitleLanguage); title != "" {
-		r.Title, r.TitleLanguage = title, lang
+	if title, lang := topology.LocalizedTitle(target.Title, target.Titles, cfg.TitleLanguage); usableTitle(title) || (!usableTitle(r.Title) && title != "") {
+		r.Title = title
+		if lang != "" {
+			r.TitleLanguage = lang
+		}
 	}
 	if text, lang := localizedOverview(target.Overview, target.Overviews, cfg.OverviewLanguage); text != "" {
 		r.Overview, r.OverviewLanguage = text, lang
@@ -291,11 +298,11 @@ func (v *tmdbView) episode(pos topology.Position, cfg config.Connection) *plugin
 
 // A single Shoko episode may have multiple links. Select the coordinate
 // from the rendered filename only among that episode's published positions.
-func (s *runtimeServer) publishedEpisode(token identity.Token, path string, cfg config.Connection) *pluginv1.MetadataItem {
+func (s *metadataServer) publishedEpisode(ctx context.Context, client *shoko.Client, token identity.Token, path string, cfg config.Connection) *pluginv1.MetadataItem {
 	if cfg.StructureMode != "tmdb" || token.EpisodeID == 0 {
 		return nil
 	}
-	engine, err := s.engineState()
+	engine, err := s.runtime.engineState()
 	if err != nil {
 		return nil
 	}
@@ -318,9 +325,13 @@ func (s *runtimeServer) publishedEpisode(token identity.Token, path string, cfg 
 			break
 		}
 	}
-	if layout.TMDB.Episodes[pos].Episode == nil {
-		return nil
-	}
 	v := tmdbView{id, layout, view.Snapshot.Episodes}
-	return episodeItem(v.episode(pos, cfg), ep.Name)
+	r := v.episode(pos, cfg)
+	if layout.TMDB.Episodes[pos].Episode == nil {
+		fillEpisodeTranslations(ctx, client, ep, r, cfg)
+		if token.FileID > 0 {
+			r.Title = combinedTitle(view.Plan.EpisodeSpans[token.FileID], view.Snapshot.Episodes, ep.IDs.ID, r.Title, cfg.TitleLanguage)
+		}
+	}
+	return episodeItem(r, ep.Name)
 }

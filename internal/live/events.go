@@ -186,13 +186,16 @@ func Translate(target string, arguments []json.RawMessage) (Batch, bool) {
 		}
 
 	case target == "metadata:links.changed":
-		// A changed provider link changes the IDs and titles Silo shows, but
-		// not the VFS, which follows AniDB.
+		// A changed provider link can move shows, seasons, and episodes in
+		// TMDB structure mode and updates movie/series TMDB metadata in the
+		// committed snapshot.
 		var event linksChangedEvent
 		if json.Unmarshal(argument, &event) != nil {
 			return Batch{}, false
 		}
-		batch.Refresh.Series = positive(event.ShokoSeriesIDs)
+		series := positive(event.ShokoSeriesIDs)
+		batch.VFS.Series = series
+		batch.Refresh.Series = append([]int(nil), series...)
 
 	case target == "group:series.moved":
 		var event seriesMovedEvent

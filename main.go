@@ -589,7 +589,7 @@ func (s *metadataServer) Search(ctx context.Context, req *pluginv1.SearchMetadat
 		itemType = "movie"
 	}
 	if itemType == "episode" && token.EpisodeID > 0 {
-		if item := s.runtime.publishedEpisode(token, cmp.Or(providerIDs["_filepath"], req.GetQuery()), cfg); item != nil {
+		if item := s.publishedEpisode(ctx, client, token, cmp.Or(providerIDs["_filepath"], req.GetQuery()), cfg); item != nil {
 			return searchResponse(item), nil
 		}
 		episode, err := client.Episode(ctx, token.EpisodeID)
@@ -668,7 +668,8 @@ func (s *metadataServer) GetMetadata(ctx context.Context, req *pluginv1.GetMetad
 		if episodeID == 0 {
 			return &pluginv1.GetMetadataResponse{}, nil
 		}
-		if item := s.runtime.publishedEpisode(token, cmp.Or(req.GetFilePath(), providerIDs["_filepath"]), cfg); item != nil {
+		token.EpisodeID = episodeID
+		if item := s.publishedEpisode(ctx, client, token, cmp.Or(req.GetFilePath(), providerIDs["_filepath"]), cfg); item != nil {
 			return &pluginv1.GetMetadataResponse{Item: item}, nil
 		}
 		episode, err := client.Episode(ctx, episodeID)
