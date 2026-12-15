@@ -605,6 +605,13 @@ func (s *metadataServer) Search(ctx context.Context, req *pluginv1.SearchMetadat
 			return nil, err
 		}
 		if v != nil {
+			if itemType == "season" {
+				item := v.seasonMetadata(cfg, req.GetQuery(), providerIDs)
+				if item == nil {
+					return &pluginv1.SearchMetadataResponse{}, nil
+				}
+				return searchResponse(item), nil
+			}
 			item, err := s.tmdbMetadata(ctx, client, cfg, v, "", false)
 			if err != nil {
 				return nil, err
@@ -684,6 +691,9 @@ func (s *metadataServer) GetMetadata(ctx context.Context, req *pluginv1.GetMetad
 			return nil, err
 		}
 		if v != nil {
+			if req.GetItemType() == "season" {
+				return &pluginv1.GetMetadataResponse{Item: v.seasonMetadata(cfg, req.GetProviderId(), providerIDs)}, nil
+			}
 			item, err := s.tmdbMetadata(ctx, client, cfg, v, req.GetLanguage(), true)
 			if err != nil {
 				return nil, err

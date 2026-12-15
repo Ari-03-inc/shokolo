@@ -45,6 +45,11 @@ func (s *Store) Revision() (string, error) {
 	return revision, err
 }
 
+// SnapshotRecord reads one committed JSON entity without loading the entire library.
+func (s *Store) SnapshotRecord(key Record, dest any) (bool, error) {
+	return decodeValue(s.db.QueryRow("SELECT data FROM snapshot WHERE kind=? AND id=?", key.Kind, key.ID), dest)
+}
+
 // ReadSnapshot uses one SELECT so the version and all records are consistent
 // even when a writer publishes another snapshot concurrently.
 func (s *Store) ReadSnapshot(visit func(Record, []byte) error) (string, error) {

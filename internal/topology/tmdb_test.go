@@ -133,7 +133,7 @@ func TestTMDBSpansCollisionsAndFallbacks(t *testing.T) {
 				t.Fatal(e)
 			}
 		case "file:8/episode:8":
-			if pos != (Position{1, 4}) {
+			if pos != (Position{1, 25}) {
 				t.Fatal(e)
 			}
 		case "file:14/episode:14":
@@ -156,9 +156,49 @@ func TestTMDBSpansCollisionsAndFallbacks(t *testing.T) {
 	}
 }
 
+func TestTMDBUnmappedAfterPartialLinks(t *testing.T) {
+	for _, tc := range []struct {
+		kind string
+		want Position
+	}{
+		{"TV", Position{1, 3}},
+		{"OVA", Position{0, 1}},
+		{"TVSpecial", Position{0, 1}},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			s := tmdbFixture()
+			series := member(1, tc.kind)
+			series.IDs.TMDB.Show = []int{10}
+			s.Series[1] = series
+			s.TMDBEpisodes[10] = []shoko.TMDBEpisode{
+				{ID: 101, SeasonNumber: 1, EpisodeNumber: 1},
+				{ID: 102, SeasonNumber: 1, EpisodeNumber: 2},
+				{ID: 103, SeasonNumber: 1, EpisodeNumber: 9, IsHidden: true},
+				{ID: 104, SeasonNumber: 2, EpisodeNumber: 1},
+				{ID: 105, SeasonNumber: 2, EpisodeNumber: 2},
+			}
+			addBinding(&s, 1, 1, 1, "Normal", 1)
+			addBinding(&s, 3, 1, 3, "Normal", 3)
+			s.Episodes[1].AniDB.ID = 11
+			s.TMDBEpisodeXRefs[10] = []shoko.TMDBEpisodeXRef{{AnidbEpisodeID: 11, TmdbEpisodeID: 101}}
+			before := buildTMDB(t, s, nil)
+			addBinding(&s, 2, 1, 2, "Normal", 2)
+			s.Episodes[2].AniDB.ID = 12
+			s.TMDBEpisodeXRefs[10] = append(s.TMDBEpisodeXRefs[10], shoko.TMDBEpisodeXRef{AnidbEpisodeID: 12, TmdbEpisodeID: 102})
+			after := buildTMDB(t, s, before.Slots)
+			for _, plan := range []Plan{before, after} {
+				positions := plan.Layouts["tmdb:10"].Positions
+				if positions[EpisodeKey{1, 1}] != (Position{1, 1}) || positions[EpisodeKey{1, 3}] != tc.want {
+					t.Fatalf("unexpected placement: %v", positions)
+				}
+			}
+		})
+	}
+}
+
 func TestTMDBSpecialDoesNotHijackDominantSeason(t *testing.T) {
 	s := tmdbFixture()
-	// Series 1: 1 Special mapped to S00E05, 1 Normal mapped to S01E01, 2 unmapped Normal -> must continue S01E02, S01E03.
+	// Series 1: unmapped Normal episodes follow the catalog's last episode, S01E10.
 	// Series 2: newly airing TV with 1 Special mapped to S00E06, 2 unmapped Normal -> must get fallback Season 02, NOT Season 00.
 	// Series 3: TV mini-series whose Normal ep mapped to S00E01 + 1 unmapped Normal -> unmapped stays in Season 00.
 	// Series 4: 1:N episode whose secondary target collides with S01E01 -> skip ghost extra symlink, emit diagnostic.

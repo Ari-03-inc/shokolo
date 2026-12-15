@@ -5,7 +5,7 @@
 > [!IMPORTANT]
 > This is an unofficial, community project. It is not affiliated with, endorsed by or supported by the Shoko or Silo projects. Please do not contact the Shoko or Silo maintainers about it. For bugs, questions or feature requests, [open an issue](https://github.com/Ari-03-inc/shokolo/issues) here, and pull requests are welcome.
 
-Builds a virtual media library from Shoko's groups and series, with metadata and artwork for Silo. Media files are linked into a separate output directory.
+Shokolo builds a virtual media library for Silo from Shoko’s TMDB links, groups and series. It links media files into a separate output directory and supplies metadata and artwork.
 
 Shokolo supports Linux amd64, Linux arm64 and macOS arm64, and Shoko Server 5.x and 6.x, stable or daily. The plugin detects which one it is talking to, so upgrading Shoko, whether from 5.3.3 to 6.0 or from a daily build to stable, needs no configuration change.
 
@@ -96,7 +96,7 @@ When Shoko moves a series into another group, as it does when it merges groups a
 
 Full crawls and hourly checks compare metadata and artwork with the last committed snapshot. When an existing item changes without moving, Shokolo queues a refresh in SQLite. Pending requests survive restarts. Temporary failures retry with exponential backoff starting at 15 seconds, up to six attempts in total.
 
-Shokolo finds movies and shows in Silo by their `[Shoko Movie=<id>]`, `[Shoko Group=<id>]` or `[Shoko Series=<id>]` filename markers. If Autoscan added an item that Silo hasn't listed among the library roots yet, Shokolo searches the catalog by title and verifies the VFS folder. Items awaiting their first scan get metadata during that scan. Refreshing a show also refreshes its seasons, episodes and artwork.
+Shokolo finds movies and shows in Silo by their `[Shoko Movie=<id>]`, `[Shoko TMDB=<id>]`, `[Shoko Group=<id>]` or `[Shoko Series=<id>]` filename markers. If Autoscan added an item that Silo hasn't listed among the library roots yet, Shokolo searches the catalog by title and verifies the VFS folder. Items awaiting their first scan get metadata during that scan. Refreshing a show also refreshes its seasons, episodes and artwork.
 
 Shoko reports one update as several events spread over minutes, such as the AniDB metadata first and then each image as it finishes downloading. So a show is refreshed once it has had no new change for a minute, or 10 minutes after its first change if changes keep coming, and at most once every 5 minutes; a change in that time waits for the next refresh rather than being dropped. Refreshes of different shows are 2 seconds apart, so Shoko's nightly AniDB update, which reports only the shows whose data actually changed, does not flood Silo's job queue.
 
@@ -121,7 +121,9 @@ Set `structure_mode` before the first reconcile. Every mode keeps movies under `
 
 In TMDB mode, Shokolo uses the show title, year, seasons and episode numbers from Shoko’s TMDB data. Several AniDB series can share one season. An OVA mapped to Specials goes in `Season 00`, as do unmapped OVAs and extras. The default `tmdb_ordering` of `shoko_preferred` follows the TMDB Episode Group selected in Shoko or aired order if none is selected. Choose `aired` to force standard TMDB numbering.
 
-The first TMDB reconcile after upgrading to 0.2.0 automatically rebuilds old TMDB pins. To rebuild one show later, run **Reconcile Shokolo VFS** with `{"reseed_slots":true,"scope":"tmdb:91768"}`. Use `"tmdb:"` for all TMDB shows. Omitting the scope resets all reservations, including Shoko groups and standalone series. Add `"dry_run":true` to preview the change.
+**Upgrading from v0.1.x** — If you never saved `structure_mode`, Shokolo now uses `tmdb`. To keep the Shoko group layout, explicitly select `shoko_groups` before reconciling. The first TMDB reconcile on v0.2.0 or later automatically rebuilds old TMDB pins.
+
+To rebuild one show later, run **Reconcile Shokolo VFS** with `{"reseed_slots":true,"scope":"tmdb:91768"}`. Use `"tmdb:"` for all TMDB shows. Omitting the scope resets all reservations, including Shoko groups and standalone series. Add `"dry_run":true` to preview the change.
 
 For Shoko groups and standalone series, the default `season_ordering` is `pinned_preferred`. Choose `release_date` to assign new slots by AniDB air date and then series ID, or `chronological` to follow Shoko prequel and sequel relations with the same date fallback. Only chronological mode requests relations. Existing slots stay pinned when ordering changes.
 
@@ -129,7 +131,9 @@ For these layouts, turn on `merge_seasons` (off by default) to number consecutiv
 
 **Series** skips films. OVAs, web series, TV specials and music videos stay in Series. For Shoko group layouts, nested groups become their own shows. On Shoko 6, each regular group in a series’ preferred ordering gets its own season. Shoko 5 and episodes missing from the preferred order use AniDB numbering. If a preferred episode already has that number, the omitted episode takes the first free number in the same season. Specials, credits, trailers and other extras share `Season 00`. A special placed in a regular season also appears only once, in Specials.
 
-Shokolo saves season numbers, Season 0 episode numbers and show folder names in SQLite. Switching between AniDB and a preferred ordering keeps the series’ first season number. Additional seasons and new prequels go at the end. Removing or hiding a series leaves its number reserved for its return. The first folder name uses the group title and the year of its preferred series, main series or earliest member. Editing the title or year later updates metadata while the folder stays in place. A removed show releases its folder name. If it returns after another show has claimed the name, Shokolo adds the returning show’s ID to its folder. Keep the state database when moving the library to preserve these assignments.
+Shokolo saves show folder names and fallback season and special numbers in SQLite. For Shoko layouts, switching between AniDB and a preferred ordering keeps the series’ first season number. Additional seasons and new prequels go at the end. Removing or hiding a series leaves its number reserved for its return. In `tmdb` mode, mapped episodes follow the selected TMDB order. Unmapped regular TV episodes follow the last catalog episode in their most frequently linked season, even if some catalog episodes have no files yet.
+
+In `tmdb` mode the initial show folder uses the TMDB title and first air year, with the main Shoko series filling in missing values. In `shoko_groups` it uses the group title and the year of the preferred series, main series or earliest member. A standalone series uses its own title and year. Later edits update metadata while the folder stays in place. A removed show releases its folder name. If another show has claimed it by the time the show returns, Shokolo adds the returning show’s ID. Keep the state database when moving the library to preserve these assignments.
 
 Use `include_tags` and `exclude_tags` to filter TV series and movies by comma-separated Shoko tag names, including custom tags. Matching ignores case. A series must match at least one inclusion when the list is set. An exclusion always wins. Reconcile reports filtered series in `diagnostics`.
 
@@ -171,7 +175,7 @@ Silo administrators can request JSON under `/api/v2/plugin-content/plugins/{inst
 | `GET /plan/diff` | Current settings and pending slot edits applied to the committed snapshot, compared with owned media links |
 | `GET /diagnostics` | Undated shows, ambiguous types, orphaned extras, missing episode IDs or preferred positions, split files, variations and inaccessible links |
 | `GET /slots?scope=group:5` | Reservations for one scope. Omit the filter to see all slots. |
-| `POST /slots/reseed` | Reconcile with fresh reservations. Accepts an optional JSON body such as `{"scope":"tmdb:"}`. Without a scope all pins are rebuilt. |
+| `POST /slots/reseed` | Reconcile with fresh reservations. Accepts an optional JSON body such as `{"scope":"tmdb:"}`. Without a scope all pins are rebuilt. A completed response includes the number of `failures`. |
 | `PUT /slots` | Change a season or special number, or release a tombstone |
 
 Append `?live=true` to the diff or diagnostics route to fetch fresh Shoko data, including new relations when switching to chronological order. The default diff avoids network and media directory scans. Diagnostics also checks files on disk.
@@ -188,9 +192,11 @@ To release a tombstone, replace `"number":5` with `"delete":true`. Invalid and c
 
 Movies use their own Shoko title, synopsis, credits and artwork. The AniDB main title supplies the original title and language. When available, Shoko's TMDB movie data supplies the release date, runtime, rating and strictest US content rating. AniDB's restricted flag takes precedence and sets `18+`. Shokolo publishes a TMDB movie ID only when the series links to exactly one movie. A series linked to multiple TMDB movies also omits the IMDb ID.
 
-Shows get their dates, status, genres, studios, cast and AniDB rating from their TV seasons, and title aliases from the main series. The strictest US content rating applies across the group. An AniDB restricted flag sets `18+`. Episodes include an air date, runtime, still and TMDB rating when available.
+In `tmdb` mode, linked shows use Shoko’s TMDB title, overview, air dates and rating when available. TMDB genres and studios supplement the member series’ credits. In `shoko_groups`, the group supplies the show title and description, and members supply the dates, genres and credits. Both layouts use member series for status, cast and AniDB scores, and the main series for title aliases. The strictest US content rating across the show and its members applies. A restricted TMDB show or an AniDB-restricted member sets `18+`.
 
-By default, Shokolo uses Shoko’s titles and descriptions. When an episode has a generic title like `Episode 12` or `第12話`, Shokolo tries TMDB and then AniDB. File metadata combines the names of contiguous episodes in a single file. Set `title_language` or `overview_language` to a code such as `ja` or `en` to request available translations. Leave either blank to keep Shoko’s preference.
+Mapped episodes in `tmdb` mode use TMDB titles, descriptions, air dates, runtimes, stills and ratings when available. With `title_language` blank, a custom Shoko episode name takes priority. A placeholder such as `Episode 12` or `第12話` can still be replaced. In `shoko_groups` and for unmapped episodes, Shokolo starts with Shoko’s name and description and tries TMDB and then AniDB for generic names.
+
+Set `title_language` or `overview_language` to a code such as `ja` or `en` to request available translations. File metadata combines usable titles for consecutive episodes in one file. Episode lists keep their individual titles.
 
 Shokolo includes an external ID in metadata only when there is one match for that provider. Group-based shows keep their Shoko group ID. For a staging library alongside an existing Silo library, turn off **Emit external episode IDs** (`emit_external_episode_ids`, on by default). This keeps Shoko identifiers while avoiding duplicate external IDs that can leave Silo displaying `Episode N`.
 
@@ -198,7 +204,9 @@ The AniDB rating appears in Silo once an administrator turns on the AniDB rating
 
 ### Season titles
 
-A series with several preferred seasons uses the ordering groups’ names when available. Otherwise a grouped season has its Shoko series' name, which usually starts with the show's: under Demon Slayer, `Demon Slayer: Entertainment District Arc`. Silo cuts long names off, so the part that tells seasons apart is often hidden. Switch on **Shorten season titles** to drop the show's title from the front, leaving `Entertainment District Arc`. It is off by default.
+In `tmdb` mode, seasons use the names from Shoko’s selected TMDB order, with `Season 01`, `Season 02` or `Specials` as fallbacks.
+
+In `shoko_groups`, a series with several preferred seasons uses the ordering groups’ names when available. Otherwise the season uses its Shoko series name. To make long titles easier to distinguish in Silo, turn on **Shorten season titles**. For example, under `Demon Slayer`, `Demon Slayer: Entertainment District Arc` becomes `Entertainment District Arc`. Shortening is off by default.
 
 - A season keeps its full name when only a year, a number or a few characters would be left, such as `Spy x Family (2023)`, `Overlord II` or `Symphogear G`, and when it is named exactly like the show.
 - Case and punctuation do not have to match, so `Armored Trooper Votoms: Pailsen Files` is shortened under `Armored Trooper VOTOMS`.
@@ -210,9 +218,11 @@ Silo keeps the titles it already has until a show's metadata is refreshed, so re
 
 ## Posters
 
-Each season uses its Shoko series' preferred poster. Shoko gives a group only its main series' poster, so on its own a show repeats its first season's poster. With the [Season Posters](https://github.com/crowquillx/shoko-season-posters) Shoko plugin installed, a show uses the show poster chosen there in its own show poster mode, and keeps the group poster otherwise. The plugin reads that list at most every 10 minutes. A changed poster appears once the show's metadata is refreshed in Silo, which the plugin [asks Silo to do](#refreshing-silo) when the Silo refresh settings are set. The specials season uses the specials poster chosen there, from Season Posters 0.1.9, and keeps the group poster otherwise. Shoko's group poster is the main series' poster, so without one the specials season repeats season 1's poster. A group that has sub-groups as well as series of its own is a show of those series here, and Season Posters plans a show poster for it too. Each season also gets its Shoko series' backdrop, from the next metadata refresh on.
+In `tmdb` mode, shows use TMDB artwork from Shoko, with the main series as a fallback. Seasons use TMDB season artwork first, then images from the series contributing episodes to that season. For `Season 00`, the main series supplies any poster or backdrop still missing.
 
-Silo's artwork picker shows no Shoko artwork for a show or a season. Silo asks providers for that list by TMDB, TVDB or IMDb ID only, and Shoko's artwork is found by Shoko ID. The plugin answers a season's artwork request, but Silo does not send one it can use yet.
+In `shoko_groups`, regular seasons use their Shoko series’ preferred poster and backdrop. The show and Specials use group artwork, which usually comes from the main series. The [Season Posters](https://github.com/crowquillx/shoko-season-posters) plugin can override the show poster and, from Season Posters 0.1.9, the Specials poster. Shokolo reads these choices at most once every 10 minutes. Changes appear at the next [Silo metadata refresh](#refreshing-silo).
+
+Silo’s artwork picker can be empty even when the library shows a poster. Shokolo needs its own provider ID or VFS marker to identify a show or season. A request containing only external TMDB, TVDB or IMDb IDs cannot identify the Shokolo item.
 
 ## Artwork source
 
@@ -221,7 +231,7 @@ Silo caches artwork in its own storage, but it only downloads artwork from publi
 Choose an **Artwork source** in the plugin settings.
 
 - **Local VFS artwork** (`image_mode: "local"`) works with private Shoko servers. Shokolo copies posters, fanart, logos, and episode thumbnails into the VFS and reports changes to Autoscan. It reuses unchanged images and verifies file contents before replacing or removing its own copies. A failed download leaves the old image in place. Silo may also use public HTTPS image links provided by Shoko.
-- **Shoko Server URL** (the default) uses the Shoko Server URL. Pick it when that URL is public, or when every client can reach Shoko.
+- **Shoko Server URL** (`image_mode: "direct"`) uses the Shoko Server URL. Pick it when that URL is public, or when every client can reach Shoko.
 - **Public image URL** uses another URL that serves Shoko's `/api/v3/Image/<id>` path, for example a reverse proxy in front of Shoko. Shoko serves images without an API key, so let the proxy pass only that path; the rest of Shoko's API should stay private.
 - **Copy to S3** copies each image into an S3-compatible bucket, such as Garage, MinIO or AWS, the first time Silo asks for it. Silo then gets a link signed for seven days. The endpoint must be public, and the key needs read and write access to the bucket. Nothing in Shoko needs a public address. Silo's own storage settings are not available to plugins, so the bucket and key are set here.
 
@@ -231,9 +241,9 @@ Silo asks the plugin for an image's URL each time it downloads it, so queued dow
 
 ## Intro and credits markers
 
-Silo's online marker lookups address an episode by its show's TMDB, TVDB or IMDb ID and the episode's season and number. A Shokolo VFS episode is numbered by its place in the Shoko group, which often is not the TMDB or TVDB numbering. JoJo's Stardust Crusaders Battle in Egypt is season 3 of its group, but its episodes are S02E25 onwards on TMDB. With the stock TheIntroDB provider, such an episode gets another episode's markers. Silo can also share local detections with TheIntroDB under the same wrong numbers.
+Silo’s online marker providers look up a show by its TMDB, TVDB or IMDb ID and an episode by its season and number. In `tmdb` mode, mapped episodes in aired order match TMDB’s standard numbering. A preferred Episode Group, an unmapped episode or a `shoko_groups` layout can use different numbers. For example, JoJo’s Stardust Crusaders Battle in Egypt can be season 3 in a Shoko group while its first episode is S02E25 on TMDB. The stock TheIntroDB provider can then fetch or share markers for the wrong episode.
 
-The plugin adds its own marker provider, **TheIntroDB (Shokolo)**, which looks markers up in TheIntroDB the right way:
+Shokolo’s **TheIntroDB (Shokolo)** provider uses the source episode’s identity to find its external numbering.
 
 - A Shokolo VFS episode is first looked up where [animap](https://github.com/cplieger/animap) places its AniDB episode on TheTVDB. The plugin finds the episode's file in the VFS by its size and its season and number there, takes its AniDB anime, the one in the link name's `[AniDB Anime=<id>]`, and its AniDB episode type and number from Shoko, and asks TheIntroDB for the TheTVDB series, season and episode animap gives. Koyomimonogatari episode 3 is looked up as Monogatari's S00E23, whatever season it is in the Shoko group. An AniDB episode that animap says is a TMDB movie, such as a film in a group, is looked up as that movie.
 - When animap says the episode is on no TheTVDB episode, the episode gets no markers. When animap cannot say, because it does not know the anime, the episode spans several TheTVDB episodes, another AniDB episode shares its TheTVDB episode, or its placement rests only on Anime-Lists' default, the plugin goes on to Shoko's TMDB link.
@@ -246,7 +256,7 @@ The plugin adds its own marker provider, **TheIntroDB (Shokolo)**, which looks m
 
 To use it:
 
-1. In Silo's admin settings, open **Providers → Marker providers**. For the stock **TheIntroDB** provider, turn off **Get markers from this provider** and **Allow sharing with this provider**. Silo cannot keep a provider away from one library, so it would otherwise keep looking Shoko episodes up by the group's numbering.
+1. In Silo’s admin settings, open **Providers → Marker providers**. For the stock **TheIntroDB** provider, turn off **Get markers from this provider** and **Allow sharing with this provider**. These settings apply to every library.
 2. Turn on **Get markers from this provider** for **TheIntroDB (Shokolo)**, and leave sharing off. The provider does not share.
 3. In the **Playback** settings, set the marker mode to online, or to online with local detection as a fallback. Local detection is chosen per library.
 

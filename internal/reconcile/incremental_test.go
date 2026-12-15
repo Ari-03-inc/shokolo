@@ -27,6 +27,8 @@ type fakeShoko struct {
 	files map[int]fakeFile
 	// seriesGroup maps a series ID to its group.
 	seriesGroup map[int]int
+	seriesShows map[int][]int
+	shows       map[int]shoko.TMDBShow
 	// episodes maps an episode ID to its series and number.
 	episodes  map[int][2]int
 	requests  map[string]int
@@ -95,6 +97,13 @@ func (f *fakeShoko) handler(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprint(w, `{"Server":{"Version":"6.0"}}`)
 		} else {
 			fmt.Fprint(w, `{"Server":{"Version":"5.2"}}`)
+		}
+	case len(parts) == 3 && parts[0] == "TMDB" && parts[1] == "Show":
+		showID, _ := strconv.Atoi(parts[2])
+		if show, ok := f.shows[showID]; ok {
+			write(show)
+		} else {
+			http.NotFound(w, r)
 		}
 	case parts[0] == "Series" && strings.HasSuffix(path, "/Ordering/preferred"):
 		write(f.orderings[id])
@@ -195,7 +204,7 @@ func (f *fakeShoko) seriesJSON(id, group int) any {
 		kind = "Movie"
 	}
 	return map[string]any{
-		"ids":   map[string]any{"id": id, "parentGroup": group},
+		"ids":   map[string]any{"id": id, "parentGroup": group, "tmdb": shoko.TMDBIDs{Show: f.seriesShows[id]}},
 		"name":  fmt.Sprintf("Series %d", id),
 		"aniDB": map[string]any{"type": kind, "airDate": "2020-01-01"},
 	}
@@ -220,6 +229,47 @@ func (f *fakeShoko) count(path string) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.requests[path]
+}
+
+func TestTMDBShowSurvivesMissingRouteUntilUnlinked(t *testing.T) {
+	fake := &fakeShoko{
+		files:       map[int]fakeFile{9: {path: "a.mkv", series: 7, episode: 42}},
+		seriesGroup: map[int]int{7: 0},
+		episodes:    map[int][2]int{42: {7, 1}},
+		seriesShows: map[int][]int{7: {55}},
+		shows: map[int]shoko.TMDBShow{55: {
+			ID: 55, Title: "Canonical",
+			Images: shoko.Images{Posters: []shoko.Image{{ID: 7, Type: "Poster", Source: "TMDB", Available: true}}},
+		}},
+	}
+	engine, _ := newSweepEngine(t, fake)
+	engine.structureMode = "tmdb"
+	ctx := t.Context()
+	if _, err := engine.Step(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	fake.update(func() { delete(fake.shows, 55) })
+	changes := Changes{Series: []int{7}}
+	check := func(out Outcome, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		layout := out.Plan.Layouts["tmdb:55"].TMDB
+		if layout == nil || layout.Title != "Canonical" || len(layout.Show.Images.Posters) != 1 || layout.Show.Images.Posters[0].ID != 7 {
+			t.Fatalf("lost committed show on 404: %+v", layout)
+		}
+	}
+	check(engine.Apply(ctx, changes))
+	check(engine.Step(ctx, 0))
+	fake.update(func() { delete(fake.seriesShows, 7) })
+	if _, err := engine.Apply(ctx, changes); err != nil {
+		t.Fatal(err)
+	}
+	view, err := engine.View()
+	if err != nil || len(view.Snapshot.TMDBShows) != 0 || fake.count("/TMDB/Show/55") != 3 {
+		t.Fatalf("show should be retired after unlink: %v, %v", view, err)
+	}
 }
 
 func vfsLinks(t *testing.T, root string) []string {

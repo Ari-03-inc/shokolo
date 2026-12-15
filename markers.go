@@ -39,9 +39,9 @@ const (
 
 var imdbIDPattern = regexp.MustCompile(`^tt[0-9]{7,8}$`)
 
-// markerServer looks markers up in TheIntroDB. Silo numbers a Shokolo VFS
-// episode by its place in the Shoko group, which is not TMDB's or TVDB's
-// numbering. So a Shokolo VFS episode is looked up first where animap places
+// markerServer looks markers up in TheIntroDB. Shoko groups and preferred
+// TMDB orders can differ from the provider's episode numbering.
+// A Shokolo VFS episode is looked up first where animap places
 // its AniDB episode on TheTVDB, then, when animap cannot say, by the TMDB
 // episode Shoko links it to, in that TMDB episode's own show, season and
 // number. Other episodes are looked up as Silo numbers them, but only when

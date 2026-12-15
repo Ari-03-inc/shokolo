@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/Ari-03-inc/shokolo/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/state"
 	"github.com/Ari-03-inc/shokolo/internal/topology"
 )
 
@@ -87,6 +88,19 @@ func (e *Engine) refreshTMDB(ctx context.Context, c *crawlState, ids []int) erro
 	})
 	for id, item := range bundles {
 		b := item.value
+		// A missing optional show route doesn't unlink the series. Only full
+		// crawls need to read the previous show from the committed snapshot.
+		if b.Show.ID == 0 {
+			previous, ok := c.TMDBShows[id]
+			if !ok && c.revision == "" {
+				if _, err := e.reconciler.Store().SnapshotRecord(state.Record{Kind: "tmdb_show", ID: id}, &previous); err != nil {
+					return err
+				}
+			}
+			if previous.ID == id {
+				b.Show = previous
+			}
+		}
 		c.TMDBShows[id] = b.Show
 		c.TMDBSeasons[id] = b.Seasons
 		c.TMDBEpisodes[id] = b.Episodes
