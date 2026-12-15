@@ -227,11 +227,19 @@ func (plan *planBuilder) buildGroupLayouts(snapshot shoko.Snapshot, policy Polic
 		}
 	}
 	shows := make(map[string][]shoko.Series)
+	scopeGroups := make(map[string]map[int]struct{})
+	addSource := func(scope string, gid int) {
+		if scopeGroups[scope] == nil {
+			scopeGroups[scope] = make(map[int]struct{})
+		}
+		scopeGroups[scope][gid] = struct{}{}
+	}
 	for _, gid := range slices.Sorted(maps.Keys(snapshot.GroupSeries)) {
 		for _, id := range snapshot.GroupSeries[gid] {
 			if series, ok := snapshot.Series[id]; ok && plan.seriesGroups[id] == gid && !plan.filtered[id] && !IsMovie(series) {
 				scope := Scope(policy.owner(series, gid))
 				shows[scope] = append(shows[scope], series)
+				addSource(scope, gid)
 			}
 		}
 	}
@@ -242,11 +250,17 @@ func (plan *planBuilder) buildGroupLayouts(snapshot shoko.Snapshot, policy Polic
 		}
 		scope := Scope(policy.owner(series, 0))
 		shows[scope] = append(shows[scope], series)
+		addSource(scope, 0)
 	}
 	scopes := slices.Sorted(maps.Keys(shows))
 	seeds := make(map[string]string, len(scopes))
 	for _, scope := range scopes {
 		members := shows[scope]
+		if strings.HasPrefix(scope, "tmdb:") && len(scopeGroups[scope]) > 1 {
+			// Members merged from separate Shoko groups arrive in group-ID
+			// (import) order rather than broadcast order; seed by air date.
+			orderMembers(members, "release_date")
+		}
 		layout, diagnostics, err := r.compile(scope, members, episodes, snapshot.SeriesOrderings, local, policy)
 		if err != nil {
 			return err

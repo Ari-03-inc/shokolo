@@ -1,6 +1,6 @@
 {
   "plugin_id": "shokolo.shoko",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "checksum": "__CHECKSUM__",
   "silo_api_version": "v1",
   "supported_platforms": [
@@ -201,7 +201,7 @@
       "key": "connection",
       "title": "Shokolo connection",
       "description": "Shoko connection and VFS path policy. The API key is encrypted by Silo.",
-      "json_schema": "{\"type\":\"object\",\"properties\":{\"base_url\":{\"type\":\"string\",\"format\":\"uri\",\"minLength\":1},\"image_mode\":{\"type\":\"string\",\"default\":\"local\",\"enum\":[\"local\",\"direct\",\"public_url\",\"s3\"]},\"image_base_url\":{\"type\":\"string\"},\"s3_endpoint\":{\"type\":\"string\"},\"s3_region\":{\"type\":\"string\"},\"s3_bucket\":{\"type\":\"string\"},\"s3_prefix\":{\"type\":\"string\"},\"s3_access_key_id\":{\"type\":\"string\"},\"s3_secret_access_key\":{\"type\":\"string\"},\"api_key\":{\"type\":\"string\",\"minLength\":1},\"vfs_root\":{\"type\":\"string\"},\"managed_folder_map\":{\"type\":\"string\",\"minLength\":2},\"live_updates\":{\"type\":\"boolean\"},\"emit_external_episode_ids\":{\"type\":\"boolean\",\"default\":true},\"title_language\":{\"type\":\"string\"},\"overview_language\":{\"type\":\"string\"},\"include_tags\":{\"type\":\"string\"},\"exclude_tags\":{\"type\":\"string\"},\"short_season_titles\":{\"type\":\"boolean\"},\"silo_base_url\":{\"type\":\"string\"},\"silo_api_key\":{\"type\":\"string\"},\"introdb_api_key\":{\"type\":\"string\"},\"animap\":{\"type\":\"boolean\"},\"state_dir\":{\"type\":\"string\"},\"theme_sync\":{\"type\":\"boolean\",\"default\":false},\"theme_write_back\":{\"type\":\"boolean\",\"default\":false},\"sync_sidecars\":{\"type\":\"boolean\",\"default\":true},\"structure_mode\":{\"type\":\"string\",\"default\":\"shoko_groups\",\"enum\":[\"shoko_groups\",\"anidb_anime\",\"tmdb\"]},\"season_ordering\":{\"type\":\"string\",\"default\":\"pinned_preferred\",\"enum\":[\"pinned_preferred\",\"release_date\",\"chronological\"]},\"merge_seasons\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"base_url\",\"api_key\",\"managed_folder_map\"],\"additionalProperties\":false}",
+      "json_schema": "{\"type\":\"object\",\"properties\":{\"base_url\":{\"type\":\"string\",\"format\":\"uri\",\"minLength\":1},\"image_mode\":{\"type\":\"string\",\"default\":\"local\",\"enum\":[\"local\",\"direct\",\"public_url\",\"s3\"]},\"image_base_url\":{\"type\":\"string\"},\"s3_endpoint\":{\"type\":\"string\"},\"s3_region\":{\"type\":\"string\"},\"s3_bucket\":{\"type\":\"string\"},\"s3_prefix\":{\"type\":\"string\"},\"s3_access_key_id\":{\"type\":\"string\"},\"s3_secret_access_key\":{\"type\":\"string\"},\"api_key\":{\"type\":\"string\",\"minLength\":1},\"vfs_root\":{\"type\":\"string\"},\"managed_folder_map\":{\"type\":\"string\",\"minLength\":2},\"live_updates\":{\"type\":\"boolean\"},\"emit_external_episode_ids\":{\"type\":\"boolean\",\"default\":true},\"title_language\":{\"type\":\"string\"},\"overview_language\":{\"type\":\"string\"},\"include_tags\":{\"type\":\"string\"},\"exclude_tags\":{\"type\":\"string\"},\"short_season_titles\":{\"type\":\"boolean\"},\"silo_base_url\":{\"type\":\"string\"},\"silo_api_key\":{\"type\":\"string\"},\"introdb_api_key\":{\"type\":\"string\"},\"animap\":{\"type\":\"boolean\"},\"state_dir\":{\"type\":\"string\"},\"theme_sync\":{\"type\":\"boolean\",\"default\":false},\"theme_write_back\":{\"type\":\"boolean\",\"default\":false},\"sync_sidecars\":{\"type\":\"boolean\",\"default\":true},\"structure_mode\":{\"type\":\"string\",\"default\":\"tmdb\",\"enum\":[\"tmdb\",\"shoko_groups\",\"anidb_anime\"]},\"season_ordering\":{\"type\":\"string\",\"default\":\"pinned_preferred\",\"enum\":[\"pinned_preferred\",\"release_date\",\"chronological\"]},\"merge_seasons\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"base_url\",\"api_key\",\"managed_folder_map\"],\"additionalProperties\":false}",
       "required": true,
       "admin_form": {
         "fields": [
@@ -467,21 +467,24 @@
           {
             "key": "structure_mode",
             "label": "Library structure",
-            "description": "Choose how TV series share a show. Movies stay in Movies/.",
+            "description": "Choose how TV series share a show. Movies always stay in Movies/. TMDB shows (default) combines multi-season anime automatically even if Shoko keeps each season in its own group; Shoko groups follows your Shoko groups (enable Auto-Group Series in Shoko to combine sequels).",
             "control": "ADMIN_FORM_CONTROL_SELECT",
-            "default_value": "shoko_groups",
+            "default_value": "tmdb",
             "options": [
               {
+                "value": "tmdb",
+                "label": "TMDB shows",
+                "description": "Group TV seasons sharing a TMDB show link into Season 01, Season 02, etc. (falls back to Shoko groups/AniDB when unlinked)."
+              },
+              {
                 "value": "shoko_groups",
-                "label": "Shoko groups"
+                "label": "Shoko groups",
+                "description": "Follow Shoko's own groups directly. Enable Auto-Group Series in Shoko (and Recreate All Groups) to combine multi-season shows."
               },
               {
                 "value": "anidb_anime",
-                "label": "AniDB anime"
-              },
-              {
-                "value": "tmdb",
-                "label": "TMDB shows"
+                "label": "AniDB anime",
+                "description": "Keep every AniDB TV/OVA entry as its own separate show."
               }
             ]
           },

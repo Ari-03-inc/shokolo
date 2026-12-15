@@ -80,3 +80,39 @@ func TestReviewQueue(t *testing.T) {
 		}
 	}
 }
+
+func TestTMDBPinnedPreferredOrdersByAirDate(t *testing.T) {
+	// Sequel (2026) sits in a LOWER Shoko group ID (group 1) than Season 1 (2023, group 5).
+	// Under tmdb + pinned_preferred, Season 1 (2023) must still seed as Season 01.
+	s2 := member(20, "TV")
+	s2.Name = "Frieren 2"
+	s2.AniDB.AirDate = "2026-01-16"
+	s2.IDs.TMDB.Show = []int{209867}
+	s1 := member(10, "TV")
+	s1.Name = "Frieren"
+	s1.AniDB.AirDate = "2023-09-29"
+	s1.IDs.TMDB.Show = []int{209867}
+
+	snap := shoko.Snapshot{
+		Series:      map[int]shoko.Series{10: s1, 20: s2},
+		Episodes:    map[int]shoko.Episode{},
+		Groups:      map[int]shoko.Group{1: {Name: "Frieren 2"}, 5: {Name: "Frieren"}},
+		GroupSeries: map[int][]int{1: {20}, 5: {10}},
+	}
+	addBinding(&snap, 1, 20, 201, "Normal", 1)
+	addBinding(&snap, 2, 10, 101, "Normal", 1)
+
+	plan, err := Build(snap, Policy{
+		StructureMode:    "tmdb",
+		SeasonOrdering:   "pinned_preferred",
+		VFSRoot:          "/vfs",
+		ManagedFolderMap: map[int]string{1: "/media"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	layout := plan.Layouts["tmdb:209867"]
+	if layout.SeasonNumber(10) != 1 || layout.SeasonNumber(20) != 2 {
+		t.Fatalf("expected 2023 series=S01 and 2026 series=S02, got S%d and S%d", layout.SeasonNumber(10), layout.SeasonNumber(20))
+	}
+}
