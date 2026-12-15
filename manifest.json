@@ -1,6 +1,6 @@
 {
   "plugin_id": "shokolo.shoko",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "checksum": "__CHECKSUM__",
   "silo_api_version": "v1",
   "supported_platforms": [
@@ -21,7 +21,7 @@
     "display_name": "Shokolo",
     "summary": "Builds a Shoko-backed virtual filesystem for Silo libraries.",
     "description_markdown": "Works with Shoko Server 5.x and 6.x, stable or daily. Reads Shoko Server API v3, reconciles deterministic plugin-owned leaf symlinks, and publishes successful VFS changes for targeted Silo scans. It listens to Shoko's events, so new, moved and deleted files reach the VFS within seconds, and can ask Silo to refresh a show or movie when its metadata or artwork changes in Shoko. It also provides a TheIntroDB marker provider that looks Shoko episodes up where animap places their AniDB episode on TheTVDB, or else by their linked TMDB episode, so online intro and credits markers match the episode instead of its place in the Shoko group. animap's mapping (ODbL 1.0) is downloaded from GitHub once a day. It deliberately does not expose remote streams. It changes Shoko data only for profiles that connect the Shokolo watch provider, which marks a movie or episode watched in Shoko when the profile finishes playing it, and can export the profile's Silo watch history to Shoko. That provider can also import Shoko's watched movies and episodes into Silo, which is off until a profile turns it on.",
-    "setup_markdown": "Configure a Shoko Server URL, API key, a fresh Silo-visible output root, and managed-folder path mappings, then use the connection test: it checks the URL, the API key, and every mapped folder. The plugin and Silo must share the same filesystem namespace. Use a dedicated local state directory. Set up a TV library under `Series/` and a Movies library under `Movies/` in the output root. Enable Shokolo metadata for both libraries. Run the Reconcile Shokolo VFS task to build the library: a crawl that outlasts the task keeps running in the background, and the task output reports its progress. Enable the Shokolo VFS autoscan source and set Silo's default autoscan poll interval to 30 to 60 seconds, which also bounds this source, so Silo scans changed paths soon after Shoko changes; the reconcile task then only needs to run every few hours or daily as a repair. To have Silo refresh shows and movies whose metadata or artwork changes in Shoko, set the Silo server URL and a Silo administrator's API key for refreshes. To mark finished movies and episodes watched in Shoko, each profile connects the Shokolo watch provider with its own Shoko API key (Shoko Web UI: Settings > API Keys) and a Silo API key for the same profile.",
+    "setup_markdown": "Configure your Shoko Server URL, API key, and managed-folder path mappings, then click Check connection. Leave VFS output root blank to default to Silo's persistent home folder (`/config/silo/shokolo-vfs` in Silo's Docker image, similar to Shokofin) — symlinks use under 1 MB and local artwork takes ~50–300 MB. Artwork defaults to Local VFS artwork so posters load reliably on private LANs. Run Reconcile Shokolo VFS (large libraries finish in the background without timing out), then create a Movies library at `<vfs_root>/Movies` and a TV library at `<vfs_root>/Series` with Shokolo enabled as metadata provider on both. Finally, open Silo's Autoscan page to enable Autoscan and add Shokolo VFS changes (Silo requires enabling Autoscan in its host settings) with a 30–60s poll interval.",
     "homepage_url": "https://github.com/Ari-03-inc/shokolo",
     "source_url": "https://github.com/Ari-03-inc/shokolo",
     "support_url": "https://github.com/Ari-03-inc/shokolo/issues",
@@ -201,24 +201,30 @@
       "key": "connection",
       "title": "Shokolo connection",
       "description": "Shoko connection and VFS path policy. The API key is encrypted by Silo.",
-      "json_schema": "{\"type\":\"object\",\"properties\":{\"base_url\":{\"type\":\"string\",\"format\":\"uri\",\"minLength\":1},\"image_mode\":{\"type\":\"string\",\"enum\":[\"direct\",\"public_url\",\"s3\",\"local\"]},\"image_base_url\":{\"type\":\"string\"},\"s3_endpoint\":{\"type\":\"string\"},\"s3_region\":{\"type\":\"string\"},\"s3_bucket\":{\"type\":\"string\"},\"s3_prefix\":{\"type\":\"string\"},\"s3_access_key_id\":{\"type\":\"string\"},\"s3_secret_access_key\":{\"type\":\"string\"},\"api_key\":{\"type\":\"string\",\"minLength\":1},\"vfs_root\":{\"type\":\"string\",\"minLength\":1},\"managed_folder_map\":{\"type\":\"string\",\"minLength\":2},\"live_updates\":{\"type\":\"boolean\"},\"emit_external_episode_ids\":{\"type\":\"boolean\",\"default\":true},\"title_language\":{\"type\":\"string\"},\"overview_language\":{\"type\":\"string\"},\"include_tags\":{\"type\":\"string\"},\"exclude_tags\":{\"type\":\"string\"},\"short_season_titles\":{\"type\":\"boolean\"},\"silo_base_url\":{\"type\":\"string\"},\"silo_api_key\":{\"type\":\"string\"},\"introdb_api_key\":{\"type\":\"string\"},\"animap\":{\"type\":\"boolean\"},\"state_dir\":{\"type\":\"string\"},\"theme_sync\":{\"type\":\"boolean\",\"default\":false},\"theme_write_back\":{\"type\":\"boolean\",\"default\":false},\"sync_sidecars\":{\"type\":\"boolean\",\"default\":true},\"structure_mode\":{\"type\":\"string\",\"default\":\"shoko_groups\",\"enum\":[\"shoko_groups\",\"anidb_anime\",\"tmdb\"]},\"season_ordering\":{\"type\":\"string\",\"default\":\"pinned_preferred\",\"enum\":[\"pinned_preferred\",\"release_date\",\"chronological\"]},\"merge_seasons\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"base_url\",\"api_key\",\"vfs_root\",\"managed_folder_map\"],\"additionalProperties\":false}",
+      "json_schema": "{\"type\":\"object\",\"properties\":{\"base_url\":{\"type\":\"string\",\"format\":\"uri\",\"minLength\":1},\"image_mode\":{\"type\":\"string\",\"default\":\"local\",\"enum\":[\"local\",\"direct\",\"public_url\",\"s3\"]},\"image_base_url\":{\"type\":\"string\"},\"s3_endpoint\":{\"type\":\"string\"},\"s3_region\":{\"type\":\"string\"},\"s3_bucket\":{\"type\":\"string\"},\"s3_prefix\":{\"type\":\"string\"},\"s3_access_key_id\":{\"type\":\"string\"},\"s3_secret_access_key\":{\"type\":\"string\"},\"api_key\":{\"type\":\"string\",\"minLength\":1},\"vfs_root\":{\"type\":\"string\"},\"managed_folder_map\":{\"type\":\"string\",\"minLength\":2},\"live_updates\":{\"type\":\"boolean\"},\"emit_external_episode_ids\":{\"type\":\"boolean\",\"default\":true},\"title_language\":{\"type\":\"string\"},\"overview_language\":{\"type\":\"string\"},\"include_tags\":{\"type\":\"string\"},\"exclude_tags\":{\"type\":\"string\"},\"short_season_titles\":{\"type\":\"boolean\"},\"silo_base_url\":{\"type\":\"string\"},\"silo_api_key\":{\"type\":\"string\"},\"introdb_api_key\":{\"type\":\"string\"},\"animap\":{\"type\":\"boolean\"},\"state_dir\":{\"type\":\"string\"},\"theme_sync\":{\"type\":\"boolean\",\"default\":false},\"theme_write_back\":{\"type\":\"boolean\",\"default\":false},\"sync_sidecars\":{\"type\":\"boolean\",\"default\":true},\"structure_mode\":{\"type\":\"string\",\"default\":\"shoko_groups\",\"enum\":[\"shoko_groups\",\"anidb_anime\",\"tmdb\"]},\"season_ordering\":{\"type\":\"string\",\"default\":\"pinned_preferred\",\"enum\":[\"pinned_preferred\",\"release_date\",\"chronological\"]},\"merge_seasons\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"base_url\",\"api_key\",\"managed_folder_map\"],\"additionalProperties\":false}",
       "required": true,
       "admin_form": {
         "fields": [
           {
             "key": "base_url",
             "label": "Shoko Server URL",
+            "description": "Base URL of your Shoko Server (for example http://192.168.1.10:8111). Any /webui or /swagger path pasted from your browser is trimmed automatically.",
             "control": "ADMIN_FORM_CONTROL_TEXT",
             "required": true,
-            "placeholder": "http://shoko:8111"
+            "placeholder": "http://192.168.1.10:8111"
           },
           {
             "key": "image_mode",
             "label": "Artwork source",
-            "description": "Choose how Silo reads Shoko artwork. Use local VFS artwork for a private Shoko server.",
+            "description": "Choose how Silo reads Shoko artwork. Local VFS artwork is recommended for private LAN and Docker Shoko servers.",
             "control": "ADMIN_FORM_CONTROL_SELECT",
-            "default_value": "direct",
+            "default_value": "local",
             "options": [
+              {
+                "value": "local",
+                "label": "Local VFS artwork",
+                "description": "Copy artwork into the VFS so Silo can read it on private networks without a public URL or S3."
+              },
               {
                 "value": "direct",
                 "label": "Shoko Server URL",
@@ -233,11 +239,6 @@
                 "value": "s3",
                 "label": "Copy to S3",
                 "description": "Copy each image into an S3 bucket with a public endpoint, and give Silo a signed link to the copy."
-              },
-              {
-                "value": "local",
-                "label": "Local VFS artwork",
-                "description": "Copy artwork into the VFS so Silo can read it on private networks."
               }
             ]
           },
@@ -349,16 +350,16 @@
           {
             "key": "vfs_root",
             "label": "VFS output root",
+            "description": "Optional. Separate writable folder where Shokolo creates tiny symlink shortcuts (Movies/ and Series/) and local artwork. Leave blank to default to $HOME/shokolo-vfs (/config/silo/shokolo-vfs in Silo's Docker image), similar to Shokofin.",
             "control": "ADMIN_FORM_CONTROL_TEXT",
-            "required": true,
-            "placeholder": "/srv/silo/shokolo-vfs"
+            "placeholder": "/config/silo/shokolo-vfs"
           },
           {
             "key": "state_dir",
             "label": "Local state directory",
             "description": "Optional absolute path on local persistent storage outside the VFS and media folders. Defaults to a separate directory per VFS root under XDG_STATE_HOME or ~/.local/state/shokolo.",
             "control": "ADMIN_FORM_CONTROL_TEXT",
-            "placeholder": "/var/lib/shokolo"
+            "placeholder": "/config/silo/.local/state/shokolo"
           },
           {
             "key": "managed_folder_map",

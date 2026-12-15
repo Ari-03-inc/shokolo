@@ -759,7 +759,7 @@ func TestUnusableSettingsAreReportedByCallsNotByConfigure(t *testing.T) {
 		{"missing URL", complete(map[string]any{"base_url": nil}), "shokolo: not configured: base_url is required"},
 		{"bad URL", complete(map[string]any{"base_url": "shoko:8111"}), "shokolo: not configured: base_url must be an http or https URL"},
 		{"missing API key", complete(map[string]any{"api_key": ""}), "shokolo: not configured: api_key is required"},
-		{"missing VFS root", complete(map[string]any{"vfs_root": nil}), "shokolo: not configured: vfs_root must be an absolute path"},
+		{"relative VFS root", complete(map[string]any{"vfs_root": "relative/vfs"}), "shokolo: not configured: vfs_root must be an absolute path"},
 		{"malformed folder map", complete(map[string]any{"managed_folder_map": "{"}), "shokolo: not configured: decode managed_folder_map"},
 		{"overlapping roots", complete(map[string]any{"vfs_root": filepath.Join(source, "vfs")}), "overlaps managed-folder 1 root"},
 	}
@@ -840,6 +840,50 @@ func TestUnusableSettingsAreReportedByCallsNotByConfigure(t *testing.T) {
 				t.Errorf("unusable settings touched the VFS root: %v", err)
 			}
 		})
+	}
+}
+
+func TestVerifyConnectionChecksVFSRootWritability(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores 0555 directory permissions")
+	}
+	source, _ := mediaFixture(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	roParent := filepath.Join(t.TempDir(), "ro-parent")
+	if err := os.MkdirAll(roParent, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(roParent, 0o755) })
+	badVFS := filepath.Join(roParent, "shokolo-vfs")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `[{"ID":1,"Name":"Shows"}]`)
+	}))
+	defer server.Close()
+	val, err := structpb.NewStruct(map[string]any{
+		"base_url":           server.URL,
+		"api_key":            compatAPIKey,
+		"vfs_root":           badVFS,
+		"state_dir":          t.TempDir(),
+		"managed_folder_map": fmt.Sprintf(`{"1":%q}`, source),
+		"live_updates":       false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := &runtimeServer{}
+	if _, err := rt.Configure(t.Context(), &pluginv1.ConfigureRequest{Config: []*pluginv1.ConfigEntry{{Key: "connection", Value: val}}}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if rt.reconciler != nil {
+			_ = rt.reconciler.Close()
+		}
+	}()
+	probe := &pluginv1.SearchMetadataRequest{Query: "The Matrix", ItemType: "movie", Year: 1999}
+	_, err = (&metadataServer{runtime: rt}).Search(t.Context(), probe)
+	if err == nil || !strings.Contains(err.Error(), "is not writable by Silo") || !strings.Contains(err.Error(), filepath.Join(home, "shokolo-vfs")) {
+		t.Fatalf("expected unwritable VFS root error with default hint, got %v", err)
 	}
 }
 

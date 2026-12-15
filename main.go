@@ -401,7 +401,7 @@ const connectionVerifyInterval = 5 * time.Minute
 // verifyConnection checks everything the test connection button can: that the
 // URL reaches Shoko, the API key works, and the path map matches the server.
 func (s *runtimeServer) verifyConnection(ctx context.Context) error {
-	cfg, client, _, err := s.state()
+	cfg, client, reconciler, err := s.state()
 	if err != nil {
 		return err
 	}
@@ -410,6 +410,12 @@ func (s *runtimeServer) verifyConnection(ctx context.Context) error {
 	s.mu.RUnlock()
 	if fresh {
 		return nil
+	}
+	if err := reconciler.EnsureRoot(); err != nil {
+		if def := config.DefaultVFSRoot(); def != "" && filepath.Clean(cfg.VFSRoot) != filepath.Clean(def) {
+			return fmt.Errorf("shokolo: VFS output root %q is not writable by Silo (%w); leave VFS output root blank to use %s", cfg.VFSRoot, err, def)
+		}
+		return fmt.Errorf("shokolo: VFS output root %q is not writable by Silo: %w", cfg.VFSRoot, err)
 	}
 	folders, err := client.ManagedFolders(ctx)
 	if err != nil {
