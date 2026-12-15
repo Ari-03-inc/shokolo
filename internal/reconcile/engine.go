@@ -197,12 +197,16 @@ func (e *Engine) StepWith(ctx context.Context, budget time.Duration, forceMassDe
 				return persist()
 			}
 			if state.Phase == phaseReady {
-				// Do not begin a large filesystem commit at the tail end of a
-				// scheduled-task budget. The commit does not stop at the budget,
-				// so the background crawl, which has no deadline, picks it up.
-				if deadline, ok := stepCtx.Deadline(); ok && time.Until(deadline) < 1500*time.Millisecond {
-					outcome = e.progress(state)
-					return nil
+				// Do not begin a large filesystem commit or local artwork sync
+				// inside Silo's ~10s scheduled-task RPC budget. The background
+				// crawl worker uses a longer step budget with no host RPC
+				// deadline and completes the commit cleanly.
+				if deadline, ok := stepCtx.Deadline(); ok {
+					heavy := budget > 0 && budget <= 10*time.Second && (len(state.Files) > 100 || (e.localArtwork && len(state.Series) > 5))
+					if heavy || time.Until(deadline) < 1500*time.Millisecond {
+						outcome = e.progress(state)
+						return persist()
+					}
 				}
 				// The commit runs to the end on the caller's context, not the
 				// step's: it can take minutes on a slow share, and work

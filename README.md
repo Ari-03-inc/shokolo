@@ -11,16 +11,41 @@ Shokolo supports Linux amd64, Linux arm64 and macOS arm64, and Shoko Server 5.x 
 
 ## Install
 
-1. In **Administration → Plugins → Catalog**, add [Shokolo’s release catalog](https://github.com/Ari-03-inc/shokolo/releases/latest/download/repository.json) and install **Shokolo**. The catalog becomes available with the first published release.
-2. In **Installed**, open the plugin's **Configure** button or settings gear, then **Global Configuration**. Enter the Shoko server URL, Shoko API key and a writable **VFS output root** separate from your media folders. The VFS holds what the API key's Shoko user can see, so a user with restricted tags leaves out every show with one of them; the **Reconcile Shokolo VFS** task output names the user under `shoko_user` and warns when it has restricted tags.
-3. Set **Managed-folder path map (JSON)** to map Shoko's numeric managed-folder IDs to media paths visible to both Silo and the plugin. For example:
+1. In **Administration → Plugins → Catalog**, add [Shokolo’s release catalog](https://github.com/Ari-03-inc/shokolo/releases/latest/download/repository.json) and install **Shokolo**.
+2. In **Installed**, open **Shokolo → Configure → Shokolo connection**:
+   - **Shoko Server URL:** Base URL Silo can reach, e.g. `http://192.168.1.10:8111` or `http://shoko:8111` (any `/webui/...` or `/swagger/...` path pasted from a browser is stripped automatically).
+   - **Artwork source:** Defaults to **Local VFS artwork** (`local`), which copies posters, fanart, logos, and episode thumbs into the VFS so private LAN / Docker Shoko servers work without hitting Silo's private-IP artwork guard.
+   - **API key:** From **Shoko Web UI → Settings → API Keys**. The VFS holds what that Shoko user can see; a user with restricted tags omits tagged shows (`Reconcile Shokolo VFS` warns under `shoko_user` if restricted tags are active).
+   - **VFS output root:** **Optional.** Leave blank to default to `$HOME/shokolo-vfs` — which is **`/config/silo/shokolo-vfs`** in Silo's standard Docker container (just like Shokofin stores its VFS under Jellyfin's `/config`). You don't need to create this folder manually; Shokolo creates it as long as its parent is writable by Silo.
+   - **Local state directory:** **Optional.** Leave blank to persist SQLite state under `$XDG_STATE_HOME/shokolo/<root-hash>` or `$HOME/.local/state/shokolo/<root-hash>` (`/config/silo/.local/state/shokolo/...` in Docker).
+   - **Managed-folder path map (JSON):** Map each Shoko numeric managed-folder ID (`GET /api/v3/ManagedFolder` on Shoko 6, `GET /api/v3/ImportFolder` on Shoko 5) to the path **as Silo sees it**:
 
 ```json
-{"1": "/media/anime"}
+{"1": "/media/anime/shows", "2": "/media/anime/movies"}
 ```
 
-4. If Shoko is not on a public address, pick an [artwork source](#artwork-source) so Silo can cache Shoko's artwork. To have Silo refresh shows and movies when their metadata or artwork changes in Shoko, also fill in the [Silo refresh settings](#refreshing-silo). Test the connection, which checks the URL, API key, every mapped folder, the S3 bucket if one is set and the Silo settings if they are set, then select **Save config**. Enable the plugin's **Shokolo VFS changes** Autoscan source, set the **default poll interval** in Silo's Autoscan settings to 30 to 60 seconds, and bind the **Reconcile Shokolo VFS** scheduled task to run every few hours or daily. Silo polls every source at the default interval at most, so a source's own interval can lengthen it but not shorten it.
-5. Run **Reconcile Shokolo VFS** to generate the library. On a large library the task returns before the crawl ends and the crawl keeps running in the background; run the task again to see its status. When it reports `complete`, create a Silo TV library at `<vfs_root>/Series` and a Movies library at `<vfs_root>/Movies`. Enable the **Shokolo** metadata provider for both libraries. It ships disabled by default. Silo scans a new library straight away, so a library created before the crawl finishes starts empty: scan it once from its menu after the crawl. Keep the Autoscan source enabled to scan future changes. From then on the plugin [follows Shoko's changes live](#live-updates).
+3. Click **Check connection** (verifies Shoko, your API key, every mapped folder, writability of `VFS output root`, S3 if enabled, and Silo refresh settings if set), then click **Save config**.
+4. Run **Reconcile Shokolo VFS** under **Server → Scheduled Tasks**. On a real library, the task hands heavy commits / local artwork downloads off to a background worker before Silo's ~10-second task RPC timeout; run it again (or check `GET /status`) to see completion. Schedule it daily as a repair sweep.
+5. Create two typed libraries in **Libraries**:
+   - **Anime Movies** (Movies) → `/config/silo/shokolo-vfs/Movies` (or `<vfs_root>/Movies`)
+   - **Anime Shows** (TV / Series) → `/config/silo/shokolo-vfs/Series` (or `<vfs_root>/Series`)
+   Enable the **Shokolo** metadata provider on both (it ships disabled by default so your non-anime libraries are untouched), and scan both libraries once the first reconcile finishes.
+6. Enable Autoscan: open **Autoscan**, turn Autoscan on, add the **Shokolo VFS changes** source, and set Silo's **default poll interval** to 30–60 seconds. *(Silo requires enabling Autoscan in its own host settings; plugins cannot auto-enable it on your behalf.)*
+
+### What is the VFS and how much disk space does it use?
+
+Just like **Shokofin** on Jellyfin, Shokolo never moves, renames, or duplicates your anime video files (your `/media/anime/...` mounts can stay strictly read-only `:ro`). Instead, it fills `<vfs_root>/Movies` and `<vfs_root>/Series` with lightweight **symlinks (shortcuts)** pointing at your real files:
+
+- **Video & subtitle symlinks:** Under **1 MB total** even for thousands of episodes — zero copied video data.
+- **Local VFS artwork (`image_mode: local`):** Typically **~50–300 MB total** for cached posters, backdrops, logos, and episode thumbs across a ~1,500-episode library.
+- **SQLite state (`state.db`):** Usually **a few MB to ~20 MB**.
+
+### Common setup issues
+
+- **`mkdir ...: no such file or directory` / permission denied on VFS root:** In Silo's Docker container, `/data` and `/media` are usually not writable; leave **VFS output root** blank (uses `/config/silo/shokolo-vfs`) or pick a path inside Silo's writable `/config/silo` volume. **Check connection** verifies this immediately before saving.
+- **Pasting `http://.../webui/dashboard` into Shoko Server URL:** Handled automatically — Shokolo trims `/webui/...`, `/swagger/...`, and `/api/v3/...`.
+- **Missing posters on LAN/Docker installs:** Use **Local VFS artwork** (now the default) so Silo doesn't block downloads from private IPs (`192.168.x.x`, `10.x.x.x`, Docker bridge networks).
+- **Generic `"Episode 1"` titles during a side-by-side trial:** Silo enforces unique TMDB/TVDB/IMDb episode IDs across libraries. If you keep an older anime library alongside Shokolo temporarily, turn off **Emit external episode IDs** until you retire the old library.
 
 ## Local state and side-by-side installs
 

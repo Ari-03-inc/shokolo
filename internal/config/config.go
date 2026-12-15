@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -100,6 +101,50 @@ func DecodeJSON(data []byte) (Connection, error) {
 // installation, rather than that a setting is wrong.
 var ErrNotConfigured = errors.New("shokolo: connection config is required")
 
+// DefaultVFSRoot returns a writable default VFS location under Silo's user
+// home directory (for example /config/silo/shokolo-vfs in Silo's Docker image),
+// matching how Shokofin keeps its symlink VFS inside the media server's config.
+func DefaultVFSRoot() string {
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
+		return ""
+	}
+	home = filepath.Clean(home)
+	if home == string(filepath.Separator) || home == "." {
+		return ""
+	}
+	return filepath.Join(home, "shokolo-vfs")
+}
+
+// normalizeShokoBaseURL trims accidental Shoko Web UI or Swagger suffixes when
+// an operator pastes the address straight from a browser tab.
+func normalizeShokoBaseURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return raw
+	}
+	lower := strings.ToLower(u.Path)
+	for _, suffix := range []string{"/webui", "/swagger", "/api/v3"} {
+		if idx := strings.Index(lower, suffix); idx >= 0 {
+			rest := lower[idx+len(suffix):]
+			if rest == "" || strings.HasPrefix(rest, "/") {
+				u.Path = u.Path[:idx]
+				u.RawPath = ""
+				u.RawQuery = ""
+				u.Fragment = ""
+				break
+			}
+		}
+	}
+	u.Path = strings.TrimRight(u.Path, "/")
+	u.RawPath = ""
+	return u.String()
+}
+
 func decodeRaw(raw map[string]any) (Connection, error) {
 	if raw == nil {
 		return Connection{}, ErrNotConfigured
@@ -107,12 +152,16 @@ func decodeRaw(raw map[string]any) (Connection, error) {
 	if stringValue(raw, "base_url") == "" && stringValue(raw, "api_key") == "" && stringValue(raw, "vfs_root") == "" && stringValue(raw, "managed_folder_map") == "" {
 		return Connection{}, ErrNotConfigured
 	}
+	vfsRoot := stringValue(raw, "vfs_root")
+	if vfsRoot == "" {
+		vfsRoot = DefaultVFSRoot()
+	}
 	cfg := Connection{
 		StructureMode:  cmp.Or(stringValue(raw, "structure_mode"), "shoko_groups"),
 		SeasonOrdering: cmp.Or(stringValue(raw, "season_ordering"), "pinned_preferred"),
 		MergeSeasons:   boolValue(raw, "merge_seasons", false),
 		SyncSidecars:   boolValue(raw, "sync_sidecars", true),
-		BaseURL:        stringValue(raw, "base_url"),
+		BaseURL:        normalizeShokoBaseURL(stringValue(raw, "base_url")),
 		ImageMode:      ImageMode(stringValue(raw, "image_mode")),
 		ImageBaseURL:   stringValue(raw, "image_base_url"),
 		ImageS3: S3{
@@ -124,7 +173,7 @@ func decodeRaw(raw map[string]any) (Connection, error) {
 			SecretAccessKey: stringValue(raw, "s3_secret_access_key"),
 		},
 		APIKey:                 stringValue(raw, "api_key"),
-		VFSRoot:                stringValue(raw, "vfs_root"),
+		VFSRoot:                vfsRoot,
 		StateDir:               stringValue(raw, "state_dir"),
 		ManagedFolderMap:       make(map[int]string),
 		ThemeSync:              boolValue(raw, "theme_sync", false),

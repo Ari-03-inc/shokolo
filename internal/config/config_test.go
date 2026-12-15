@@ -1,6 +1,7 @@
 package config
 
 import (
+	"path/filepath"
 	"testing"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
@@ -214,5 +215,34 @@ func TestLocalImagesAndThemeDefaults(t *testing.T) {
 	cfg, err = decodeRaw(raw)
 	if err != nil || !cfg.ThemeSync || !cfg.ThemeWriteBack {
 		t.Fatal(err)
+	}
+}
+
+func TestDefaultVFSRootAndBaseURLNormalization(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cfg, err := decodeRaw(map[string]any{
+		"base_url":           "http://192.168.4.101:8111/webui/dashboard",
+		"api_key":            "secret",
+		"managed_folder_map": `{"1":"/media/anime"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.VFSRoot != filepath.Join(home, "shokolo-vfs") {
+		t.Fatalf("default vfs_root = %q, want %q", cfg.VFSRoot, filepath.Join(home, "shokolo-vfs"))
+	}
+	if cfg.BaseURL != "http://192.168.4.101:8111" {
+		t.Fatalf("normalized base_url = %q", cfg.BaseURL)
+	}
+	for input, want := range map[string]string{
+		"http://shoko:8111/swagger/index.html": "http://shoko:8111",
+		"http://shoko:8111/api/v3/Series":      "http://shoko:8111",
+		"https://example.com/shoko/webui/":     "https://example.com/shoko",
+		"http://shoko:8111/":                   "http://shoko:8111",
+	} {
+		if got := normalizeShokoBaseURL(input); got != want {
+			t.Fatalf("normalizeShokoBaseURL(%q) = %q, want %q", input, got, want)
+		}
 	}
 }
