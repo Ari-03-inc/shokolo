@@ -161,7 +161,9 @@ func (s *metadataServer) tmdbMetadata(ctx context.Context, client *shoko.Client,
 	}
 	item.Title, item.SortTitle, item.Year = l.TMDB.Title, l.TMDB.Title, int32(l.TMDB.Year)
 	item.SeasonCount = int32(len(l.Seasons))
-	if _, lang := topology.LocalizedTitle(show.Title, show.Titles, cfg.TitleLanguage); lang != "" {
+	// The library language applies only when the layout fell back to the
+	// Shoko series name. A TMDB default title has no known language.
+	if title, lang := topology.LocalizedTitle(show.Title, show.Titles, cfg.TitleLanguage); title != "" {
 		item.TitleLanguage = lang
 	}
 	if original, lang := topology.LocalizedTitle("", show.Titles, show.OriginalLanguage); lang != "" {
@@ -170,9 +172,8 @@ func (s *metadataServer) tmdbMetadata(ctx context.Context, client *shoko.Client,
 	item.OriginalLanguage = cmp.Or(show.OriginalLanguage, item.OriginalLanguage)
 	item.FirstAirDate = cmp.Or(startDate(show.FirstAiredAt), item.FirstAirDate)
 	item.LastAirDate = cmp.Or(endDate(show.LastAiredAt), item.LastAirDate)
-	if text, lang := localizedOverview(show.Overview, show.Overviews, cfg.OverviewLanguage); text != "" {
-		item.Overview, item.OverviewLanguage = text, lang
-	}
+	text, lang := localizedOverview(show.Overview, show.Overviews, cfg.OverviewLanguage)
+	item.Overview, item.OverviewLanguage = withSeriesOverview(text, lang, main, cfg.OverviewLanguage)
 	applyArtwork(item, v.images(nil))
 	if show.IsRestricted || item.ContentRating == "18+" {
 		item.ContentRating = "18+"
@@ -224,6 +225,20 @@ func (v *tmdbView) images(number *int) shoko.Images {
 	return images
 }
 
+// A member translation beats an untranslated overview. Otherwise keep the
+// TMDB text or the first member description available for this season.
+func withSeriesOverview(text, lang string, series shoko.Series, preferred string) (string, string) {
+	if text == "" {
+		return localizedOverview(series.Description, series.Overviews, preferred)
+	}
+	if lang == "" && preferred != "" {
+		if translated, code := localizedOverview("", series.Overviews, preferred); translated != "" {
+			return translated, code
+		}
+	}
+	return text, lang
+}
+
 func (v *tmdbView) seasons(cfg config.Connection) *pluginv1.GetSeasonsResponse {
 	out := &pluginv1.GetSeasonsResponse{}
 	for _, n := range slices.Sorted(maps.Keys(v.layout.TMDB.Seasons)) {
@@ -242,9 +257,7 @@ func (v *tmdbView) seasons(cfg config.Connection) *pluginv1.GetSeasonsResponse {
 				continue
 			}
 			air = cmp.Or(air, seriesAirDate(m))
-			if overview == "" {
-				overview, overviewLanguage = localizedOverview(m.Description, m.Overviews, cfg.OverviewLanguage)
-			}
+			overview, overviewLanguage = withSeriesOverview(overview, overviewLanguage, m, cfg.OverviewLanguage)
 		}
 		images := v.images(&n)
 		out.Seasons = append(out.Seasons, &pluginv1.SeasonRecord{
@@ -278,13 +291,14 @@ func (v *tmdbView) episode(pos topology.Position, cfg config.Connection) *plugin
 	if target == nil {
 		return r
 	}
-	if title, lang := topology.LocalizedTitle(target.Title, target.Titles, cfg.TitleLanguage); usableTitle(title) || (!usableTitle(r.Title) && title != "") {
-		r.Title = title
-		if lang != "" {
-			r.TitleLanguage = lang
-		}
+	title, lang := topology.LocalizedTitle(target.Title, target.Titles, cfg.TitleLanguage)
+	// bestTitle reports AniDB's private codes (such as x-jat) as base languages.
+	matched := r.TitleLanguage != "" && languageMatches(r.TitleLanguage, aliasLanguage(cfg.TitleLanguage))
+	preferTMDB := usableTitle(title) && (lang != "" || !matched)
+	if preferTMDB || (title != "" && !usableTitle(r.Title)) {
+		r.Title, r.TitleLanguage = title, lang
 	}
-	if text, lang := localizedOverview(target.Overview, target.Overviews, cfg.OverviewLanguage); text != "" {
+	if text, lang := localizedOverview(target.Overview, target.Overviews, cfg.OverviewLanguage); text != "" && (lang != "" || r.OverviewLanguage == "") {
 		r.Overview, r.OverviewLanguage = text, lang
 	}
 	r.AirDate = cmp.Or(startDate(target.AiredAt), r.AirDate)

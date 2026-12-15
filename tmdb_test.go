@@ -20,6 +20,7 @@ import (
 	"github.com/Ari-03-inc/shokolo/internal/reconcile"
 	"github.com/Ari-03-inc/shokolo/internal/shoko"
 	"github.com/Ari-03-inc/shokolo/internal/state"
+	"github.com/Ari-03-inc/shokolo/internal/topology"
 	"github.com/Ari-03-inc/shokolo/internal/vfs"
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -113,8 +114,10 @@ func apothecaryFixture(t *testing.T) (config.Connection, *atomic.Int32, *atomic.
 			calls.Add(1)
 			tvdb := 789
 			name := apothecary
+			posterID := 123
 			if updated.Load() {
 				name += " Revised"
+				posterID = 124
 			}
 			write(shoko.TMDBShow{
 				ID:               123,
@@ -127,7 +130,7 @@ func apothecaryFixture(t *testing.T) (config.Connection, *atomic.Int32, *atomic.
 				Overviews:        overview("Synopsis"),
 				Genres:           []string{"Mystery"},
 				Studios:          []shoko.Studio{{Name: "Studio B"}},
-				Images:           poster(123),
+				Images:           poster(posterID),
 				ContentRatings:   []shoko.ContentRating{{Country: "US", Rating: "TV-14"}},
 				UserRating:       &shoko.Rating{Value: 8, MaxValue: 10},
 			})
@@ -438,6 +441,48 @@ func TestTMDBLiveResolutionAndResume(t *testing.T) {
 	}
 }
 
+func TestTMDBEpisodeTranslations(t *testing.T) {
+	pos := topology.Position{Season: 1, Number: 1}
+	target := &shoko.TMDBEpisode{
+		Title:     "Maomao",
+		Overview:  "Story",
+		Titles:    []shoko.Title{{Name: "猫猫の物語", Language: "ja"}},
+		Overviews: []shoko.Overview{{Value: "猫猫は薬師。", Language: "ja"}},
+	}
+	v := tmdbView{
+		layout: topology.GroupLayout{TMDB: &topology.TMDBLayout{
+			Episodes: map[topology.Position]topology.TMDBPlacement{
+				pos: {Key: topology.EpisodeKey{EpisodeID: 1}, Episode: target},
+			},
+		}},
+		episodes: map[int]shoko.Episode{1: {
+			AniDB: &shoko.AnimeMetadata{Titles: []shoko.Title{
+				{Name: "猫猫", Language: "ja"},
+				{Name: "Neko", Language: "x-jat"},
+			}},
+			Overviews: []shoko.Overview{{Value: "あらすじ", Language: "ja"}},
+		}},
+	}
+	cfg := config.Connection{TitleLanguage: "ja-JP", OverviewLanguage: "ja-JP"}
+	if r := v.episode(pos, cfg); r.Title != "猫猫の物語" || r.TitleLanguage != "ja" || r.Overview != "猫猫は薬師。" || r.OverviewLanguage != "ja" {
+		t.Fatalf("missing TMDB translations: %v", r)
+	}
+	target.Titles, target.Overviews = nil, nil
+	if r := v.episode(pos, cfg); r.Title != "猫猫" || r.TitleLanguage != "ja" || r.Overview != "あらすじ" || r.OverviewLanguage != "ja" {
+		t.Fatalf("lost matching translations: %v", r)
+	}
+	cfg.TitleLanguage = "x-jat"
+	if r := v.episode(pos, cfg); r.Title != "Neko" || r.TitleLanguage != "ja" {
+		t.Fatalf("lost romanized title: %v", r)
+	}
+	for _, language := range []string{"", "fr"} {
+		cfg.TitleLanguage, cfg.OverviewLanguage = language, language
+		if r := v.episode(pos, cfg); r.Title != "Maomao" || r.TitleLanguage != "" || r.Overview != "Story" || r.OverviewLanguage != "" {
+			t.Fatalf("incorrect fallback for %q: %v", language, r)
+		}
+	}
+}
+
 func TestTMDBReviewRegressions(t *testing.T) {
 	ctx := t.Context()
 	source := t.TempDir()
@@ -447,8 +492,9 @@ func TestTMDBReviewRegressions(t *testing.T) {
 		}
 	}
 	s1 := shoko.Series{
-		IDs:  shoko.IDs{ID: 1, ParentGroup: 9, TMDB: shoko.TMDBIDs{Show: []int{55}}},
-		Name: "Show S1",
+		IDs:       shoko.IDs{ID: 1, ParentGroup: 9, TMDB: shoko.TMDBIDs{Show: []int{55}}},
+		Name:      "Show S1",
+		Overviews: []shoko.Overview{{Language: "ja", Value: "あらすじ"}},
 		AniDB: &shoko.AnimeMetadata{
 			Type:    "TV",
 			AirDate: "2023-10-22",
@@ -511,11 +557,12 @@ func TestTMDBReviewRegressions(t *testing.T) {
 			write(shoko.TMDBShow{
 				ID:               55,
 				Title:            "The Apothecary Diaries",
+				Overview:         "Show overview",
 				OriginalLanguage: "ja",
 				FirstAiredAt:     "2023-10-22",
 			})
 		case "/TMDB/Show/55/Season":
-			write([]shoko.TMDBSeason{{SeasonNumber: 1, Title: "Season 1"}})
+			write([]shoko.TMDBSeason{{SeasonNumber: 1, Title: "Season 1", Overview: "Season overview"}})
 		case "/TMDB/Show/55/Episode":
 			// Placeholder title "Episode 1" must NOT overwrite real AniDB title.
 			write([]shoko.TMDBEpisode{{ID: 5001, ShowID: 55, SeasonNumber: 1, EpisodeNumber: 1, Title: "Episode 1"}})
@@ -537,6 +584,7 @@ func TestTMDBReviewRegressions(t *testing.T) {
 		ManagedFolderMap:       map[int]string{1: source},
 		StructureMode:          "tmdb",
 		TMDBOrdering:           "shoko_preferred",
+		OverviewLanguage:       "ja",
 		EmitExternalEpisodeIDs: true,
 	}
 	inst, err := openConfiguredState(cfg, false)
@@ -551,9 +599,17 @@ func TestTMDBReviewRegressions(t *testing.T) {
 	srv := metadataServer{runtime: rt}
 
 	// Finding #5: OriginalTitle must stay AniDB main title when show.Titles lacks OriginalLanguage.
-	meta, err := srv.GetMetadata(ctx, &pluginv1.GetMetadataRequest{ProviderId: "tmdb:55", ItemType: "series", Language: "en"})
+	meta, err := srv.GetMetadata(ctx, &pluginv1.GetMetadataRequest{ProviderId: "tmdb:55", ItemType: "series", Language: "ja"})
 	if err != nil || meta.GetItem().GetOriginalTitle() != "Kusuriya no Hitorigoto" {
 		t.Fatalf("OriginalTitle clobbered: got %q err=%v", meta.GetItem().GetOriginalTitle(), err)
+	}
+	if item := meta.GetItem(); item.Title != apothecary || item.TitleLanguage != "" || item.Overview != "あらすじ" || item.OverviewLanguage != "ja" {
+		t.Errorf("unexpected show translations: %v", item)
+	}
+	seasons, err := srv.GetSeasons(ctx, &pluginv1.GetSeasonsRequest{SeriesProviderId: "tmdb:55"})
+	if err != nil || len(seasons.GetSeasons()) != 2 || seasons.Seasons[1].SeasonNumber != 1 ||
+		seasons.Seasons[1].Overview != "あらすじ" || seasons.Seasons[1].OverviewLanguage != "ja" {
+		t.Errorf("unexpected season translations: %v, %v", seasons, err)
 	}
 
 	// Finding #6: TMDB placeholder "Episode 1" must not overwrite real AniDB title or wipe TitleLanguage.

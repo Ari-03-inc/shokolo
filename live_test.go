@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Ari-03-inc/shokolo/internal/config"
 	"github.com/Ari-03-inc/shokolo/internal/live"
 	"github.com/Ari-03-inc/shokolo/internal/reconcile"
 	"github.com/Ari-03-inc/shokolo/internal/shoko"
@@ -229,6 +231,58 @@ func (f *liveFixture) waitForCrawl(t *testing.T) {
 			t.Fatal("background crawl did not finish")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestTMDBRefreshOnlyUpdatesCommittedArtwork(t *testing.T) {
+	ctx := t.Context()
+	cfg, calls, updated := apothecaryFixture(t)
+	cfg.LiveUpdates, cfg.ImageMode = true, config.ImageDirect
+	cfg.TitleLanguage = "" // The fixture's revised English title must not move links.
+	cfg.SiloBaseURL = cfg.BaseURL
+	inst, err := openConfiguredState(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.reconciler.Close()
+	if _, err := inst.engine.Step(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	// Use the configured handler without running the watcher or queue.
+	rt := &runtimeServer{engine: inst.engine}
+	updates := rt.newLiveUpdates(inst)
+	for _, event := range []struct {
+		target, data string
+		posterID     int
+	}{
+		{"metadata:series.imageupdated", `{"ShokoSeriesIDs":[47]}`, 124},
+		{"metadata:episode.updated", `{"ShokoEpisodeIDs":[1]}`, 123},
+		{"group:group.imageupdated", `{"GroupID":5}`, 124},
+	} {
+		batch, ok := live.Translate(event.target, []json.RawMessage{json.RawMessage(event.data)})
+		if !ok || !batch.VFS.Empty() || batch.Refresh.Empty() {
+			t.Fatalf("%s: expected refresh only, got %+v", event.target, batch)
+		}
+		updated.Store(event.posterID == 124)
+		before := calls.Load()
+		if retry := updates.Apply(ctx, batch); !retry.Empty() {
+			t.Fatalf("%s: unexpected retry: %+v", event.target, retry)
+		}
+		view, err := inst.engine.View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := fmt.Sprintf("shokolo://image/TMDB/Poster/%d", event.posterID)
+		if got := selectedPosterPath(view.Snapshot.TMDBShows[123].Images); got != want {
+			t.Fatalf("%s: committed poster = %q, want %s", event.target, got, want)
+		}
+		if updates.status.lastApplyLinks != 0 || updates.status.lastApplyError != "" || updates.queue.Pending() != 1 {
+			t.Fatal(event.target, updates.status.report(updates.queue.Pending()))
+		}
+		batch.RefreshRetried = true
+		if retry := updates.Apply(ctx, batch); !retry.Empty() || calls.Load() != before+1 {
+			t.Fatalf("%s: expected one TMDB read across both attempts, got %d, retry %+v", event.target, calls.Load()-before, retry)
+		}
 	}
 }
 

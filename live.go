@@ -60,6 +60,7 @@ type liveUpdates struct {
 	reconciler   *vfs.Reconciler
 	client       *shoko.Client
 	localArtwork bool
+	tmdbMode     bool
 	// admin is nil when no Silo admin API key is set, and queue with it.
 	admin *silocatalog.Admin
 	queue *refreshQueue
@@ -92,26 +93,32 @@ func logf(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, format+"\n", args...)
 }
 
-// startLiveUpdates starts following Shoko for state and returns how to stop.
-func (s *runtimeServer) startLiveUpdates(state configuredState) (*liveUpdates, context.CancelFunc) {
-	if !liveUpdatesEnabled || !state.cfg.LiveUpdates && state.cfg.SiloAPIKey == "" {
-		return nil, nil
-	}
-	status := &liveStatus{startedAt: time.Now()}
+func (s *runtimeServer) newLiveUpdates(state configuredState) *liveUpdates {
 	updates := &liveUpdates{
 		runtime:      s,
 		engine:       state.engine,
 		reconciler:   state.reconciler,
 		client:       state.client,
 		localArtwork: state.cfg.ImageMode == config.ImageLocal,
+		tmdbMode:     state.cfg.StructureMode == "tmdb",
 		shows:        make(map[string]string),
 		folders:      make(map[string]showFolder),
-		status:       status,
+		status:       &liveStatus{startedAt: time.Now()},
 	}
 	if state.cfg.SiloBaseURL != "" && state.cfg.SiloAPIKey != "" {
 		updates.admin = silocatalog.NewAdmin(silocatalog.AdminConfig{BaseURL: state.cfg.SiloBaseURL, APIKey: state.cfg.SiloAPIKey}, nil)
 		updates.queue = newRefreshQueue(state.reconciler.Store(), updates.refreshShow)
 	}
+	return updates
+}
+
+// startLiveUpdates starts following Shoko for state and returns how to stop.
+func (s *runtimeServer) startLiveUpdates(state configuredState) (*liveUpdates, context.CancelFunc) {
+	if !liveUpdatesEnabled || !state.cfg.LiveUpdates && state.cfg.SiloAPIKey == "" {
+		return nil, nil
+	}
+	updates := s.newLiveUpdates(state)
+	status := updates.status
 	ctx, cancel := context.WithCancel(context.Background())
 	watcher := live.New(live.Config{
 		BaseURL: state.cfg.BaseURL,
@@ -248,9 +255,9 @@ func (l *liveUpdates) sweepRegularly(ctx context.Context) {
 // could not be applied, to be tried again.
 func (l *liveUpdates) Apply(ctx context.Context, batch live.Batch) live.Batch {
 	var retry live.Batch
-	// Shoko image events usually request only a Silo refresh. Local artwork
-	// first needs a fresh snapshot of the image IDs.
-	if l.localArtwork && !batch.RefreshRetried && !batch.Refresh.Empty() {
+	// Local artwork and TMDB metadata both read the committed snapshot.
+	// Update it before Silo refreshes, even when no links need to move.
+	if (l.localArtwork || l.tmdbMode) && !batch.RefreshRetried && !batch.Refresh.Empty() {
 		batch.VFS.Merge(reconcile.Changes{Series: batch.Refresh.Series, Groups: batch.Refresh.Groups})
 		if len(batch.Refresh.Episodes) > 0 {
 			if shows, err := l.describeShows(ctx); err == nil {
