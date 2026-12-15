@@ -46,6 +46,7 @@ type crawlState struct {
 	TMDBEpisodeXRefs map[int][]shoko.TMDBEpisodeXRef
 
 	revision          string
+	canRestoreTMDB    *bool
 	ConsecutiveErrors int
 	Unlisted          []int
 	fileIndex         map[int]int
@@ -120,6 +121,10 @@ type snapshotHeader struct {
 	CommittedAt time.Time
 	Folders     map[int]shoko.ManagedFolder
 	FileOrder   []int
+}
+
+func (h snapshotHeader) compatible(revision, fingerprint string, preview bool) bool {
+	return revision != "" && h.Version == stateVersion && (preview || h.Fingerprint == fingerprint)
 }
 
 func (c *crawlState) snapshotCommit(full bool, prior, slots state.SlotLedger) (func(*state.Tx) error, error) {
@@ -255,7 +260,7 @@ func (e *Engine) loadSnapshot(preview bool) (*crawlState, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reconcile: read snapshot: %w", err)
 	}
-	if revision == "" || header.Version != stateVersion || (!preview && header.Fingerprint != e.fingerprint) {
+	if !header.compatible(revision, e.fingerprint, preview) {
 		return nil, ErrNoSnapshot
 	}
 	c.revision, c.UpdatedAt, c.ManagedFolders, c.Phase = revision, header.CommittedAt, header.Folders, phaseReady

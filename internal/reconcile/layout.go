@@ -109,13 +109,29 @@ func (e *Engine) refreshTMDB(ctx context.Context, c *crawlState, ids []int) erro
 // Keep the previous placement only when all four optional routes are empty.
 // Incremental updates already have the committed records in memory.
 func (e *Engine) restoreTMDB(c *crawlState, id int, b *shoko.TMDBBundle) error {
+	store := e.reconciler.Store()
 	read := func(kind string, dest any) error {
-		_, err := e.reconciler.Store().SnapshotRecord(state.Record{Kind: kind, ID: id}, dest)
+		_, err := store.SnapshotRecord(state.Record{Kind: kind, ID: id}, dest)
 		return err
 	}
 	previous, ok := c.TMDBShows[id]
 	fromStore := !ok && c.revision == ""
 	if fromStore {
+		// The header includes the full file order. Check it once per crawl step.
+		if c.canRestoreTMDB == nil {
+			revision, err := store.Revision()
+			if err != nil {
+				return err
+			}
+			var header snapshotHeader
+			if _, err := store.SnapshotRecord(state.Record{Kind: "header"}, &header); err != nil {
+				return err
+			}
+			c.canRestoreTMDB = new(header.compatible(revision, e.fingerprint, false))
+		}
+		if !*c.canRestoreTMDB {
+			return nil
+		}
 		if err := read("tmdb_show", &previous); err != nil {
 			return err
 		}

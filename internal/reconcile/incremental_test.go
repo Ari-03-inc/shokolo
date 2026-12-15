@@ -309,6 +309,42 @@ func TestTMDBShowSurvivesMissingRouteUntilUnlinked(t *testing.T) {
 	}
 }
 
+func TestTMDBShowFallbackRejectsChangedOrdering(t *testing.T) {
+	base, fake := newTMDBSweepEngine(t)
+	cfg := Config{
+		Client: base.client, Reconciler: base.reconciler, ManagedFolderMap: base.managedFolderMap,
+		StructureMode: "tmdb", TMDBOrdering: "shoko_preferred",
+	}
+	preferred, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := preferred.Step(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+
+	fake.update(func() { delete(fake.shows, 55) })
+	cfg.TMDBOrdering = "aired"
+	aired, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := aired.Step(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := fake.count("/TMDB/Show/55"); got != 2 {
+		t.Fatalf("expected a show lookup in both crawls, got %d", got)
+	}
+	view, err := aired.View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := view.Snapshot.TMDBBundle(55)
+	if b.Show.ID != 0 || len(b.Seasons) != 0 || len(b.Episodes) != 0 || len(b.XRefs) != 0 {
+		t.Fatalf("restored preferred ordering after aired routes returned 404: %+v", b)
+	}
+}
+
 func TestTMDBShowFallbackHonorsFreshDataAndPermissions(t *testing.T) {
 	engine, fake := newTMDBSweepEngine(t)
 	ctx := t.Context()

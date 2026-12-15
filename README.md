@@ -175,7 +175,7 @@ Silo administrators can request JSON under `/api/v2/plugin-content/plugins/{inst
 | `GET /plan/diff` | Current settings and pending slot edits applied to the committed snapshot, compared with owned media links |
 | `GET /diagnostics` | Undated shows, ambiguous types, orphaned extras, missing episode IDs or preferred positions, split files, variations and inaccessible links |
 | `GET /slots?scope=group:5` | Reservations for one scope. Omit the filter to see all slots. |
-| `POST /slots/reseed` | Reconcile with fresh reservations. Accepts an optional JSON body such as `{"scope":"tmdb:"}`. Without a scope all pins are rebuilt. A completed response includes the number of `failures`. |
+| `POST /slots/reseed` | Reconcile with fresh reservations. Accepts an optional JSON body such as `{"scope":"tmdb:"}`. Without a scope all pins are rebuilt. In a completed response, `failures` counts VFS link failures during reconciliation. The scheduled `reconcile` task and logs report theme sync failures separately. |
 | `PUT /slots` | Change a season or special number, or release a tombstone |
 
 Append `?live=true` to the diff or diagnostics route to fetch fresh Shoko data, including new relations when switching to chronological order. The default diff avoids network and media directory scans. Diagnostics also checks files on disk.
