@@ -1,0 +1,439 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Ari-03-inc/shokolo/internal/config"
+	"github.com/Ari-03-inc/shokolo/internal/reconcile"
+	"github.com/Ari-03-inc/shokolo/internal/shoko"
+	"github.com/Ari-03-inc/shokolo/internal/state"
+	"github.com/Ari-03-inc/shokolo/internal/vfs"
+	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"google.golang.org/protobuf/types/known/structpb"
+)
+
+const apothecary = "The Apothecary Diaries"
+
+func apothecaryFixture(t *testing.T) (config.Connection, *atomic.Int32, *atomic.Bool) {
+	t.Helper()
+	source := t.TempDir()
+	var calls atomic.Int32
+	var updated atomic.Bool
+	var files []shoko.File
+	series := map[int]shoko.Series{}
+	episodes := map[int][]shoko.Episode{}
+	var refs []shoko.TMDBEpisodeXRef
+	var mapped []shoko.TMDBEpisode
+	poster := func(id int) shoko.Images {
+		return shoko.Images{Posters: []shoko.Image{{Available: true, Type: "Poster", Source: "TMDB", ID: id}}}
+	}
+	en := func(name string) []shoko.Title { return []shoko.Title{{Name: name, Language: "en"}} }
+	overview := func(name string) []shoko.Overview { return []shoko.Overview{{Value: name, Language: "en"}} }
+	for i := range 48 {
+		sid, eid := 47-i/24, i+1
+		year := 2023 + 2*(i/24)
+		series[sid] = shoko.Series{
+			IDs:   shoko.IDs{ID: sid, ParentGroup: 5, TMDB: shoko.TMDBIDs{Show: []int{123}}},
+			Name:  fmt.Sprintf("Part %d", year),
+			AniDB: &shoko.AnimeMetadata{Type: "TV", AirDate: strconv.Itoa(year), Rating: &shoko.Rating{Value: 800, MaxValue: 1000}},
+		}
+		name := fmt.Sprintf("%d.mkv", eid)
+		if err := os.WriteFile(filepath.Join(source, name), []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, shoko.File{
+			ID:        eid,
+			Locations: []shoko.Location{{ManagedFolderID: 1, IsAccessible: true, RelativePath: name}},
+			SeriesIDs: []shoko.FileCrossReference{{SeriesID: shoko.SeriesCrossReferenceIDs{ID: &sid}, EpisodeIDs: []shoko.EpisodeCrossReferenceIDs{{ID: &eid}}}},
+		})
+		episodes[sid] = append(episodes[sid], shoko.Episode{
+			IDs:   shoko.IDs{ID: eid, ParentSeries: sid, AniDB: eid + 100},
+			Name:  "source",
+			AniDB: &shoko.AnimeMetadata{Type: "Normal", EpisodeNumber: i%24 + 1},
+		})
+		refs = append(refs, shoko.TMDBEpisodeXRef{AnidbEpisodeID: eid + 100, TmdbShowID: 123, TmdbEpisodeID: eid + 200})
+		tvdb := eid + 300
+		mapped = append(mapped, shoko.TMDBEpisode{
+			ID:            eid + 200,
+			ShowID:        123,
+			SeasonNumber:  1 + i/24,
+			EpisodeNumber: i%24 + 1,
+			TvdbEpisodeID: &tvdb,
+			Title:         "default",
+			Titles:        en(fmt.Sprintf("Chapter %d", eid)),
+			Overviews:     overview("Story"),
+			Runtime:       24,
+			AiredAt:       fmt.Sprintf("%d-01-%02d", year, i%24+1),
+			UserRating:    &shoko.Rating{Value: 9, MaxValue: 10},
+			Images:        shoko.Images{Backdrops: []shoko.Image{{Available: true, Type: "Backdrop", Source: "TMDB", ID: eid}}},
+		})
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, "/api/v3")
+		seriesID, _ := strconv.Atoi(strings.SplitN(strings.TrimPrefix(path, "/Series/"), "/", 2)[0])
+		aired := r.URL.Query().Get("alternateOrderingID") == "default"
+		write := func(data any) {
+			if err := json.NewEncoder(w).Encode(data); err != nil {
+				t.Error(err)
+			}
+		}
+		switch path {
+		case "/Init/Version":
+			fmt.Fprint(w, `{"Server":{"Version":"6.0"}}`)
+		case "/ManagedFolder":
+			fmt.Fprint(w, `[{"ID":1}]`)
+		case "/ManagedFolder/1/File":
+			write(files)
+		case "/Group/5":
+			fmt.Fprint(w, `{"IDs":{"ID":5},"Name":"Old group"}`)
+		case "/Group/5/Series", "/TMDB/Show/123/Shoko/Series":
+			write([]shoko.Series{series[46], series[47]})
+		case "/Series/46", "/Series/47":
+			write(series[seriesID])
+		case "/Series/46/Episode", "/Series/47/Episode":
+			write(episodes[seriesID])
+		case "/Series/46/Tags", "/Series/47/Tags":
+			fmt.Fprint(w, `[{"Name":"drama"}]`)
+		case "/Series/46/Cast", "/Series/47/Cast":
+			fmt.Fprint(w, `[{"RoleName":"Studio","Staff":{"Name":"Studio A"}}]`)
+		case "/TMDB/Show/123":
+			calls.Add(1)
+			tvdb := 789
+			name := apothecary
+			if updated.Load() {
+				name += " Revised"
+			}
+			write(shoko.TMDBShow{
+				ID:               123,
+				TvdbID:           &tvdb,
+				Title:            "薬屋のひとりごと",
+				Titles:           en(name),
+				OriginalLanguage: "ja",
+				FirstAiredAt:     "2023-01-01",
+				LastAiredAt:      "2025-01-24",
+				Overviews:        overview("Synopsis"),
+				Genres:           []string{"Mystery"},
+				Studios:          []shoko.Studio{{Name: "Studio B"}},
+				Images:           poster(123),
+				ContentRatings:   []shoko.ContentRating{{Country: "US", Rating: "TV-14"}},
+				UserRating:       &shoko.Rating{Value: 8, MaxValue: 10},
+			})
+		case "/TMDB/Show/123/Season":
+			seasons := []shoko.TMDBSeason{{SeasonNumber: 1, Title: "default", Titles: en("Arc 1"), Overviews: overview("First"), Images: poster(1)}}
+			if !aired {
+				seasons = append(seasons, shoko.TMDBSeason{SeasonNumber: 2, Titles: en("Arc 2"), Overviews: overview("Second"), Images: poster(2)})
+			}
+			write(seasons)
+		case "/TMDB/Show/123/Episode":
+			list := slices.Clone(mapped)
+			if aired {
+				for i := range list {
+					list[i].SeasonNumber = 1
+					list[i].EpisodeNumber = i + 1
+				}
+			}
+			slices.Reverse(list)
+			write(list)
+		case "/TMDB/Show/123/Episode/CrossReferences":
+			write(refs)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return config.Connection{
+		BaseURL:                server.URL,
+		APIKey:                 "test",
+		VFSRoot:                filepath.Join(t.TempDir(), "vfs"),
+		StateDir:               t.TempDir(),
+		ManagedFolderMap:       map[int]string{1: source},
+		StructureMode:          "tmdb",
+		TMDBOrdering:           "shoko_preferred",
+		TitleLanguage:          "en",
+		OverviewLanguage:       "en",
+		EmitExternalEpisodeIDs: true,
+		SiloAPIKey:             "test",
+	}, &calls, &updated
+}
+
+func TestApothecaryTMDBAndLegacyMetadata(t *testing.T) {
+	cfg, calls, updated := apothecaryFixture(t)
+	ctx := t.Context()
+	for i, order := range []string{"shoko_preferred", "aired"} {
+		cfg.TMDBOrdering = order
+		inst, err := openConfiguredState(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := inst.engine.View(); !errors.Is(err, reconcile.ErrNoSnapshot) {
+			t.Fatalf("stale ordering accepted: %v", err)
+		}
+		out, err := inst.engine.Step(ctx, 0)
+		if err != nil || !out.Complete || len(out.Plan.Entries) != 48 || calls.Load() != int32(i+1) {
+			t.Fatal(err, len(out.Plan.Entries), calls.Load())
+		}
+		if err := inst.reconciler.Close(); err != nil {
+			t.Fatal(err)
+		}
+		// Reopen to exercise the four SQLite record types, including episode runtimes.
+		inst, err = openConfiguredState(cfg, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt := &runtimeServer{engine: inst.engine, client: inst.client, reconciler: inst.reconciler, cfg: cfg}
+		server := metadataServer{runtime: rt}
+		view, err := rt.engine.View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		art := vfs.PlanArtwork(rt.client, view.Snapshot, view.Plan, nil)
+		for j, e := range view.Plan.Entries {
+			season, number := j/24+1, j%24+1
+			if order == "aired" {
+				season, number = 1, j+1
+			}
+			if e.ShokoEpisodeID != j+1 || e.SeasonNumber != season || e.EpisodeNumber != number ||
+				e.ItemDir != "Series/"+apothecary+" (2023)" || art.Images[e.ItemDir+"/poster"] != "TMDB/Poster/123" ||
+				art.Images[e.SeasonDir+"/poster"] != fmt.Sprintf("TMDB/Poster/%d", season) {
+				t.Fatal(e, art.Images)
+			}
+		}
+		count := 2 - i
+		for _, scope := range []string{"tmdb:123", "group:5", "series:46"} {
+			meta, err := server.GetMetadata(ctx, &pluginv1.GetMetadataRequest{ProviderId: scope, ItemType: "series"})
+			item := meta.GetItem()
+			if err != nil || item.GetProviderId() != "tmdb:123" || item.Title != apothecary || item.Year != 2023 ||
+				item.FirstAirDate != "2023-01-01" || item.LastAirDate != "2025-01-24" || item.Overview != "Synopsis" ||
+				item.ContentRating != "TV-14" || item.PosterPath != "shokolo://image/TMDB/Poster/123" ||
+				stringMap(item.ProviderIds)["tvdb"] != "789" || item.Ratings.AsMap()["tmdb"] != float64(8) ||
+				len(item.Studios) != 2 || len(item.Genres) != 2 {
+				t.Fatal(item, err)
+			}
+			seasons, err := server.GetSeasons(ctx, &pluginv1.GetSeasonsRequest{SeriesProviderId: scope})
+			if err != nil || len(seasons.GetSeasons()) != count {
+				t.Fatal(seasons, err)
+			}
+			for j, s := range seasons.Seasons {
+				if s.Title != fmt.Sprintf("Arc %d", j+1) || s.AirDate != fmt.Sprintf("%d-01-01", 2023+2*j) ||
+					s.Overview != []string{"First", "Second"}[j] ||
+					s.PosterPath != fmt.Sprintf("shokolo://image/TMDB/Poster/%d", j+1) {
+					t.Fatal(s)
+				}
+				eps, err := server.GetEpisodes(ctx, &pluginv1.GetEpisodesRequest{SeriesProviderId: scope, SeasonNumber: s.SeasonNumber})
+				if err != nil || len(eps.GetEpisodes()) != 48/count {
+					t.Fatal(eps, err)
+				}
+				for k, ep := range eps.Episodes {
+					id := j*24 + k + 1
+					ids := stringMap(ep.ProviderIds)
+					if int(ep.SeasonNumber) != j+1 || int(ep.EpisodeNumber) != k+1 ||
+						ep.Title != fmt.Sprintf("Chapter %d", id) || ep.Overview != "Story" || ep.Runtime != 24 || ep.StillPath == "" ||
+						ep.AirDate == "" || ep.Ratings.AsMap()["tmdb"] != float64(9) || ids["tmdb"] != strconv.Itoa(200+id) ||
+						ids["tvdb"] != strconv.Itoa(300+id) {
+						t.Fatal(ep)
+					}
+				}
+			}
+		}
+		path := view.Plan.Entries[0].LogicalPath
+		if token := requestToken(nil, "group:999", path); token.EpisodeID != 1 || token.TMDBShowID != 123 {
+			t.Fatal(token)
+		}
+		meta, err := server.GetMetadata(ctx, &pluginv1.GetMetadataRequest{ProviderId: "group:999", FilePath: path, ItemType: "series"})
+		if err != nil || meta.GetItem().GetTitle() != apothecary {
+			t.Fatal(meta, err)
+		}
+		episode, err := server.GetMetadata(ctx, &pluginv1.GetMetadataRequest{ProviderId: "series:47", FilePath: path, ItemType: "episode"})
+		if err != nil || episode.GetItem().GetTitle() != "Chapter 1" {
+			t.Fatal(episode, err)
+		}
+		if order == "aired" {
+			// Discard the refresh caused by the ordering change so that
+			// the following assertion only covers the rename.
+			if err := rt.reconciler.Store().Update(ctx, func(tx *state.Tx) error { return tx.DeleteRefresh("[Shoko TMDB=123]") }); err != nil {
+				t.Fatal(err)
+			}
+			updated.Store(true)
+			next, err := rt.engine.Apply(ctx, reconcile.Changes{Series: []int{46, 47}})
+			if err != nil || calls.Load() != 3 || !strings.Contains(next.Plan.Entries[0].LogicalPath, "Revised") ||
+				next.Plan.Entries[0].ItemDir != view.Plan.Entries[0].ItemDir {
+				t.Fatal(err, calls.Load())
+			}
+			if n, err := rt.reconciler.Store().RefreshCount(ctx); err != nil || n != 1 {
+				t.Fatal(n, err)
+			}
+		}
+		inst.reconciler.Close()
+	}
+}
+
+func TestTMDBMigrationAndReseed(t *testing.T) {
+	ctx := t.Context()
+	cfg, _, _ := apothecaryFixture(t)
+	inst, err := openConfiguredState(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.reconciler.Close()
+	rt := &runtimeServer{engine: inst.engine, client: inst.client, reconciler: inst.reconciler, cfg: cfg}
+	store := rt.reconciler.Store()
+	oldFolder := state.SlotKey{Scope: "tmdb:123", Kind: state.Folder}
+	group := state.SlotKey{Scope: "group:8", Kind: state.Season, ShokoID: 8}
+	series := state.SlotKey{Scope: "series:9", Kind: state.Special, ShokoID: 9}
+	old := state.SlotLedger{
+		oldFolder: {SlotKey: oldFolder, Slug: "Stale"},
+		group:     {SlotKey: group, Number: 7, Tombstone: true},
+		series:    {SlotKey: series, Number: 8, Tombstone: true},
+	}
+	for _, kind := range []state.SlotKind{state.Season, state.Special} {
+		key := state.SlotKey{Scope: "tmdb:123", Kind: kind, ShokoID: 46}
+		old[key] = state.Slot{SlotKey: key, Number: 7}
+	}
+	if err := store.Update(ctx, func(tx *state.Tx) error { return tx.UpdateSlots(nil, old) }); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := rt.engine.Preview(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range plan.Entries {
+		e := &plan.Entries[i]
+		e.LogicalPath = fmt.Sprintf("Series/Stale/Season 07/Old - S07E%02d.mkv", i+1)
+	}
+	if _, err := rt.reconciler.Reconcile(ctx, plan, false); err != nil {
+		t.Fatal(err)
+	}
+	before, err := store.Manifest(ctx)
+	if err != nil || len(before) != 48 {
+		t.Fatal(len(before), err)
+	}
+	if slots, _ := store.Slots(); !maps.Equal(old, slots) {
+		t.Fatal(slots)
+	}
+	if out, err := rt.engine.Step(ctx, 0); err != nil || !out.Complete || len(out.Result.Failures) > 0 {
+		t.Fatal(out.Result.Failures, err)
+	}
+	after, err := store.Manifest(ctx)
+	if err != nil || len(after) != len(before) {
+		t.Fatal(len(after), err)
+	}
+	for k, link := range before {
+		if link.TargetPath != after[k].TargetPath || link.LogicalPath == after[k].LogicalPath {
+			t.Fatal(k, link, after[k])
+		}
+	}
+	var version string
+	if _, err := store.Get("tmdb_layout_version", &version); err != nil || version != "2" {
+		t.Fatal(version, err)
+	}
+	slots, err := store.Slots()
+	if err != nil || len(slots) != 3 || slots[group] != old[group] || slots[series] != old[series] || slots[oldFolder].Slug != apothecary+" (2023)" {
+		t.Fatal(slots, err)
+	}
+	other := state.SlotKey{Scope: "tmdb:1234", Kind: state.Special, ShokoID: 42}
+	if err := store.Update(ctx, func(tx *state.Tx) error {
+		if err := tx.PutSlot(state.Slot{SlotKey: other, Number: 44, Tombstone: true}); err != nil {
+			return err
+		}
+		return tx.PutSlot(old[oldFolder])
+	}); err != nil {
+		t.Fatal(err)
+	}
+	task := scheduledTaskServer{runtime: rt}
+	run := func(reseed, dry bool) {
+		t.Helper()
+		input, _ := structpb.NewStruct(map[string]any{"reseed_slots": reseed, "dry_run": dry, "scope": "tmdb:123"})
+		res, err := task.Run(ctx, &pluginv1.RunScheduledTaskRequest{TaskKey: "reconcile", Input: input})
+		if err != nil || !res.GetOutput().GetFields()["complete"].GetBoolValue() {
+			t.Fatal(err, res)
+		}
+	}
+	// The version marker prevents another automatic reset. Reconcile
+	// normally, then compare a reseed preview against the saved ledger.
+	run(false, false)
+	run(true, true)
+	if slots, _ = store.Slots(); slots[oldFolder].Slug != "Stale" {
+		t.Fatal(slots)
+	}
+	run(true, false)
+	if slots, _ = store.Slots(); slots[oldFolder].Slug == "Stale" || slots[other].Number != 44 {
+		t.Fatal(slots)
+	}
+	admin := adminServer{runtime: rt}
+	post := func(body string, status int32) {
+		t.Helper()
+		res, err := admin.Handle(ctx, &pluginv1.HandleHTTPRequest{Method: "POST", Path: "/slots/reseed", Body: []byte(body)})
+		if err != nil || res.GetStatusCode() != status {
+			t.Fatal(res, err)
+		}
+	}
+	post(`{"scope":"bad"}`, 400)
+	post(`{"scope":null}`, 400)
+	post(`{"scpoe":"tmdb:"}`, 400)
+	post(`{"scope":"tmdb:"}`, 200)
+	if slots, _ = store.Slots(); slots[other].Number != 0 || slots[group] != old[group] || slots[series] != old[series] {
+		t.Fatal(slots)
+	}
+	post("", 200)
+	if slots, _ = store.Slots(); len(slots) != 1 || slots[oldFolder].Slug == "" {
+		t.Fatal(slots)
+	}
+}
+
+func TestTMDBLiveResolutionAndResume(t *testing.T) {
+	cfg, calls, _ := apothecaryFixture(t)
+	ctx := t.Context()
+	inst, err := openConfiguredState(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := &runtimeServer{engine: inst.engine, client: inst.client, reconciler: inst.reconciler, cfg: cfg}
+	server := metadataServer{runtime: rt}
+	live, err := server.GetEpisodes(ctx, &pluginv1.GetEpisodesRequest{SeriesProviderId: "series:46", SeasonNumber: 1})
+	if err != nil || len(live.GetEpisodes()) != 24 || live.Episodes[0].Title != "Chapter 1" {
+		t.Fatal(err, live)
+	}
+	if _, err := inst.engine.Step(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	key := state.SlotKey{Scope: "tmdb:123", Kind: state.Folder}
+	store := inst.reconciler.Store()
+	if err := store.Update(ctx, func(tx *state.Tx) error { return tx.PutSlot(state.Slot{SlotKey: key, Slug: "Pinned"}) }); err != nil {
+		t.Fatal(err)
+	}
+	scope := key.Scope
+	out, err := inst.engine.StepWithReseed(ctx, time.Second, false, &scope)
+	if err != nil || out.Complete {
+		t.Fatal(out.Phase, err)
+	}
+	if pins, err := store.Slots(); err != nil || pins[key].Slug != "Pinned" {
+		t.Fatal(pins, err)
+	}
+	if err := inst.reconciler.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The continuation has no new task input. It must honor the original
+	// scope and use the checkpointed show rather than reading it again.
+	inst, err = openConfiguredState(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.reconciler.Close()
+	out, err = inst.engine.Step(ctx, 0)
+	if err != nil || !out.Complete || out.Plan.Slots[key].Slug != apothecary+" (2023)" || calls.Load() != 3 {
+		t.Fatal(out.Phase, err, out.Plan.Slots, calls.Load())
+	}
+}

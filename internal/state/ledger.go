@@ -71,8 +71,8 @@ func (tx *Tx) Slots(scope string) ([]Slot, error) {
 // UpdateSlots releases replaced ordering keys before writing their successors.
 // The ledger requires a unique number per scope and kind, even within a transaction.
 func (tx *Tx) UpdateSlots(prior, next SlotLedger) error {
-	for key := range prior {
-		if _, keep := next[key]; !keep {
+	for key, old := range prior {
+		if updated, keep := next[key]; !keep || old.Number != updated.Number {
 			if err := tx.DeleteSlot(key); err != nil {
 				return err
 			}

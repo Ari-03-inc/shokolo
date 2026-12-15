@@ -29,6 +29,19 @@ func (v *View) RemoteImageURL(id string) string {
 				}
 			}
 		}
+		for _, show := range v.Snapshot.TMDBShows {
+			add(show.Images)
+		}
+		for _, seasons := range v.Snapshot.TMDBSeasons {
+			for _, s := range seasons {
+				add(s.Images)
+			}
+		}
+		for _, episodes := range v.Snapshot.TMDBEpisodes {
+			for _, ep := range episodes {
+				add(ep.Images)
+			}
+		}
 		for _, g := range v.Snapshot.Groups {
 			add(g.Images)
 		}
@@ -57,6 +70,7 @@ func digest(value any) (string, error) {
 // order and concurrent fetch completion cannot produce false drift.
 func fingerprints(snapshot shoko.Snapshot, plan topology.Plan, posters map[int]shoko.ShowPoster) (map[string]fingerprint, error) {
 	type item struct {
+		TMDB     *shoko.TMDBBundle `json:",omitempty"`
 		Group    shoko.Group
 		Poster   shoko.ShowPoster
 		Seasons  map[int]string
@@ -85,6 +99,10 @@ func fingerprints(snapshot shoko.Snapshot, plan topology.Plan, posters map[int]s
 			if !token.IsMovie() {
 				layout := plan.Layouts[topology.Scope(token)]
 				it.Seasons = layout.SeasonTitles(group, false)
+				if id := token.TMDBShowID; id > 0 {
+					b := snapshot.TMDBBundle(id)
+					it.TMDB = &b
+				}
 			}
 			items[marker] = it
 		}
@@ -149,7 +167,9 @@ func (e *Engine) prepareMetadata(ctx context.Context, snapshot shoko.Snapshot, p
 		if e.refreshMetadata {
 			now := time.Now()
 			for marker, current := range next {
-				if old, ok := prior[marker]; ok && old.Paths == current.Paths && old.Metadata != current.Metadata {
+				// TMDB ownership survives a rename or a season move. Silo
+				// can retain the same show across both changes.
+				if old, ok := prior[marker]; ok && old != current && (old.Paths == current.Paths || identity.Parse(marker).TMDBShowID > 0) {
 					if err := tx.ScheduleRefresh(marker, now, time.Minute, 10*time.Minute, time.Time{}); err != nil {
 						return err
 					}

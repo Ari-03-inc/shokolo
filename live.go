@@ -624,9 +624,9 @@ func describeShows(root string, snapshot shoko.Snapshot, plan topology.Plan) vfs
 		segment := filepath.Base(entry.ItemDir)
 		titles := make([]string, 0, 3)
 		if owner.TMDBShowID > 0 {
-			main := plan.Layouts[topology.Scope(owner)].MainSeries()
-			if main.Name != "" {
-				titles = append(titles, main.Name)
+			title, _ := plan.Layouts[topology.Scope(owner)].TitleYear(shoko.Group{})
+			if title != "" {
+				titles = append(titles, title)
 			}
 		}
 		if group, ok := snapshot.Groups[owner.GroupID]; ok && group.Name != "" {

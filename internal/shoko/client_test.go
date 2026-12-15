@@ -103,7 +103,9 @@ func TestAnimeMetadataAirYear(t *testing.T) {
 		want     int
 	}{
 		{name: "date", metadata: &AnimeMetadata{AirDate: "2014-07-06"}, want: 2014},
-		{name: "invalid", metadata: &AnimeMetadata{AirDate: "2014"}, want: 0},
+		{name: "year", metadata: &AnimeMetadata{AirDate: "2014"}, want: 2014},
+		{name: "month", metadata: &AnimeMetadata{AirDate: "2014-07"}, want: 2014},
+		{name: "invalid", metadata: &AnimeMetadata{AirDate: "2014-13"}, want: 0},
 		{name: "missing", metadata: nil, want: 0},
 	}
 	for _, tt := range tests {
@@ -680,5 +682,89 @@ func TestRemoteImageOnlyAcceptsPublicHTTPS(t *testing.T) {
 		if img.RemoteURL != want {
 			t.Fatal(url, img.RemoteURL)
 		}
+	}
+}
+
+func TestTMDBBundleQueriesAndPagination(t *testing.T) {
+	for _, order := range []string{"shoko_preferred", "aired"} {
+		t.Run(order, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				path := strings.TrimPrefix(r.URL.Path, "/api/v3/TMDB/Show/12")
+				if path == "/Episode/CrossReferences" {
+					if q.Has("alternateOrderingID") || q.Has("include") {
+						t.Error(r.URL)
+					}
+				} else if order == "aired" && q.Get("alternateOrderingID") != "default" || order == "shoko_preferred" && q.Has("alternateOrderingID") {
+					t.Error(r.URL)
+				}
+				if path == "" {
+					if q.Get("include") != "Titles,Overviews,Images,ContentRatings,Studios" {
+						t.Error(r.URL)
+					}
+					fmt.Fprint(w, `{"ID":12,"TvdbID":55,"Studios":[{"Name":"Studio"}]}`)
+					return
+				}
+				page := q.Get("page")
+				if page != "1" && page != "2" {
+					t.Error(r.URL)
+					http.Error(w, "bad", 400)
+					return
+				}
+				size := "1000"
+				var item string
+				switch path {
+				case "/Season":
+					size = "100"
+					item = fmt.Sprintf(`{"ID":"opaque%s","SeasonNumber":%s}`, page, page)
+				case "/Episode":
+					if q.Get("includeHidden") != "false" {
+						t.Error(r.URL)
+					}
+					item = fmt.Sprintf(`{"ID":%s,"SeasonID":"opaque%s","TvdbEpisodeID":99,"Runtime":"00:23:30"}`, page, page)
+				case "/Episode/CrossReferences":
+					item = fmt.Sprintf(`{"AnidbEpisodeID":11,"TmdbEpisodeID":%s,"Index":%s,"Rating":"UserVerified"}`, page, page)
+				default:
+					t.Error(r.URL)
+				}
+				if q.Get("pageSize") != size || path != "/Episode/CrossReferences" && q.Get("include") != "Titles,Overviews,Images" {
+					t.Error(r.URL)
+				}
+				fmt.Fprintf(w, `{"List":[%s],"Total":2}`, item)
+			}))
+			defer server.Close()
+			c, _ := NewClient(Config{BaseURL: server.URL, APIKey: "key"})
+			b, err := c.TMDBBundle(t.Context(), 12, order)
+			if err != nil || len(b.Seasons) != 2 || len(b.Episodes) != 2 || len(b.XRefs) != 2 ||
+				b.Seasons[1].ID != "opaque2" || b.Episodes[1].Runtime != 23 || b.XRefs[1].TmdbEpisodeID != 2 ||
+				*b.Show.TvdbID != 55 || b.Show.Studios[0].Name != "Studio" {
+				t.Fatal(b, err)
+			}
+		})
+	}
+}
+
+func TestMissingTMDBBundle(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch strings.TrimPrefix(r.URL.Path, "/api/v3/TMDB/Show/42") {
+		case "":
+			http.NotFound(w, r)
+		case "/Season":
+			fmt.Fprint(w, `{"Total":0,"List":null}`)
+		case "/Episode":
+			w.WriteHeader(http.StatusNoContent)
+		case "/Episode/CrossReferences":
+			fmt.Fprint(w, "[]")
+		default:
+			http.Error(w, "unavailable", 503)
+		}
+	}))
+	defer server.Close()
+	c, _ := NewClient(Config{BaseURL: server.URL, APIKey: "test"})
+	if b, err := c.TMDBBundle(t.Context(), 42, "aired"); err != nil || b.Show.ID != 0 || len(b.Seasons)+len(b.Episodes)+len(b.XRefs) != 0 {
+		t.Fatal(b, err)
+	}
+	if _, err := c.TMDBBundle(t.Context(), 43, "aired"); err == nil {
+		t.Fatal("server outage mistaken for a missing show")
 	}
 }

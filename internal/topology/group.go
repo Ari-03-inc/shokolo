@@ -16,6 +16,7 @@ import (
 // A layout is the published numbering for one show. A series may own
 // several seasons, and gaps may belong to retired seasons.
 type GroupLayout struct {
+	TMDB           *TMDBLayout
 	MergedSeries   map[int]bool
 	OrderedMembers []shoko.Series
 	Seasons        []Season
@@ -43,7 +44,7 @@ func (l GroupLayout) SeasonNumber(seriesID int) int {
 		return 1
 	}
 	for _, season := range l.Seasons {
-		if season.SeriesID == seriesID {
+		if season.SeriesID == seriesID || (l.TMDB != nil && slices.Contains(l.TMDB.Seasons[season.Number].SeriesIDs, seriesID)) {
 			return season.Number
 		}
 	}
@@ -227,19 +228,11 @@ func (plan *planBuilder) buildGroupLayouts(snapshot shoko.Snapshot, policy Polic
 		}
 	}
 	shows := make(map[string][]shoko.Series)
-	scopeGroups := make(map[string]map[int]struct{})
-	addSource := func(scope string, gid int) {
-		if scopeGroups[scope] == nil {
-			scopeGroups[scope] = make(map[int]struct{})
-		}
-		scopeGroups[scope][gid] = struct{}{}
-	}
 	for _, gid := range slices.Sorted(maps.Keys(snapshot.GroupSeries)) {
 		for _, id := range snapshot.GroupSeries[gid] {
 			if series, ok := snapshot.Series[id]; ok && plan.seriesGroups[id] == gid && !plan.filtered[id] && !IsMovie(series) {
 				scope := Scope(policy.owner(series, gid))
 				shows[scope] = append(shows[scope], series)
-				addSource(scope, gid)
 			}
 		}
 	}
@@ -250,36 +243,38 @@ func (plan *planBuilder) buildGroupLayouts(snapshot shoko.Snapshot, policy Polic
 		}
 		scope := Scope(policy.owner(series, 0))
 		shows[scope] = append(shows[scope], series)
-		addSource(scope, 0)
 	}
 	scopes := slices.Sorted(maps.Keys(shows))
 	seeds := make(map[string]string, len(scopes))
 	for _, scope := range scopes {
 		members := shows[scope]
-		if strings.HasPrefix(scope, "tmdb:") && len(scopeGroups[scope]) > 1 {
-			// Members merged from separate Shoko groups arrive in group-ID
-			// (import) order rather than broadcast order; seed by air date.
-			orderMembers(members, "release_date")
+		owner, _, _ := identity.ParseProviderID(scope)
+		var layout GroupLayout
+		var diagnostics []Diagnostic
+		var err error
+		if id := owner.TMDBShowID; id > 0 {
+			layout, diagnostics, err = r.compileTMDB(scope, members, episodes, snapshot.TMDBBundle(id), policy.TitleLanguage)
+		} else {
+			layout, diagnostics, err = r.compile(scope, members, episodes, snapshot.SeriesOrderings, local, policy)
 		}
-		layout, diagnostics, err := r.compile(scope, members, episodes, snapshot.SeriesOrderings, local, policy)
 		if err != nil {
 			return err
 		}
 		plan.Layouts[scope] = layout
 		plan.Diagnostics = append(plan.Diagnostics, diagnostics...)
-		owner, _, _ := identity.ParseProviderID(scope)
-		gid := owner.GroupID
-		title, year := ShowTitleYear(snapshot.Groups[gid], layout.OrderedMembers)
+		title, year := layout.TitleYear(snapshot.Groups[owner.GroupID])
 		seeds[scope] = cleanSegment(rootSegment(title, year))
 	}
 	r.folders(scopes, seeds, policy.PriorSlots)
-	kept := plan.Entries[:0]
+	kept := make([]Entry, 0, len(plan.Entries))
 	for _, e := range plan.Entries {
 		if e.Kind == KindEpisode {
 			owner := policy.owner(snapshot.Series[e.ShokoSeriesID], e.ShokoGroupID)
 			e.ShokoGroupID, e.TMDBShowID = owner.GroupID, owner.TMDBShowID
 			scope := Scope(owner)
-			pos, ok := plan.Layouts[scope].Positions[EpisodeKey{e.ShokoSeriesID, e.ShokoEpisodeID}]
+			layout := plan.Layouts[scope]
+			key := EpisodeKey{e.ShokoSeriesID, e.ShokoEpisodeID}
+			pos, ok := layout.Positions[key]
 			if !ok {
 				plan.Diagnostics = append(plan.Diagnostics, Diagnostic{
 					FileID: e.ShokoFileID, Severity: "warning",
@@ -289,6 +284,14 @@ func (plan *planBuilder) buildGroupLayouts(snapshot shoko.Snapshot, policy Polic
 			}
 			e.SeasonNumber, e.EpisodeNumber = pos.Season, pos.Number
 			e.ItemDir = SeriesRoot + "/" + r.slots[state.SlotKey{Scope: scope, Kind: state.Folder}].Slug
+			if layout.TMDB != nil {
+				for _, extra := range layout.TMDB.Additional[key] {
+					copy := e
+					copy.SeasonNumber, copy.EpisodeNumber = extra.Season, extra.Number
+					copy.StableKey += fmt.Sprintf("/tmdb:%d", layout.TMDB.Episodes[extra].Episode.ID)
+					kept = append(kept, copy)
+				}
+			}
 		}
 		kept = append(kept, e)
 	}
@@ -296,8 +299,22 @@ func (plan *planBuilder) buildGroupLayouts(snapshot shoko.Snapshot, policy Polic
 	return nil
 }
 
+func (l GroupLayout) TitleYear(group shoko.Group) (string, int) {
+	if l.TMDB != nil {
+		return l.TMDB.Title, l.TMDB.Year
+	}
+	return ShowTitleYear(group, l.OrderedMembers)
+}
+
 // MainSeries uses the same representative as a show without a Shoko group title.
 func (l GroupLayout) MainSeries() shoko.Series {
+	if l.TMDB != nil {
+		for _, s := range l.OrderedMembers {
+			if !specialSeries(s) {
+				return s
+			}
+		}
+	}
 	var first shoko.Series
 	for _, s := range l.OrderedMembers {
 		if first.IDs.ID == 0 || (s.AniDB.AirYear() > 0 && (first.AniDB.AirYear() == 0 || airedBefore(s, first))) {

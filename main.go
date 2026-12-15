@@ -242,7 +242,8 @@ func openConfiguredState(cfg config.Connection, preview bool) (configuredState, 
 		return configuredState{}, err
 	}
 	engine, err := reconcile.New(reconcile.Config{
-		StructureMode: cfg.StructureMode, SeasonOrdering: cfg.SeasonOrdering, MergeSeasons: cfg.MergeSeasons,
+		StructureMode: cfg.StructureMode, TMDBOrdering: cfg.TMDBOrdering, TitleLanguage: cfg.TitleLanguage,
+		SeasonOrdering: cfg.SeasonOrdering, MergeSeasons: cfg.MergeSeasons,
 		Client:           client,
 		Reconciler:       reconciler,
 		ManagedFolderMap: cfg.ManagedFolderMap,
@@ -509,7 +510,7 @@ func (s *runtimeServer) engineState() (*reconcile.Engine, error) {
 	return s.engine, nil
 }
 
-func (s *runtimeServer) plan(ctx context.Context) (topology.Plan, *vfs.Reconciler, error) {
+func (s *runtimeServer) plan(ctx context.Context, scope *string) (topology.Plan, *vfs.Reconciler, error) {
 	s.mu.RLock()
 	engine, reconciler := s.engine, s.reconciler
 	err := s.notConfiguredLocked(engine != nil)
@@ -517,7 +518,7 @@ func (s *runtimeServer) plan(ctx context.Context) (topology.Plan, *vfs.Reconcile
 	if err != nil {
 		return topology.Plan{}, nil, err
 	}
-	plan, err := engine.Preview(ctx)
+	plan, err := engine.PreviewWithReseed(ctx, scope)
 	return plan, reconciler, err
 }
 
@@ -562,25 +563,6 @@ func (s *runtimeServer) showMembers(ctx context.Context, client *shoko.Client, t
 	return members, nil
 }
 
-func (s *metadataServer) tmdbMetadata(ctx context.Context, client *shoko.Client, cfg config.Connection, token identity.Token, language string, details bool) (*pluginv1.MetadataItem, error) {
-	members, err := s.runtime.showMembers(ctx, client, token)
-	if err != nil || len(members) == 0 {
-		return nil, err
-	}
-	main := (topology.GroupLayout{OrderedMembers: members}).MainSeries()
-	item := seriesMetadata(main, "series")
-	item.ProviderId = topology.Scope(token)
-	item.ProviderIds = idsStruct(map[string]string{"tmdb": strconv.Itoa(token.TMDBShowID), "shoko_tmdb": strconv.Itoa(token.TMDBShowID)})
-	if details {
-		if err := addShowDetails(ctx, client, item, members, main.IDs.ID, s.clock(), cfg); err != nil {
-			return nil, err
-		}
-		setTitleLanguage(item, language, main)
-	}
-	localizeSeries(item, main, cfg)
-	return item, nil
-}
-
 func (s *metadataServer) Search(ctx context.Context, req *pluginv1.SearchMetadataRequest) (*pluginv1.SearchMetadataResponse, error) {
 	providerIDs := stringMap(req.GetProviderIds())
 	token := requestToken(providerIDs, providerIDs["_filepath"], req.GetQuery())
@@ -607,6 +589,9 @@ func (s *metadataServer) Search(ctx context.Context, req *pluginv1.SearchMetadat
 		itemType = "movie"
 	}
 	if itemType == "episode" && token.EpisodeID > 0 {
+		if item := s.runtime.publishedEpisode(token, cmp.Or(providerIDs["_filepath"], req.GetQuery()), cfg); item != nil {
+			return searchResponse(item), nil
+		}
 		episode, err := client.Episode(ctx, token.EpisodeID)
 		if err != nil {
 			return nil, err
@@ -614,15 +599,18 @@ func (s *metadataServer) Search(ctx context.Context, req *pluginv1.SearchMetadat
 		item := s.episodeMetadata(ctx, client, episode, token.FileID, cfg)
 		return searchResponse(item), nil
 	}
-	if !movie && token.TMDBShowID > 0 {
-		item, err := s.tmdbMetadata(ctx, client, cfg, token, "", false)
+	if !movie {
+		v, err := s.runtime.resolveTMDB(ctx, client, cfg, token)
 		if err != nil {
 			return nil, err
 		}
-		if item == nil {
-			return &pluginv1.SearchMetadataResponse{}, nil
+		if v != nil {
+			item, err := s.tmdbMetadata(ctx, client, cfg, v, "", false)
+			if err != nil {
+				return nil, err
+			}
+			return searchResponse(item), nil
 		}
-		return searchResponse(item), nil
 	}
 	if !movie && token.GroupID > 0 {
 		group, err := client.Group(ctx, token.GroupID)
@@ -680,18 +668,27 @@ func (s *metadataServer) GetMetadata(ctx context.Context, req *pluginv1.GetMetad
 		if episodeID == 0 {
 			return &pluginv1.GetMetadataResponse{}, nil
 		}
+		if item := s.runtime.publishedEpisode(token, cmp.Or(req.GetFilePath(), providerIDs["_filepath"]), cfg); item != nil {
+			return &pluginv1.GetMetadataResponse{Item: item}, nil
+		}
 		episode, err := client.Episode(ctx, episodeID)
 		if err != nil {
 			return nil, err
 		}
 		return &pluginv1.GetMetadataResponse{Item: s.episodeMetadata(ctx, client, episode, token.FileID, cfg)}, nil
 	}
-	if !movie && token.TMDBShowID > 0 {
-		item, err := s.tmdbMetadata(ctx, client, cfg, token, req.GetLanguage(), true)
+	if !movie {
+		v, err := s.runtime.resolveTMDB(ctx, client, cfg, token)
 		if err != nil {
 			return nil, err
 		}
-		return &pluginv1.GetMetadataResponse{Item: item}, nil
+		if v != nil {
+			item, err := s.tmdbMetadata(ctx, client, cfg, v, req.GetLanguage(), true)
+			if err != nil {
+				return nil, err
+			}
+			return &pluginv1.GetMetadataResponse{Item: item}, nil
+		}
 	}
 	if !movie && token.GroupID > 0 {
 		group, err := client.Group(ctx, token.GroupID)
@@ -758,9 +755,16 @@ func (s *metadataServer) GetSeasons(ctx context.Context, req *pluginv1.GetSeason
 		return nil, err
 	}
 	providerIDs := stringMap(req.GetProviderIds())
-	token := requestToken(providerIDs, req.GetSeriesProviderId())
+	token := requestToken(providerIDs, req.GetSeriesProviderId(), providerIDs["_filepath"])
 	if token.IsMovie() {
 		return &pluginv1.GetSeasonsResponse{}, nil
+	}
+	v, err := s.runtime.resolveTMDB(ctx, client, cfg, token)
+	if err != nil {
+		return nil, err
+	}
+	if v != nil {
+		return v.seasons(cfg), nil
 	}
 	layout, _, err := s.runtime.seasonMembers(ctx, client, token, seasonList)
 	if err != nil {
@@ -775,14 +779,7 @@ func (s *metadataServer) GetSeasons(ctx context.Context, req *pluginv1.GetSeason
 		}
 		poster = s.runtime.specialsPoster(ctx, client, token.GroupID)
 	}
-	response := seasonRecords(group, layout, poster, cfg)
-	if token.TMDBShowID > 0 {
-		for _, record := range response.Seasons {
-			record.ProviderId = identity.FormatProviderID("tmdb", token.TMDBShowID, int(record.SeasonNumber))
-			record.ProviderIds.Fields["shoko_tmdb"] = structpb.NewStringValue(strconv.Itoa(token.TMDBShowID))
-		}
-	}
-	return response, nil
+	return seasonRecords(group, layout, poster, cfg), nil
 }
 
 func (s *metadataServer) GetEpisodes(ctx context.Context, req *pluginv1.GetEpisodesRequest) (*pluginv1.GetEpisodesResponse, error) {
@@ -790,9 +787,23 @@ func (s *metadataServer) GetEpisodes(ctx context.Context, req *pluginv1.GetEpiso
 	if err != nil {
 		return nil, err
 	}
-	token := requestToken(stringMap(req.GetProviderIds()), req.GetSeriesProviderId())
+	providerIDs := stringMap(req.GetProviderIds())
+	token := requestToken(providerIDs, req.GetSeriesProviderId(), providerIDs["_filepath"])
 	response := &pluginv1.GetEpisodesResponse{}
 	if token.IsMovie() {
+		return response, nil
+	}
+	v, err := s.runtime.resolveTMDB(ctx, client, cfg, token)
+	if err != nil {
+		return nil, err
+	}
+	if v != nil {
+		for pos := range v.layout.TMDB.Episodes {
+			if pos.Season == int(req.GetSeasonNumber()) {
+				response.Episodes = append(response.Episodes, v.episode(pos, cfg))
+			}
+		}
+		sort.Slice(response.Episodes, func(i, j int) bool { return response.Episodes[i].EpisodeNumber < response.Episodes[j].EpisodeNumber })
 		return response, nil
 	}
 	layout, episodes, err := s.runtime.seasonMembers(ctx, client, token, episodeList)
@@ -829,7 +840,7 @@ func (s *metadataServer) GetEpisodes(ctx context.Context, req *pluginv1.GetEpiso
 }
 
 func (s *metadataServer) GetImages(ctx context.Context, req *pluginv1.GetImagesRequest) (*pluginv1.GetImagesResponse, error) {
-	_, client, _, err := s.runtime.state()
+	cfg, client, _, err := s.runtime.state()
 	if err != nil {
 		return nil, err
 	}
@@ -849,34 +860,19 @@ func (s *metadataServer) GetImages(ctx context.Context, req *pluginv1.GetImagesR
 	groupID := positiveID(providerIDs["shoko_group"])
 	seriesID := positiveID(providerIDs["shoko_series"])
 	owner, season, _ := identity.ParseProviderID(req.GetProviderId())
-	if token.TMDBShowID > 0 {
-		layout, _, err := s.runtime.seasonMembers(ctx, client, token, seasonArtwork)
-		if err != nil {
-			return nil, err
-		}
-		if len(layout.OrderedMembers) == 0 {
-			return &pluginv1.GetImagesResponse{}, nil
-		}
+	v, err := s.runtime.resolveTMDB(ctx, client, cfg, token)
+	if err != nil {
+		return nil, err
+	}
+	if v != nil {
 		if req.SeasonNumber != nil {
 			n := int(*req.SeasonNumber)
 			season = &n
 		}
 		if season == nil {
-			return imageRecords(layout.MainSeries().Images), nil
+			return imageRecords(v.images(nil)), nil
 		}
-		if *season == 0 {
-			return seasonImageRecords(layout.MainSeries().Images, 0), nil
-		}
-		for _, slot := range layout.Seasons {
-			if slot.Number == *season {
-				for _, m := range layout.OrderedMembers {
-					if m.IDs.ID == slot.SeriesID {
-						return seasonImageRecords(m.Images, *season), nil
-					}
-				}
-			}
-		}
-		return &pluginv1.GetImagesResponse{}, nil
+		return seasonImageRecords(v.images(season), *season), nil
 	}
 	if groupID == 0 && seriesID == 0 {
 		groupID, seriesID = owner.GroupID, owner.SeriesID
@@ -1142,6 +1138,15 @@ func (s *scheduledTaskServer) Run(ctx context.Context, req *pluginv1.RunSchedule
 	input := req.GetInput().AsMap()
 	dryRun, _ := input["dry_run"].(bool)
 	force, _ := input["force_mass_delete"].(bool)
+	var reseed *string
+	if enabled, _ := input["reseed_slots"].(bool); enabled {
+		scope, ok := input["scope"].(string)
+		_, provided := input["scope"]
+		if (provided && !ok) || !reconcile.ValidReseedScope(scope) {
+			return nil, errors.New("shokolo: invalid slot scope")
+		}
+		reseed = &scope
+	}
 	if !dryRun {
 		if err := s.runtime.takeBackgroundCrawlError(); err != nil && !(force && errors.Is(err, vfs.ErrMassDeletionBlocked)) {
 			return nil, err
@@ -1155,7 +1160,7 @@ func (s *scheduledTaskServer) Run(ctx context.Context, req *pluginv1.RunSchedule
 	filesFetched, seriesFetched, episodesFetched := 0, 0, 0
 	if dryRun {
 		var reconciler *vfs.Reconciler
-		plan, reconciler, err = s.runtime.plan(ctx)
+		plan, reconciler, err = s.runtime.plan(ctx, reseed)
 		if err != nil {
 			return nil, err
 		}
@@ -1170,13 +1175,16 @@ func (s *scheduledTaskServer) Run(ctx context.Context, req *pluginv1.RunSchedule
 		}
 		var outcome reconcile.Outcome
 		if s.runtime.backgroundCrawlRunning() {
+			if reseed != nil {
+				return nil, reconcile.ErrCrawlPending
+			}
 			phase = "background"
 		} else {
 			budget := s.stepBudget
 			if budget == 0 {
 				budget = scheduledStepBudget
 			}
-			outcome, err = engine.StepWith(ctx, budget, force)
+			outcome, err = engine.StepWithReseed(ctx, budget, force, reseed)
 			if err != nil {
 				return nil, err
 			}
@@ -1620,10 +1628,14 @@ func requestToken(providerIDs map[string]string, paths ...string) identity.Token
 		if !first.Valid() {
 			first = t
 		}
+		first.TMDBShowID = cmp.Or(first.TMDBShowID, t.TMDBShowID)
+		first.EpisodeID = cmp.Or(first.EpisodeID, t.EpisodeID)
 		first.SeriesID = cmp.Or(first.SeriesID, t.SeriesID)
 		first.FileID = cmp.Or(first.FileID, t.FileID)
 	}
 	if first.Valid() {
+		first.TMDBShowID = cmp.Or(first.TMDBShowID, positiveID(providerIDs["shoko_tmdb"]))
+		first.EpisodeID = cmp.Or(first.EpisodeID, positiveID(providerIDs["shoko_episode"]))
 		first.MovieID = positiveID(providerIDs["shoko_movie"])
 		first.FileID = cmp.Or(first.FileID, positiveID(providerIDs["shoko_file"]))
 		first.SeriesID = cmp.Or(first.SeriesID, positiveID(providerIDs["shoko_series"]))
@@ -1999,12 +2011,16 @@ func (s *metadataServer) episodeMetadata(ctx context.Context, client *shoko.Clie
 			}
 		}
 	}
-	// MetadataItem lacks EpisodeRecord's StillPath and AirDate fields.
+	return episodeItem(r, episode.Name)
+}
+
+// MetadataItem lacks EpisodeRecord's StillPath and AirDate fields.
+func episodeItem(r *pluginv1.EpisodeRecord, original string) *pluginv1.MetadataItem {
 	return &pluginv1.MetadataItem{
 		ProviderId:       r.ProviderId,
 		ItemType:         "episode",
 		Title:            r.Title,
-		OriginalTitle:    episode.Name,
+		OriginalTitle:    original,
 		Overview:         r.Overview,
 		TitleLanguage:    r.TitleLanguage,
 		OverviewLanguage: r.OverviewLanguage,

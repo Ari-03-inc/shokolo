@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -281,5 +282,39 @@ func TestStepKeepsShokoGroupOrder(t *testing.T) {
 	}
 	if len(outcome.Plan.Entries) != 1 || outcome.Plan.Entries[0].SeasonNumber != 2 {
 		t.Fatalf("entries = %#v, want the OVA in season 2", outcome.Plan.Entries)
+	}
+}
+
+func TestTMDBPhaseRetriesOnlyUnfinishedShows(t *testing.T) {
+	var first, second atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v3/TMDB/Show/1":
+			first.Add(1)
+			fmt.Fprint(w, `{"ID":1}`)
+		case "/api/v3/TMDB/Show/2":
+			if second.Add(1) == 1 {
+				http.Error(w, "retry", http.StatusServiceUnavailable)
+				return
+			}
+			fmt.Fprint(w, `{"ID":2}`)
+		default:
+			fmt.Fprint(w, "[]")
+		}
+	}))
+	defer server.Close()
+	client, err := shoko.NewClient(shoko.Config{APIKey: "test", BaseURL: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := Engine{client: client, concurrency: 2, structureMode: "tmdb"}
+	c := engine.newState()
+	c.Phase = phaseTMDB
+	c.TMDBPending = []int{1, 2}
+	if err := engine.fetch(t.Context(), c); err == nil || len(c.TMDBPending) != 1 || c.TMDBPending[0] != 2 || c.TMDBShows[1].ID != 1 {
+		t.Fatal(c.TMDBPending, c.TMDBShows, err)
+	}
+	if err := engine.fetch(t.Context(), c); err != nil || len(c.TMDBPending) != 0 || c.TMDBShows[2].ID != 2 || first.Load() != 1 || second.Load() != 2 {
+		t.Fatal(c.TMDBPending, c.TMDBShows, err)
 	}
 }

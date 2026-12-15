@@ -115,15 +115,19 @@ Shokolo creates two folders under the configured VFS output root. Give each fold
 
 Set `structure_mode` before the first reconcile. Every mode keeps movies under `Movies/`.
 
-- `shoko_groups` (default) uses Shoko’s groups and their member order.
+- `shoko_groups` uses Shoko’s groups and their member order.
 - `anidb_anime` gives every non-movie series its own show under `Series/`.
-- `tmdb` combines series with the same single positive TMDB show ID, even across Shoko groups. The show has provider ID `tmdb:<id>` and filename marker `[Shoko TMDB=<id>]`. Missing and multiple links fall back to the Shoko group or standalone series.
+- `tmdb` (default) combines series with the same single positive TMDB show ID, even across Shoko groups. The show has provider ID `tmdb:<id>` and filename marker `[Shoko TMDB=<id>]`. Missing and multiple links fall back to the Shoko group or standalone series.
 
-The default `season_ordering` is `pinned_preferred`. Choose `release_date` to assign new slots by AniDB air date and then series ID, or `chronological` to follow Shoko prequel and sequel relations with the same date fallback. Only chronological mode requests relations. Existing slots stay pinned when ordering changes.
+In TMDB mode, Shokolo uses the show title, year, seasons and episode numbers from Shoko’s TMDB data. Several AniDB series can share one season. An OVA mapped to Specials goes in `Season 00`, as do unmapped OVAs and extras. The default `tmdb_ordering` of `shoko_preferred` follows the TMDB Episode Group selected in Shoko or aired order if none is selected. Choose `aired` to force standard TMDB numbering.
 
-Turn on `merge_seasons` (off by default) to number consecutive TV series at the start of a show as one continuous Season 01. Specials keep their Season 00 numbers. Shows with a multi-season preferred order keep their separate seasons. Turning merging off restores the underlying reservations.
+The first TMDB reconcile after upgrading to 0.2.0 automatically rebuilds old TMDB pins. To rebuild one show later, run **Reconcile Shokolo VFS** with `{"reseed_slots":true,"scope":"tmdb:91768"}`. Use `"tmdb:"` for all TMDB shows. Omitting the scope resets all reservations, including Shoko groups and standalone series. Add `"dry_run":true` to preview the change.
 
-**Series** skips films. OVAs, web series, TV specials and music videos stay in Series. Nested groups become their own shows. On Shoko 6, each regular group in a series’ preferred ordering gets its own season. Shoko 5 and episodes missing from the preferred order use AniDB numbering. If a preferred episode already has that number, the omitted episode takes the first free number in the same season. Specials, credits, trailers and other extras share `Season 00`. A special placed in a regular season also appears only once, in Specials.
+For Shoko groups and standalone series, the default `season_ordering` is `pinned_preferred`. Choose `release_date` to assign new slots by AniDB air date and then series ID, or `chronological` to follow Shoko prequel and sequel relations with the same date fallback. Only chronological mode requests relations. Existing slots stay pinned when ordering changes.
+
+For these layouts, turn on `merge_seasons` (off by default) to number consecutive TV series at the start of a show as one continuous Season 01. Specials keep their Season 00 numbers. Shows with a multi-season preferred order keep their separate seasons. Turning merging off restores the underlying reservations.
+
+**Series** skips films. OVAs, web series, TV specials and music videos stay in Series. For Shoko group layouts, nested groups become their own shows. On Shoko 6, each regular group in a series’ preferred ordering gets its own season. Shoko 5 and episodes missing from the preferred order use AniDB numbering. If a preferred episode already has that number, the omitted episode takes the first free number in the same season. Specials, credits, trailers and other extras share `Season 00`. A special placed in a regular season also appears only once, in Specials.
 
 Shokolo saves season numbers, Season 0 episode numbers and show folder names in SQLite. Switching between AniDB and a preferred ordering keeps the series’ first season number. Additional seasons and new prequels go at the end. Removing or hiding a series leaves its number reserved for its return. The first folder name uses the group title and the year of its preferred series, main series or earliest member. Editing the title or year later updates metadata while the folder stays in place. A removed show releases its folder name. If it returns after another show has claimed the name, Shokolo adds the returning show’s ID to its folder. Keep the state database when moving the library to preserve these assignments.
 
@@ -167,6 +171,7 @@ Silo administrators can request JSON under `/api/v2/plugin-content/plugins/{inst
 | `GET /plan/diff` | Current settings and pending slot edits applied to the committed snapshot, compared with owned media links |
 | `GET /diagnostics` | Undated shows, ambiguous types, orphaned extras, missing episode IDs or preferred positions, split files, variations and inaccessible links |
 | `GET /slots?scope=group:5` | Reservations for one scope. Omit the filter to see all slots. |
+| `POST /slots/reseed` | Reconcile with fresh reservations. Accepts an optional JSON body such as `{"scope":"tmdb:"}`. Without a scope all pins are rebuilt. |
 | `PUT /slots` | Change a season or special number, or release a tombstone |
 
 Append `?live=true` to the diff or diagnostics route to fetch fresh Shoko data, including new relations when switching to chronological order. The default diff avoids network and media directory scans. Diagnostics also checks files on disk.

@@ -15,7 +15,7 @@ func Review(snapshot shoko.Snapshot, plan Plan) []Diagnostic {
 	for _, scope := range slices.Sorted(maps.Keys(plan.Layouts)) {
 		owner, _, _ := identity.ParseProviderID(scope)
 		layout := plan.Layouts[scope]
-		if _, year := ShowTitleYear(snapshot.Groups[owner.GroupID], layout.OrderedMembers); year == 0 {
+		if _, year := layout.TitleYear(snapshot.Groups[owner.GroupID]); year == 0 {
 			issues = append(issues, Diagnostic{Code: "undated_show", Severity: "warning", SeriesID: layout.OrderedMembers[0].IDs.ID, Message: fmt.Sprintf("%s has no release year. Check the AniDB air date.", scope)})
 		}
 	}

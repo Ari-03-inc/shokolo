@@ -475,7 +475,29 @@ func (e *Engine) refreshGraph(ctx context.Context, state *crawlState, seriesToFe
 	for id := range fetchedSeries {
 		layoutIDs[id] = struct{}{}
 	}
-	return e.refreshLayouts(ctx, state, sortedSet(layoutIDs))
+	ids := sortedSet(layoutIDs)
+	if err := e.refreshLayouts(ctx, state, ids); err != nil {
+		return err
+	}
+	if e.structureMode == "tmdb" {
+		// Retire data for shows that lost their last series link.
+		active := make(map[int]bool)
+		for _, series := range state.Series {
+			if !topology.IsMovie(series) {
+				active[series.SingleTMDBShow()] = true
+			}
+		}
+		for id := range state.TMDBShows {
+			if !active[id] {
+				delete(state.TMDBShows, id)
+				delete(state.TMDBSeasons, id)
+				delete(state.TMDBEpisodes, id)
+				delete(state.TMDBEpisodeXRefs, id)
+			}
+		}
+		return e.refreshTMDB(ctx, state, linkedShows(state, ids))
+	}
+	return nil
 }
 
 // refreshSeries re-reads each series with its episodes and returns the groups
@@ -644,14 +666,18 @@ func groupSetOf(state *crawlState) map[int]struct{} {
 
 func stateSnapshot(state *crawlState) shoko.Snapshot {
 	return shoko.Snapshot{
-		SeriesTags:      maps.Clone(state.SeriesTags),
-		SeriesOrderings: maps.Clone(state.SeriesOrderings),
-		ManagedFolders:  cloneFolders(state.ManagedFolders),
-		Files:           append([]shoko.File(nil), state.Files...),
-		Series:          cloneSeries(state.Series),
-		Groups:          cloneGroups(state.Groups),
-		GroupSeries:     cloneGroupSeries(state.GroupSeries),
-		Episodes:        cloneEpisodes(state.Episodes),
+		TMDBShows:        maps.Clone(state.TMDBShows),
+		TMDBSeasons:      maps.Clone(state.TMDBSeasons),
+		TMDBEpisodes:     maps.Clone(state.TMDBEpisodes),
+		TMDBEpisodeXRefs: maps.Clone(state.TMDBEpisodeXRefs),
+		SeriesTags:       maps.Clone(state.SeriesTags),
+		SeriesOrderings:  maps.Clone(state.SeriesOrderings),
+		ManagedFolders:   cloneFolders(state.ManagedFolders),
+		Files:            append([]shoko.File(nil), state.Files...),
+		Series:           cloneSeries(state.Series),
+		Groups:           cloneGroups(state.Groups),
+		GroupSeries:      cloneGroupSeries(state.GroupSeries),
+		Episodes:         cloneEpisodes(state.Episodes),
 	}
 }
 
@@ -684,7 +710,7 @@ type fetched[T any] struct {
 // fetchAll looks up ids with at most limit requests in flight. A 404 is a
 // result, not an error, and so is a 403: Shoko leaves an entry the user may
 // not see out of its lists, so the VFS leaves it out too. Any other error
-// fails the whole call.
+// fails the call, returning completed lookups for checkpointing.
 func fetchAll[T any](ctx context.Context, limit int, ids []int, get func(context.Context, int) (T, error)) (map[int]fetched[T], error) {
 	results := make(map[int]fetched[T], len(ids))
 	if len(ids) == 0 {
@@ -704,7 +730,7 @@ func fetchAll[T any](ctx context.Context, limit int, ids []int, get func(context
 		case slots <- struct{}{}:
 		case <-ctx.Done():
 			wg.Wait()
-			return nil, ctx.Err()
+			return results, ctx.Err()
 		}
 		wg.Add(1)
 		go func(id int) {
@@ -726,15 +752,20 @@ func fetchAll[T any](ctx context.Context, limit int, ids []int, get func(context
 		}(id)
 	}
 	wg.Wait()
-	if firstErr != nil {
-		return nil, firstErr
-	}
-	return results, nil
+	return results, firstErr
 }
 
 // Plan returns the VFS plan for a snapshot, as a commit would build it.
 func (e *Engine) Plan(snapshot shoko.Snapshot) (topology.Plan, error) {
+	return e.planWithReseed(snapshot, nil)
+}
+
+func (e *Engine) planWithReseed(snapshot shoko.Snapshot, scope *string) (topology.Plan, error) {
 	prior, err := e.reconciler.Store().Slots()
+	if err != nil {
+		return topology.Plan{}, err
+	}
+	prior, _, err = e.effectivePrior(prior, scope)
 	if err != nil {
 		return topology.Plan{}, err
 	}
@@ -743,7 +774,7 @@ func (e *Engine) Plan(snapshot shoko.Snapshot) (topology.Plan, error) {
 
 func (e *Engine) plan(snapshot shoko.Snapshot, prior topology.SlotLedger) (topology.Plan, error) {
 	return topology.Build(snapshot, topology.Policy{
-		StructureMode: e.structureMode, SeasonOrdering: e.seasonOrdering, MergeSeasons: e.mergeSeasons,
+		StructureMode: e.structureMode, TitleLanguage: e.titleLanguage, SeasonOrdering: e.seasonOrdering, MergeSeasons: e.mergeSeasons,
 		PriorSlots: prior, IncludeTags: e.includeTags, ExcludeTags: e.excludeTags,
 		Mode:             topology.ModeAniDB,
 		VFSRoot:          e.reconciler.Root(),

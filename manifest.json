@@ -1,6 +1,6 @@
 {
   "plugin_id": "shokolo.shoko",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "checksum": "__CHECKSUM__",
   "silo_api_version": "v1",
   "supported_platforms": [
@@ -69,7 +69,27 @@
       "type": "scheduled_task.v1",
       "id": "reconcile",
       "display_name": "Reconcile Shokolo VFS",
-      "description": "Plans and reconciles plugin-owned Shokolo VFS links."
+      "description": "Reconcile VFS links. Set reseed_slots to true to rebuild pins, optionally limiting scope to a prefix (tmdb:) or a single show (tmdb:91768).",
+      "metadata": {
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "dry_run": {
+              "type": "boolean"
+            },
+            "force_mass_delete": {
+              "type": "boolean"
+            },
+            "reseed_slots": {
+              "type": "boolean",
+              "default": false
+            },
+            "scope": {
+              "type": "string"
+            }
+          }
+        }
+      }
     },
     {
       "type": "scan_source.v1",
@@ -201,7 +221,7 @@
       "key": "connection",
       "title": "Shokolo connection",
       "description": "Shoko connection and VFS path policy. The API key is encrypted by Silo.",
-      "json_schema": "{\"type\":\"object\",\"properties\":{\"base_url\":{\"type\":\"string\",\"format\":\"uri\",\"minLength\":1},\"image_mode\":{\"type\":\"string\",\"default\":\"local\",\"enum\":[\"local\",\"direct\",\"public_url\",\"s3\"]},\"image_base_url\":{\"type\":\"string\"},\"s3_endpoint\":{\"type\":\"string\"},\"s3_region\":{\"type\":\"string\"},\"s3_bucket\":{\"type\":\"string\"},\"s3_prefix\":{\"type\":\"string\"},\"s3_access_key_id\":{\"type\":\"string\"},\"s3_secret_access_key\":{\"type\":\"string\"},\"api_key\":{\"type\":\"string\",\"minLength\":1},\"vfs_root\":{\"type\":\"string\"},\"managed_folder_map\":{\"type\":\"string\",\"minLength\":2},\"live_updates\":{\"type\":\"boolean\"},\"emit_external_episode_ids\":{\"type\":\"boolean\",\"default\":true},\"title_language\":{\"type\":\"string\"},\"overview_language\":{\"type\":\"string\"},\"include_tags\":{\"type\":\"string\"},\"exclude_tags\":{\"type\":\"string\"},\"short_season_titles\":{\"type\":\"boolean\"},\"silo_base_url\":{\"type\":\"string\"},\"silo_api_key\":{\"type\":\"string\"},\"introdb_api_key\":{\"type\":\"string\"},\"animap\":{\"type\":\"boolean\"},\"state_dir\":{\"type\":\"string\"},\"theme_sync\":{\"type\":\"boolean\",\"default\":false},\"theme_write_back\":{\"type\":\"boolean\",\"default\":false},\"sync_sidecars\":{\"type\":\"boolean\",\"default\":true},\"structure_mode\":{\"type\":\"string\",\"default\":\"tmdb\",\"enum\":[\"tmdb\",\"shoko_groups\",\"anidb_anime\"]},\"season_ordering\":{\"type\":\"string\",\"default\":\"pinned_preferred\",\"enum\":[\"pinned_preferred\",\"release_date\",\"chronological\"]},\"merge_seasons\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"base_url\",\"api_key\",\"managed_folder_map\"],\"additionalProperties\":false}",
+      "json_schema": "{\"type\":\"object\",\"properties\":{\"base_url\":{\"type\":\"string\",\"format\":\"uri\",\"minLength\":1},\"image_mode\":{\"type\":\"string\",\"default\":\"local\",\"enum\":[\"local\",\"direct\",\"public_url\",\"s3\"]},\"image_base_url\":{\"type\":\"string\"},\"s3_endpoint\":{\"type\":\"string\"},\"s3_region\":{\"type\":\"string\"},\"s3_bucket\":{\"type\":\"string\"},\"s3_prefix\":{\"type\":\"string\"},\"s3_access_key_id\":{\"type\":\"string\"},\"s3_secret_access_key\":{\"type\":\"string\"},\"api_key\":{\"type\":\"string\",\"minLength\":1},\"vfs_root\":{\"type\":\"string\"},\"managed_folder_map\":{\"type\":\"string\",\"minLength\":2},\"live_updates\":{\"type\":\"boolean\"},\"emit_external_episode_ids\":{\"type\":\"boolean\",\"default\":true},\"title_language\":{\"type\":\"string\"},\"overview_language\":{\"type\":\"string\"},\"include_tags\":{\"type\":\"string\"},\"exclude_tags\":{\"type\":\"string\"},\"short_season_titles\":{\"type\":\"boolean\"},\"silo_base_url\":{\"type\":\"string\"},\"silo_api_key\":{\"type\":\"string\"},\"introdb_api_key\":{\"type\":\"string\"},\"animap\":{\"type\":\"boolean\"},\"state_dir\":{\"type\":\"string\"},\"theme_sync\":{\"type\":\"boolean\",\"default\":false},\"theme_write_back\":{\"type\":\"boolean\",\"default\":false},\"sync_sidecars\":{\"type\":\"boolean\",\"default\":true},\"structure_mode\":{\"type\":\"string\",\"default\":\"tmdb\",\"enum\":[\"tmdb\",\"shoko_groups\",\"anidb_anime\"]},\"season_ordering\":{\"type\":\"string\",\"default\":\"pinned_preferred\",\"enum\":[\"pinned_preferred\",\"release_date\",\"chronological\"]},\"merge_seasons\":{\"type\":\"boolean\",\"default\":false},\"tmdb_ordering\":{\"type\":\"string\",\"default\":\"shoko_preferred\",\"enum\":[\"shoko_preferred\",\"aired\"]}},\"required\":[\"base_url\",\"api_key\",\"managed_folder_map\"],\"additionalProperties\":false}",
       "required": true,
       "admin_form": {
         "fields": [
@@ -467,14 +487,14 @@
           {
             "key": "structure_mode",
             "label": "Library structure",
-            "description": "Choose how TV series share a show. Movies always stay in Movies/. TMDB shows (default) combines multi-season anime automatically even if Shoko keeps each season in its own group; Shoko groups follows your Shoko groups (enable Auto-Group Series in Shoko to combine sequels).",
+            "description": "Choose how TV series share a show. Movies always stay in Movies/.",
             "control": "ADMIN_FORM_CONTROL_SELECT",
             "default_value": "tmdb",
             "options": [
               {
                 "value": "tmdb",
                 "label": "TMDB shows",
-                "description": "Group TV seasons sharing a TMDB show link into Season 01, Season 02, etc. (falls back to Shoko groups/AniDB when unlinked)."
+                "description": "Use TMDB seasons, episodes and Specials across Shoko groups. Series without a unique TMDB show use their Shoko layout."
               },
               {
                 "value": "shoko_groups",
@@ -489,9 +509,26 @@
             ]
           },
           {
+            "key": "tmdb_ordering",
+            "label": "TMDB episode order",
+            "description": "Follow Shoko’s selected TMDB Episode Group or aired order by default. Choose Aired to always use TMDB’s standard order.",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "default_value": "shoko_preferred",
+            "options": [
+              {
+                "value": "shoko_preferred",
+                "label": "Shoko preferred"
+              },
+              {
+                "value": "aired",
+                "label": "Aired"
+              }
+            ]
+          },
+          {
             "key": "season_ordering",
             "label": "Season ordering",
-            "description": "Choose how new seasons are assigned. Existing slots stay pinned.",
+            "description": "Choose how new seasons are assigned outside TMDB shows. Existing slots stay pinned.",
             "control": "ADMIN_FORM_CONTROL_SELECT",
             "default_value": "pinned_preferred",
             "options": [
@@ -512,7 +549,7 @@
           {
             "key": "merge_seasons",
             "label": "Merge consecutive TV seasons",
-            "description": "Combine main TV series in Season 01 when preferred orders allow it.",
+            "description": "Outside TMDB shows, combine main TV series in Season 01 when preferred orders allow it.",
             "control": "ADMIN_FORM_CONTROL_SWITCH",
             "default_value": false
           }
@@ -550,6 +587,12 @@
       "id": "edit_slots",
       "method": "PUT",
       "path": "/slots",
+      "access": "admin"
+    },
+    {
+      "id": "reseed_slots",
+      "method": "POST",
+      "path": "/slots/reseed",
       "access": "admin"
     }
   ]
