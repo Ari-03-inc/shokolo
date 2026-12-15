@@ -252,18 +252,24 @@ func (v *tmdbView) seasons(cfg config.Connection) *pluginv1.GetSeasonsResponse {
 
 // Both forms of season identity come from GetSeasons. A bare show ID
 // cannot distinguish Specials from a request with no season number.
+func tmdbSeasonNumber(season *int, ids map[string]string) *int {
+	if season != nil {
+		return season
+	}
+	n, err := strconv.Atoi(ids["shoko_season"])
+	if err != nil || n < 0 {
+		return nil
+	}
+	return &n
+}
+
 func (v *tmdbView) seasonMetadata(cfg config.Connection, providerID string, ids map[string]string) *pluginv1.MetadataItem {
 	_, season, _ := identity.ParseProviderID(providerID)
-	n, err := strconv.Atoi(ids["shoko_season"])
-	if season != nil {
-		n = *season
-	} else if err != nil {
+	season = tmdbSeasonNumber(season, ids)
+	if season == nil || v.layout.TMDB.Seasons[*season] == nil {
 		return nil
 	}
-	if v.layout.TMDB.Seasons[n] == nil {
-		return nil
-	}
-	r := v.seasonRecord(n, cfg)
+	r := v.seasonRecord(*season, cfg)
 	return &pluginv1.MetadataItem{
 		ItemType: "season", ProviderId: r.ProviderId, ProviderIds: r.ProviderIds,
 		Title: r.Title, SortTitle: r.Title, TitleLanguage: r.TitleLanguage,
@@ -371,12 +377,23 @@ func (s *metadataServer) publishedEpisode(ctx context.Context, client *shoko.Cli
 		}
 	}
 	v := tmdbView{id, layout, view.Snapshot.Episodes}
-	r := v.episode(pos, cfg)
-	if layout.TMDB.Episodes[pos].Episode == nil {
-		fillEpisodeTranslations(ctx, client, ep, r, cfg)
+	record := func(p topology.Position, cfg config.Connection) *pluginv1.EpisodeRecord {
+		r := v.episode(p, cfg)
+		if binding := layout.TMDB.Episodes[p]; binding.Episode == nil {
+			fillEpisodeTranslations(ctx, client, v.episodes[binding.Key.EpisodeID], r, cfg)
+		}
+		return r
 	}
+	r := record(pos, cfg)
 	if token.FileID > 0 {
-		r.Title = combinedTitle(view.Plan.EpisodeSpans[token.FileID], view.Snapshot.Episodes, ep.IDs.ID, r.Title, cfg.TitleLanguage)
+		r.Title = combinedTitle(view.Plan.EpisodeSpans[token.FileID], ep.IDs.ID, r.Title, func(otherID int) string {
+			if other, ok := layout.Positions[topology.EpisodeKey{SeriesID: sid, EpisodeID: otherID}]; ok {
+				return record(other, config.Connection{TitleLanguage: cfg.TitleLanguage}).Title
+			}
+			sibling := v.episodes[otherID]
+			title, _ := resolveTitle(sibling, sibling.TMDBEpisodes(), cfg.TitleLanguage)
+			return title
+		})
 	}
 	return episodeItem(r, ep.Name)
 }

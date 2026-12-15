@@ -465,8 +465,7 @@ var usContentRatingAge = map[string]int{
 	"PG-13": 13, "TV-14": 14, "R": 17, "TV-MA": 17, "NC-17": 18,
 }
 
-// contentRating is the strictest US rating of the show's linked TMDB shows. A
-// series AniDB marks restricted makes the whole show 18+.
+// A restriction on any AniDB series or linked TMDB show overrides US ratings.
 func contentRating(details []seriesDetails, restricted bool) string {
 	if restricted {
 		return "18+"
@@ -474,6 +473,9 @@ func contentRating(details []seriesDetails, restricted bool) string {
 	var best string
 	for _, detail := range details {
 		for _, show := range detail.tmdbShows {
+			if show.IsRestricted {
+				return "18+"
+			}
 			best = strictestUSRating(best, show.ContentRatings)
 		}
 	}
@@ -597,7 +599,7 @@ func episodeTitle(episode shoko.Episode) string {
 
 // Combine titles only for file-scoped requests. The individual episodes
 // still have distinct names and identities in GetEpisodes.
-func combinedTitle(span []int, episodes map[int]shoko.Episode, episodeID int, title, language string) string {
+func combinedTitle(span []int, episodeID int, title string, siblingTitle func(int) string) string {
 	if len(span) < 2 || !slices.Contains(span, episodeID) {
 		return title
 	}
@@ -605,8 +607,7 @@ func combinedTitle(span []int, episodes map[int]shoko.Episode, episodeID int, ti
 	for _, id := range span {
 		name := title
 		if id != episodeID {
-			ep := episodes[id]
-			name, _ = resolveTitle(ep, ep.TMDBEpisodes(), language)
+			name = siblingTitle(id)
 		}
 		if !usableTitle(name) {
 			return title

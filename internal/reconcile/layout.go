@@ -88,17 +88,11 @@ func (e *Engine) refreshTMDB(ctx context.Context, c *crawlState, ids []int) erro
 	})
 	for id, item := range bundles {
 		b := item.value
-		// A missing optional show route doesn't unlink the series. Only full
-		// crawls need to read the previous show from the committed snapshot.
-		if b.Show.ID == 0 {
-			previous, ok := c.TMDBShows[id]
-			if !ok && c.revision == "" {
-				if _, err := e.reconciler.Store().SnapshotRecord(state.Record{Kind: "tmdb_show", ID: id}, &previous); err != nil {
-					return err
-				}
-			}
-			if previous.ID == id {
-				b.Show = previous
+		// Optional routes return empty data on 404. Never restore a show
+		// that fetchAll marked missing after a permission denial.
+		if !item.missing && b.Show.ID == 0 {
+			if err := e.restoreTMDB(c, id, &b); err != nil {
+				return err
 			}
 		}
 		c.TMDBShows[id] = b.Show
@@ -110,4 +104,38 @@ func (e *Engine) refreshTMDB(ctx context.Context, c *crawlState, ids []int) erro
 		return err
 	}
 	return ctx.Err()
+}
+
+// Keep the previous placement only when all four optional routes are empty.
+// Incremental updates already have the committed records in memory.
+func (e *Engine) restoreTMDB(c *crawlState, id int, b *shoko.TMDBBundle) error {
+	read := func(kind string, dest any) error {
+		_, err := e.reconciler.Store().SnapshotRecord(state.Record{Kind: kind, ID: id}, dest)
+		return err
+	}
+	previous, ok := c.TMDBShows[id]
+	fromStore := !ok && c.revision == ""
+	if fromStore {
+		if err := read("tmdb_show", &previous); err != nil {
+			return err
+		}
+	}
+	if previous.ID != id {
+		return nil
+	}
+	b.Show = previous
+	if len(b.Seasons) != 0 || len(b.Episodes) != 0 || len(b.XRefs) != 0 {
+		return nil
+	}
+	if !fromStore {
+		b.Seasons, b.Episodes, b.XRefs = c.TMDBSeasons[id], c.TMDBEpisodes[id], c.TMDBEpisodeXRefs[id]
+		return nil
+	}
+	if err := read("tmdb_seasons", &b.Seasons); err != nil {
+		return err
+	}
+	if err := read("tmdb_episodes", &b.Episodes); err != nil {
+		return err
+	}
+	return read("tmdb_xrefs", &b.XRefs)
 }

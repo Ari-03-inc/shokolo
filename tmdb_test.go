@@ -85,6 +85,8 @@ func apothecaryFixture(t *testing.T) (config.Connection, *atomic.Int32, *atomic.
 	// The last release contains two consecutive mapped episodes.
 	files[46].SeriesIDs[0].EpisodeIDs = append(files[46].SeriesIDs[0].EpisodeIDs, files[47].SeriesIDs[0].EpisodeIDs...)
 	files = files[:47]
+	episodes[46][22].Name = "Episode 23"
+	episodes[46][22].AniDB.Titles = en("Episode 23")
 	episodes[46][23].AniDB.Titles = en("Finale")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimPrefix(r.URL.Path, "/api/v3")
@@ -271,9 +273,11 @@ func TestApothecaryTMDBAndLegacyMetadata(t *testing.T) {
 		if err != nil || episode.GetItem().GetTitle() != "Chapter 1" {
 			t.Fatal(episode, err)
 		}
-		combined, err := server.GetMetadata(ctx, &pluginv1.GetMetadataRequest{FilePath: view.Plan.Entries[46].LogicalPath, ItemType: "episode"})
-		if err != nil || combined.GetItem().GetTitle() != "Chapter 47 / Finale" {
-			t.Fatalf("mapped file title: %v, %v", combined, err)
+		for _, entry := range view.Plan.Entries[46:] {
+			combined, err := server.GetMetadata(ctx, &pluginv1.GetMetadataRequest{FilePath: entry.LogicalPath, ItemType: "episode"})
+			if err != nil || combined.GetItem().GetTitle() != "Chapter 47 / Chapter 48" {
+				t.Errorf("mapped file title for %s: %v, %v", entry.LogicalPath, combined, err)
+			}
 		}
 		if order == "aired" {
 			// Discard the refresh caused by the ordering change so that
@@ -364,6 +368,35 @@ func TestTMDBSeasonMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv := metadataServer{runtime: &runtimeServer{engine: inst.engine, client: inst.client, reconciler: inst.reconciler, cfg: cfg}}
+	seasons, err := srv.GetSeasons(ctx, &pluginv1.GetSeasonsRequest{SeriesProviderId: "tmdb:123"})
+	if err != nil || len(seasons.GetSeasons()) != 2 {
+		t.Fatal(seasons, err)
+	}
+	first, second := seasons.Seasons[0], seasons.Seasons[1]
+	for _, tc := range []struct {
+		req  *pluginv1.GetImagesRequest
+		want *pluginv1.SeasonRecord
+	}{
+		{&pluginv1.GetImagesRequest{ItemType: "season", ProviderIds: second.ProviderIds}, second},
+		{&pluginv1.GetImagesRequest{ProviderIds: second.ProviderIds}, second},
+		{&pluginv1.GetImagesRequest{ProviderId: first.ProviderId, ProviderIds: second.ProviderIds}, first},
+		{&pluginv1.GetImagesRequest{SeasonNumber: &first.SeasonNumber, ProviderId: second.ProviderId, ProviderIds: second.ProviderIds}, first},
+		{&pluginv1.GetImagesRequest{ItemType: "season", ProviderId: "tmdb:123"}, nil},
+		{&pluginv1.GetImagesRequest{ItemType: "season", ProviderId: "tmdb:123", ProviderIds: idsStruct(map[string]string{"shoko_season": "invalid"})}, nil},
+	} {
+		resp, err := srv.GetImages(ctx, tc.req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		images := resp.GetImages()
+		if tc.want == nil {
+			if len(images) != 0 {
+				t.Errorf("unexpected season images for %v: %v", tc.req, images)
+			}
+		} else if len(images) != 1 || images[0].Url != tc.want.PosterPath || images[0].GetSeasonNumber() != tc.want.SeasonNumber {
+			t.Errorf("images for %v: got %v, want season %d poster", tc.req, images, tc.want.SeasonNumber)
+		}
+	}
 	for _, tc := range []struct{ id, number, want string }{
 		{"tmdb:123:season:2", "", "Arc 2"},
 		{"series:46", "2", "Arc 2"},
@@ -551,9 +584,18 @@ func TestTMDBLiveResolutionAndResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	scope := key.Scope
-	out, err := inst.engine.StepWithReseed(ctx, time.Second, false, &scope)
-	if err != nil || out.Complete {
-		t.Fatal(out.Phase, err)
+	var out reconcile.Outcome
+	for range 10 {
+		out, err = inst.engine.StepWithReseed(ctx, time.Second, false, &scope)
+		if err != nil || out.Complete {
+			t.Fatal(out.Phase, err)
+		}
+		if out.Phase == "ready" {
+			break
+		}
+	}
+	if out.Phase != "ready" {
+		t.Fatalf("reseed did not reach the ready checkpoint, last phase %q", out.Phase)
 	}
 	if pins, err := store.Slots(); err != nil || pins[key].Slug != "Pinned" {
 		t.Fatal(pins, err)

@@ -879,11 +879,16 @@ func (s *metadataServer) GetImages(ctx context.Context, req *pluginv1.GetImagesR
 		if req.SeasonNumber != nil {
 			n := int(*req.SeasonNumber)
 			season = &n
+		} else {
+			season = tmdbSeasonNumber(season, providerIDs)
 		}
-		if season == nil {
-			return imageRecords(v.images(nil)), nil
+		if season != nil {
+			return seasonImageRecords(v.images(season), *season), nil
 		}
-		return seasonImageRecords(v.images(season), *season), nil
+		if req.GetItemType() == "season" {
+			return &pluginv1.GetImagesResponse{}, nil
+		}
+		return imageRecords(v.images(nil)), nil
 	}
 	if groupID == 0 && seriesID == 0 {
 		groupID, seriesID = owner.GroupID, owner.SeriesID
@@ -2018,7 +2023,11 @@ func (s *metadataServer) episodeMetadata(ctx context.Context, client *shoko.Clie
 	if fileID > 0 {
 		if engine, err := s.runtime.engineState(); err == nil {
 			if view, err := engine.View(); err == nil {
-				r.Title = combinedTitle(view.Plan.EpisodeSpans[fileID], view.Snapshot.Episodes, episode.IDs.ID, r.Title, cfg.TitleLanguage)
+				r.Title = combinedTitle(view.Plan.EpisodeSpans[fileID], episode.IDs.ID, r.Title, func(id int) string {
+					ep := view.Snapshot.Episodes[id]
+					title, _ := resolveTitle(ep, ep.TMDBEpisodes(), cfg.TitleLanguage)
+					return title
+				})
 			}
 		}
 	}
